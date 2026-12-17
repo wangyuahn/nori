@@ -19,9 +19,30 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - run: cargo test --workspace
+      - name: Test
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee test.log
 
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lint
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log
+
+      # The end of a failed step's output, as annotations: what the run shows without its log.
+      - name: Show what failed
+        if: failure()
+        run: |
+          for log in test.log clippy.log; do
+            [ -f "$log" ] || continue
+            LOG="$log" python3 - <<'PY'
+          import os
+          lines = [line for line in open(os.environ['LOG'], errors='replace').read().splitlines() if line.strip()][-80:]
+          for start in range(0, len(lines), 8):
+              message = '%0A'.join(line.replace('%', '%25').replace('\r', '%0D') for line in lines[start:start + 8])
+              print(f'::error title={os.environ["LOG"]}::{message}')
+          PY
+          done
 
   ui:
     name: interface and markdown plugin
