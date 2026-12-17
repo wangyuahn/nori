@@ -39,11 +39,17 @@ fn main() {
             });
             wait_for_server(port)?;
             let url = Url::parse(&format!("http://127.0.0.1:{port}/"))?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            let mut window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Nori")
                 .inner_size(1200.0, 800.0)
-                .min_inner_size(720.0, 480.0)
-                .build()?;
+                .min_inner_size(720.0, 480.0);
+            // On Linux the window manager's title bar is a second bar above the app's own top bar;
+            // the window manager's shortcuts still move and close the window. Windows and macOS keep
+            // their title bar, which is where their close and resize controls are.
+            if cfg!(target_os = "linux") {
+                window = window.decorations(false);
+            }
+            window.build()?;
             Ok(())
         })
         .run(tauri::generate_context!())
