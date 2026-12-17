@@ -1,0 +1,42 @@
+name: ci
+
+# What the README's verification section lists, run on every push and pull request.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core:
+    name: core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo test --workspace
+
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  ui:
+    name: interface and markdown plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build the interface
+        working-directory: apps/nori-ui
+        run: npm ci && npm run build
+
+      - name: Test the markdown plugin
+        working-directory: plugins/markdown
+        run: npm ci && npm test

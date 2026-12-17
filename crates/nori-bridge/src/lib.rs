@@ -295,6 +295,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/{id}/messages", post(send_message))
         .route("/api/sessions/{id}/cancel", post(cancel_turn))
         .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/directories", get(list_directories))
         .route("/api/tools", get(list_tools))
         .route("/api/prompts", get(list_prompts))
         .route("/api/events", get(plugin_events))
@@ -1100,6 +1101,63 @@ async fn enable_plugin(
         changes: Vec::new(),
     });
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DirectoryQuery {
+    path: Option<String>,
+}
+
+/// The directories inside `path`, or inside the server's workspace when no path is given. The UI
+/// browses this to choose where a new activity runs.
+async fn list_directories(
+    State(state): State<Shared>,
+    Query(query): Query<DirectoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let wanted = query
+        .path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.config.workspace.clone());
+    let path = tokio::fs::canonicalize(&wanted)
+        .await
+        .map_err(|error| bad(format!("{}: {error}", wanted.display())))?;
+    if !path.is_dir() {
+        return Err(bad(format!("{} is not a directory", path.display())));
+    }
+    let mut reader = tokio::fs::read_dir(&path)
+        .await
+        .map_err(|error| bad(format!("{}: {error}", path.display())))?;
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    while let Some(entry) = reader
+        .next_entry()
+        .await
+        .map_err(|error| bad(format!("{}: {error}", path.display())))?
+    {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        // A link is listed when what it points at is a directory.
+        let is_dir = if file_type.is_symlink() {
+            tokio::fs::metadata(entry.path())
+                .await
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        } else {
+            file_type.is_dir()
+        };
+        if is_dir {
+            entries.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        }
+    }
+    entries.sort_by_key(|(name, _)| name.to_lowercase());
+    Ok(Json(json!({
+        "path": path.to_string_lossy(),
+        "parent": path.parent().map(|parent| parent.to_string_lossy()),
+        "entries": entries
+            .iter()
+            .map(|(name, path)| json!({"name": name, "path": path.to_string_lossy()}))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Deserialize)]

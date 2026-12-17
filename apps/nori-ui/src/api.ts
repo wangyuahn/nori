@@ -26,6 +26,13 @@ export interface Runtime {
   tools: string[];
 }
 
+/** What a directory holds, as the activity chooser browses it. */
+export interface DirectoryListing {
+  path: string;
+  parent: string | null;
+  entries: { name: string; path: string }[];
+}
+
 export interface Health {
   ok: boolean;
   model: string | null;
@@ -77,6 +84,10 @@ export class BridgeClient implements AgentApi, PackageApi {
   }
 
   runtime(): Promise<Runtime> { return this.#call('/api/settings'); }
+  /** The directories inside `path`; the server's workspace when no path is given. */
+  listDirectories(path?: string): Promise<DirectoryListing> {
+    return this.#call(`/api/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`);
+  }
   models(): Promise<string[]> { return this.#call('/api/models'); }
   catalog(id: string): Promise<ModelOption[]> {
     return this.#call(`/api/providers/${encodeURIComponent(id)}`, {method:'POST', body:JSON.stringify({op:'catalog'})});

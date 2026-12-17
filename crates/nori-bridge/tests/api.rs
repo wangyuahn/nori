@@ -256,3 +256,42 @@ async fn an_extension_adds_routes_and_sees_turn_events() {
             .contains("no model is configured")
     );
 }
+
+#[tokio::test]
+async fn directories_are_listed_for_the_activity_chooser() {
+    let (dir, state) = state().await;
+    std::fs::create_dir(dir.path().join("Beta")).unwrap();
+    std::fs::create_dir(dir.path().join("alpha")).unwrap();
+    std::fs::write(dir.path().join("a-file.txt"), "x").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    // No path: the server's workspace. Only directories are listed, whatever the case of the name.
+    let (status, body) = call(&state, "GET", "/api/directories", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["path"], root.to_string_lossy());
+    let names: Vec<&str> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "Beta", "home"]);
+
+    let inside = root.join("alpha");
+    let (status, body) = call(
+        &state,
+        "GET",
+        &format!("/api/directories?path={}", inside.display()),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["path"], inside.to_string_lossy());
+    assert_eq!(body["parent"], root.to_string_lossy());
+    assert_eq!(body["entries"], json!([]));
+
+    let (status, body) = call(&state, "GET", "/api/directories?path=/no/such/dir", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["kind"], "bad_request");
+    assert!(body["error"].as_str().unwrap().contains("/no/such/dir"));
+}

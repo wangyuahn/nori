@@ -134,7 +134,6 @@ button svg, .lucide { flex-shrink: 0; }
 .window-controls button.close:hover { background: #c42b1c; color: #fff; }
 .directory.picker { cursor: pointer; }
 .directory.picker:hover { color: var(--text); }
-.directory-input { flex: 1; min-width: 0; max-width: 42%; height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--focus); background: var(--surface); color: var(--text); font: 13px var(--mono); outline: none; }
 .scrim { display: none; position: fixed; inset: 0; background: #09191742; z-index: 3; }
 @container main (max-width: 620px) {
   .directory:not(.picker), .top-bar-actions > button > span, .brand span,.top-bar>.status-dot { display: none; }

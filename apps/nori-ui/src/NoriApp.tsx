@@ -353,7 +353,7 @@ export function NoriApp() {
         <i className="status-dot" title={offline?'服务已断开':working?'处理中':'已连接'} data-status={offline?'failed':working?'running':'ready'}/>
         {Object.entries(runtime?.profiles??{}).map(([id,p])=><button key={id} className="profile-tab" aria-pressed={home && current?.profile===id} onClick={()=>void openProfile(id,p.label)}>{p.label}</button>)}
         {workspace && !current?.profile && (home && !current
-          ? <WorkspacePicker value={pendingWorkspace} fallback={health?.workspace} known={[...new Set(sessions.map(session => session.workspace))]} onChange={chooseWorkspace}/>
+          ? <WorkspacePicker value={pendingWorkspace} fallback={health?.workspace} onChange={chooseWorkspace}/>
           : <span className="directory" title={workspace} data-tauri-drag-region><Folder size={16}/><span className="ellipsis" data-tauri-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>)}
         {(!current?.profile || !home) && <strong className="ellipsis" title={title} data-tauri-drag-region>{title}</strong>}
         {/* Where the desktop window is dragged from. Only empty space carries it, so no button sits inside. */}
