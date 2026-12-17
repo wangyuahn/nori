@@ -6,3 +6,5 @@ node_modules/
 dist/
 __pycache__/
 plugins/markdown/src/generated/
+apps/nori-desktop/target/
+apps/nori-desktop/gen/

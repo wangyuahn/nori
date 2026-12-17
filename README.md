@@ -56,6 +56,22 @@ nori pkg registry add examples examples/registry
 nori pkg install hello-ui        # 会把依赖 guard 一起装上
 ```
 
+## 桌面版
+
+`apps/nori-desktop` 把同一个本地服务放进系统自带的 WebView（Tauri），不额外带一份浏览器内核，体积和内存占用都远小于 Electron。推送 `v*` 标签，或在 Actions 页面手动运行 `release` 工作流，会在 GitHub 的 x86_64 与 ARM64 runner 上各自构建：
+
+| 平台 | 产物 |
+| --- | --- |
+| Linux | AppImage、deb、rpm（x86_64、aarch64） |
+| macOS | dmg（Apple Silicon、Intel） |
+| Windows | NSIS 安装包 exe、MSI（x86_64、ARM64） |
+
+标签触发时，所有产物会汇总到一个草稿发布里，确认后由你发布。安装包未签名：macOS 首次打开要右键「打开」，Windows 会弹出 SmartScreen 提示。
+
+桌面版与 `nori serve` 共用数据目录（`~/.nori` 或 `NORI_HOME`）。窗口没有工作目录，所以会话的工具默认在用户主目录里运行，可用 `NORI_WORKSPACE` 指定。Python 插件仍需系统里有 Python 3.11+。
+
+本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)，然后在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
+
 ## 验证
 
 ```sh
