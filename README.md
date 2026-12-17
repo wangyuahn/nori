@@ -68,7 +68,7 @@ nori pkg install hello-ui        # 会把依赖 guard 一起装上
 
 标签触发时，所有产物会汇总成一个发布。发布说明取自 `docs/releases/<标签>.md`，没有这个文件时由 GitHub 自动生成。安装包未签名：macOS 首次打开要右键「打开」，Windows 会弹出 SmartScreen 提示。
 
-桌面窗口不带系统标题栏：最小化、最大化和关闭按钮在应用顶栏的右侧，拖动顶栏的空白处可以移动窗口。新建活动时点击顶栏的目录可以选择项目目录（桌面版打开系统的文件夹选择框，浏览器里弹出目录浏览窗口）。桌面版与 `nori serve` 共用数据目录（`~/.nori` 或 `NORI_HOME`）。窗口没有工作目录，所以会话的工具默认在用户主目录里运行，可用 `NORI_WORKSPACE` 指定。Python 插件仍需系统里有 Python 3.11+。
+桌面窗口不带系统标题栏：最小化、最大化和关闭按钮在应用顶栏的右侧，拖动顶栏的空白处可以移动窗口。新建活动时点击顶栏的目录可以选择项目目录（桌面版打开系统的文件夹选择框，浏览器里弹出目录浏览窗口，路径栏里也可以直接输入绝对路径）。桌面版与 `nori serve` 共用数据目录（`~/.nori` 或 `NORI_HOME`）。窗口没有工作目录，所以会话的工具默认在用户主目录里运行，可用 `NORI_WORKSPACE` 指定。Python 插件仍需系统里有 Python 3.11+。
 
 本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)：先在 `apps/nori-ui` 里运行 `npm ci && npm run build`，再在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
 

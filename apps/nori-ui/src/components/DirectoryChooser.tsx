@@ -16,10 +16,14 @@ export function DirectoryChooser({ initial, onChoose, onClose }: {
   const { client } = useCore();
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [error, setError] = useState('');
+  /** What the path field shows: the directory on screen, or what is being typed. */
+  const [text, setText] = useState(initial ?? '');
 
   const open = useCallback(async (path?: string) => {
     try {
-      setListing(await client.listDirectories(path));
+      const listing = await client.listDirectories(path);
+      setListing(listing);
+      setText(listing.path);
       setError('');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -32,7 +36,19 @@ export function DirectoryChooser({ initial, onChoose, onClose }: {
 
   return <FloatingWindow title="选择项目目录" onClose={onClose}>
     <div className="dir-chooser">
-      <div className="dir-current" title={listing?.path}>{listing?.path ?? '…'}</div>
+      <input
+        className="dir-current"
+        aria-label="项目目录的绝对路径"
+        title="输入绝对路径后按回车"
+        value={text}
+        spellCheck={false}
+        onChange={event => setText(event.target.value)}
+        onFocus={event => event.currentTarget.select()}
+        onKeyDown={event => {
+          if (event.key === 'Enter') void open(text.trim() || undefined);
+        }}
+        onBlur={() => setText(listing?.path ?? '')}
+      />
       {error && <div className="banner error" role="alert">
         <span>{error}</span>
         <button className="btn" type="button" onClick={() => void open()}>打开默认目录</button>

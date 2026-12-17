@@ -42,7 +42,8 @@
 .app-frame dialog[open] { animation: appear .14s ease-out; }
 .app-frame dialog:has(.plugins-page) { width: min(660px, 94vw); }
 .dir-chooser { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px 16px; }
-.dir-current { font: 12px/1.5 var(--mono); color: var(--text-secondary); overflow-wrap: anywhere; }
+.dir-current { width: 100%; height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: 12px/1.5 var(--mono); outline: none; }
+.dir-current:focus { border-color: var(--focus); }
 .dir-list { display: flex; flex-direction: column; height: min(46vh, 360px); overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
 .dir-entry { display: flex; align-items: center; gap: 8px; flex: none; height: 32px; padding: 0 10px; border-radius: 0; font-size: 13px; color: var(--text); text-align: left; }
 .dir-entry:hover { background: var(--hover); }
