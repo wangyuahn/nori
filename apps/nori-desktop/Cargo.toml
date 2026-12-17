@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Nori as a desktop application: the local server in a window of the system's own web view."
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
 publish = false
 
 # Its own workspace: building the app needs a system web view (WebKitGTK, WKWebView, WebView2), which
