@@ -1,0 +1,7 @@
+id = "markdown"
+name = "Markdown"
+version = "0.2.0"
+description = "以 Markdown 显示 Nori 的回复，支持公式、代码高亮、列表、表格、任务列表和脚注。"
+
+[ui]
+module = "ui/index.js"

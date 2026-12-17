@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createMarkdown } from '../src/markdown.js';
+
+const md = createMarkdown();
+const render = text => md.render(text);
+const count = (html, pattern) => html.split(pattern).length - 1;
+
+/** The reply in the screenshot: formulas in `\[…\]` and `\(…\)` in the middle of sentences. */
+const geometry = `连接 (AC)。因为 (AB) 是直径，所以
+\\[ \\angle ACB=90^\\circ . \\]
+
+由 \\( \\angle DCB=45^\\circ \\)，点 (D) 的位置有两种情况：
+
+**情况一：(CD) 在 \\(\\angle ACB\\) 内**
+
+此时
+\\[ \\angle ACD=90^\\circ-45^\\circ=45^\\circ . \\] 在 \\(\\triangle ACD\\) 中，由余弦定理：[
+AD^2=AC^2+CD^2-2\\cdot AC\\cdot CD\\cos45^\\circ
+=8^2+(6\\sqrt2)^2-2\\cdot8\\cdot6\\sqrt2\\cdot\\frac{\\sqrt2}{2} =64+72-96=40. ]
+
+所以：[ \\boxed{BC=4} \\text{或} 20} ]
+
+若题目原图明确 (D) 在 \\(\\angle ACB\\) 内，则取 \\(\\boxed{4}\\)；若 (D) 在 \\(\\angle ACB\\) 外，则取
+\\(\\boxed{20}\\)。文字条件本身不能唯一确定。`;
+
+test('the reply from the screenshot is all formulas, none left as source', () => {
+  const html = render(geometry);
+  // Eleven formulas; the model's stray `}` in `\boxed{BC=4} \text{或} 20}` is the one KaTeX refuses.
+  assert.equal(count(html, 'class="katex"'), 10);
+  assert.equal(count(html, 'katex-error'), 1);
+  // What the reader sees: no formula source left outside KaTeX's hidden annotation of it.
+  const visible = html.replace(/<annotation[\s\S]*?<\/annotation>/g, '').replace(/<[^>]*>/g, '');
+  assert.ok(!visible.includes('\\[') && !visible.includes('\\(') && !visible.includes('\\angle'), visible);
+  assert.ok(html.includes('情况一') && html.includes('<strong>'));
+});
+
+test('every prefix of a streaming reply renders', () => {
+  for (let length = 0; length <= geometry.length; length += 7) assert.doesNotThrow(() => render(geometry.slice(0, length)));
+});
+
+test('each delimiter is a formula', () => {
+  assert.match(render('$a+b$'), /<span class="katex">/);
+  assert.ok(!render('$a+b$').includes('katex-display'));
+  for (const source of ['$$a+b$$', '\\[a+b\\]', '\\begin{aligned}a&=b\\\\c&=d\\end{aligned}']) {
+    const html = render(source);
+    assert.equal(count(html, 'katex-display'), 1, source);
+    assert.ok(!html.includes(source), source);
+  }
+  assert.match(render('\\(a+b\\)'), /<span class="katex">/);
+  assert.equal(count(render('text \\(x\\) and \\[y\\] more'), 'class="katex"'), 2);
+});
+
+test('a formula that opens a line can hold blank lines', () => {
+  const html = render('$$\na = b\n\nc = d\n$$');
+  assert.equal(count(html, 'katex-display'), 1);
+  assert.ok(!html.includes('<p>'));
+});
+
+test('two formulas on one line are two formulas', () => {
+  assert.equal(count(render('\\[a\\] and \\[b\\]'), 'class="katex"'), 2);
+});
+
+test('prices and code are not formulas', () => {
+  assert.ok(!render('It costs $5 and $10 in total.').includes('katex'));
+  assert.ok(!render('It costs $5, or $ 10.').includes('katex'));
+  assert.ok(!render('Use `$x$` or `$$y$$` here.').includes('katex'));
+  assert.ok(!render('    $x$ is indented code\n').includes('katex'));
+  assert.ok(render('\\$5 and \\$10').includes('$5 and $10'));
+});
+
+test('a formula KaTeX cannot parse shows its source', () => {
+  const html = render('$\\frac{1}{$');
+  assert.doesNotThrow(() => render('$\\frac{1}{$'));
+  assert.ok(html.includes('katex-error') || html.includes('math-error'));
+});
+
+test('code is highlighted when the language is known and escaped when it is not', () => {
+  const rust = render('```rust\nfn main() { let x = 1; }\n```');
+  assert.match(rust, /<pre class="hljs" data-lang="rust"><code>/);
+  assert.match(rust, /hljs-keyword/);
+  assert.ok(render('```unknown-lang\n<b> & "x" $y$\n```').includes('&lt;b&gt; &amp; &quot;x&quot; $y$'));
+});
+
+test('GitHub additions: tables, task lists, strikethrough, autolinks, footnotes', () => {
+  assert.match(render('| a | b |\n| :- | -: |\n| 1 | 2 |'), /<div class="table-wrap"><table>[\s\S]*<th style="text-align:left">a<\/th>/);
+  const tasks = render('- [ ] todo\n- [x] done');
+  assert.equal(count(tasks, 'type="checkbox" disabled'), 2);
+  assert.equal(count(tasks, 'checked'), 1);
+  assert.match(tasks, /<ul class="contains-task-list">/);
+  assert.match(tasks, /<li class="task-list-item">/);
+  assert.match(render('~~old~~'), /<s>old<\/s>/);
+  assert.match(render('see https://example.org/x'), /<a href="https:\/\/example.org\/x" target="_blank" rel="noreferrer">/);
+  assert.match(render('note[^1]\n\n[^1]: the note'), /class="footnote-ref"[\s\S]*class="footnotes"/);
+});
+
+test('model output cannot run or phone home', () => {
+  const html = render('<script>alert(1)</script>\n\n![alt](https://evil.example/pixel.png)\n\n[click](javascript:alert(1))\n\n[x](data:text/html;base64,PHNjcmlwdD4=)');
+  assert.ok(!html.includes('<script>') && !html.includes('<img'));
+  assert.match(html, /<a class="md-image" href="https:\/\/evil.example\/pixel.png" target="_blank" rel="noreferrer">alt<\/a>/);
+  assert.ok(!/<a[^>]*href="(?:javascript|data):/.test(html), html);
+});

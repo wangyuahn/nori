@@ -1,0 +1,16 @@
+[package]
+name = "nori-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "nori"
+path = "src/main.rs"
+
+[dependencies]
+nori-bridge = { path = "../nori-bridge" }
+nori-core = { path = "../nori-core" }
+nori-pkg = { path = "../nori-pkg" }
+tokio.workspace = true

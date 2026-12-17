@@ -1,0 +1,281 @@
+# 插件 API
+
+一个插件包可以提供三样东西：`plugin.toml`（清单）、一个进程（工具和钩子）、一个界面模块（改 UI）。三样都是可选的。
+
+```toml
+id = "hello-ui"            # 1-64 个字符：小写字母、数字、- 和 _
+name = "Hello UI"
+version = "0.1.0"          # semver
+description = "…"
+authors = ["…"]
+license = "MIT"
+homepage = "…"
+
+[dependencies]             # 包 id -> 版本要求；包管理器负责安装和排序
+guard = "0.1.0"
+
+[entry]                    # 进程插件
+command = ["python3", "main.py"]
+env = { KEY = "value" }
+
+[ui]                       # 界面插件
+module = "ui/index.js"
+```
+
+`entry.command` 的第一个元素含 `/` 时相对包目录解析，否则从 `PATH` 找。进程的工作目录是包目录，环境变量里有 `NORI_PLUGIN_ID`、`NORI_PLUGIN_VERSION`、`NORI_PLUGIN_DIR`。
+
+## 进程插件
+
+进程和核心之间是 stdin/stdout 上按行分隔的 JSON。任何语言都能写，示例见 `examples/plugins/guard/main.py`。
+
+核心发给插件：
+
+```json
+{"type":"describe"}
+{"type":"call","id":"1","method":"tool","name":"count_words","arguments":{},"context":{"session_id":"…","workspace":"…","session_dir":"…","call_id":"…"}}
+{"type":"call","id":"2","method":"hook","hook":"before_tool","payload":{"event":{"type":"before_tool","session_id":"…","call":{"id":"…","name":"bash","arguments":{}}},"session":{"session_id":"…","workspace":"…","session_dir":"…"}}}
+```
+
+插件回答：
+
+```json
+{"type":"describe","tools":[{"name":"count_words","description":"…","parameters":{}}],"hooks":["before_tool"],"prompts":[{"name":"rules","text":"…","priority":10}]}
+{"type":"output","id":"1","chunk":"边产生边发，可多次"}
+{"type":"result","id":"1","content":"…","is_error":false,"insert":[{"role":"user","content":"…"}]}
+{"type":"result","id":"2","data":{"decision":"block","reason":"…"}}
+{"type":"error","id":"1","message":"…"}
+```
+
+`describe` 里的 `hooks` 是插件要处理的事件名（见 [事件系统](core-api.md#事件系统)）；`prompts` 是往系统提示词里加的片段。
+
+事件调用的 `payload` 是 `{"event": {...}, "session": {...}}`，`event` 就是核心的事件，带 `type` 字段。处理器返回的 `data`：
+
+| 事件 | 可以返回 |
+| --- | --- |
+| `turn_started` | 新的 `text` |
+| `before_model` | 新的 `system`、`items`、`tools` |
+| `before_tool` | `{"decision":"allow"}`、`{"decision":"block","reason":"…"}`、`{"decision":"rewrite","call":{…}}` |
+| `after_tool` | 新的 `content`、`is_error` |
+| 任何事件 | `{"insert":{"source":"…","items":[{"role":"user","content":"…"}]}}`：往上下文里插入条目 |
+
+工具的 `result` 可以带 `insert`，和上面走同一条插入路径。
+
+事件调用 30 秒内不回答算超时。工具调用被取消时，核心直接杀掉进程。重启进程就是重载。处理器出错不会一律让回合失败：后果取决于事件，见 [错误处理](errors.md)。
+
+用 Rust 写的话，`nori-plugin` 的 `serve` 已经处理了协议：
+
+```rust
+use nori_plugin::{Plugin, PromptSpec, ToolOutput, ToolSpec, serve};
+use serde_json::{Value, json};
+
+struct Hello;
+
+#[async_trait::async_trait]
+impl Plugin for Hello {
+    fn tools(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec { name: "hello".into(), description: "Greet someone.".into(), parameters: json!({"type": "object"}) }]
+    }
+    fn events(&self) -> Vec<&'static str> {
+        vec!["before_tool", "turn_finished"]
+    }
+    fn prompts(&self) -> Vec<PromptSpec> {
+        vec![PromptSpec { name: "rules".into(), text: "Be brief.".into(), priority: 10 }]
+    }
+    async fn call_tool(&self, _name: &str, arguments: Value, _context: Value) -> Result<ToolOutput, String> {
+        Ok(ToolOutput::ok(format!("Hello, {}!", arguments["name"].as_str().unwrap_or("world"))))
+    }
+    async fn on_event(&self, event: &str, payload: Value) -> Result<Value, String> {
+        match event {
+            // payload 是 {"event": {...}, "session": {...}}
+            "before_tool" if payload["event"]["call"]["name"] == "bash" => {
+                Ok(json!({ "decision": "block", "reason": "bash is not allowed here" }))
+            }
+            "turn_finished" => Ok(json!({ "insert": { "source": "hello", "items": [{ "role": "user", "content": "…" }] } })),
+            _ => Ok(json!({})),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> { serve(Hello).await }
+```
+
+`events()` 里列的事件名取自 `nori_plugin::EVENTS`。`on_event` 的返回值就是上表里「可以返回」的东西。
+
+## 界面插件
+
+`[ui] module` 指向包里的一个 ES 模块，默认导出：
+
+```js
+export default {
+  manifest: { id: 'hello-ui', name: 'Hello UI', version: '0.1.0', description: '…', defaultRoute: 'hello' },
+  activate(host) { /* 注册想要的东西；可以返回一个清理函数 */ },
+};
+```
+
+### React
+
+插件必须用核心的 React 实例，否则 hooks 会报错。核心在加载任何插件之前把它放在 `globalThis.__NORI__.react`，`host.react` 也是它。
+
+`apps/nori-ui/scripts/build-ui-plugin.mjs` 把插件打成一个模块，并把 `import ... from 'react'` 换成核心的实例：
+
+```sh
+node apps/nori-ui/scripts/build-ui-plugin.mjs examples/plugins/hello-ui/src/index.jsx examples/plugins/hello-ui/ui/index.js
+```
+
+### host
+
+| 成员 | 作用 |
+| --- | --- |
+| `agent` | 会话、发送消息、取消、读写上下文、插入上下文、读提示词片段、读日志、订阅事件 |
+| `packages` | 包管理器：列表、启用、安装、更新、移除、搜索、源、链接 |
+| `ui` | 路由、插槽、覆盖、渲染器 |
+| `commands` | 注册和执行命令 |
+| `middleware` | 包住每一次发送 |
+| `storage` | 按插件 id 隔离的 localStorage |
+| `react` | 核心的 React |
+
+### host.agent
+
+除了会话和发送消息，插件常用的三个方法：
+
+```ts
+// 和模型的 context_insert 工具、进程插件的 insert 走同一条内部路径；回合正在跑时抛 conflict。
+await host.agent.insertContext(sessionId, 'plan', [{ role: 'user', content: '下一步做 X' }]);
+
+// 当前生效的提示词片段，优先级从低到高：{ name, text, priority }[]。
+const sections = await host.agent.listPrompts();
+
+// 每一轮的事件；插入发生时收到 { type: 'context_inserted', session_id, source, items }。
+const stop = host.agent.subscribe(event => { /* … */ });
+```
+
+事件类型见 [核心 API 的事件表](core-api.md#事件)。
+
+### 路由、插槽、外壳
+
+```ts
+host.ui.registerRoute({ id: 'hello', label: '示例', icon: Sparkle, component: HelloRoute, order: 500 });
+host.ui.registerSlot('topbar', Counter);                 // 追加
+host.ui.registerSlot('composer', MyComposer, { placement: 'replace' }); // 替换掉核心的
+host.ui.overrideRoute('plugins', MyPluginsPage, 200);     // 优先级高的覆盖核心的路由
+host.ui.setShell(MyShell, 200);                           // 换掉整个外框
+```
+
+- 路由组件收到 `{ host, navigate, sessionId, onSessionChange }`。
+- 插槽有 `topbar`、`navigation`、`workspace`、`composer`、`settings`。插件路由和 `navigation`、`topbar` 组件在顶栏右侧，`settings` 在设置浮窗中。`activity` 路由显示在右侧栏，`plugins` 和 `settings` 路由显示在浮窗中。
+- 进程插件的 `profile`、专属聊天、全局权限、跨活动等待与取消见[运行时 API](runtime.md)。
+- `modelSettings` 插槽显示在默认模型下方。更新目录后发出 `window.dispatchEvent(new Event('nori:models-changed'))` 即可刷新模型选项。
+
+进程插件声明 `"model_provider":true` 即可提供模型。宿主将 `POST /api/providers/{插件ID}` 转发成 `{"type":"call","method":"provider_config","id":"…","action":请求体}`，插件通过 `result.data` 回答。`action.op="catalog"` 返回公开目录，模型 ID 应为 `plugin://<插件ID>/<内部ID>`。配置通道不属于模型工具。每次流式请求以原命令加 `--model-stream` 启动独立工作进程，从 stdin 读取一个 JSON `ModelRequest`，stdout 每行一个外部标记事件，如 `{"text_delta":"你好"}`、`{"tool_call":{"id":"1","name":"read","arguments":{"path":"README.md"}}}`、`"finished"` 或 `{"error":"说明"}`。取消时宿主终止本次工作进程。Rust 原生插件可实现 `Plugin::model_provider()` 返回 `Arc<dyn ModelProvider>`。示例见 `plugins/providers`。
+- `placement: 'replace'` 会隐藏这个插槽里其他组件，包括核心自己的。
+- 停用插件时它注册的一切都被移除，核心的路由和外壳恢复。
+
+### 渲染器
+
+气泡不是写死的。核心按优先级从高到低问每个渲染器的 `match`，第一个接受的负责画这一块。插件可以加新的种类，也可以用更高的优先级换掉核心的。
+
+```jsx
+host.ui.registerRenderer({
+  id: 'hello-ui-shout',            // 小写字母、数字、- 和 _；会出现在 CSS 变量名里
+  priority: 200,
+  color: { label: '示例喊话', dark: '#f59e0b', light: '#f59e0b' },  // 可选：设置里可调的颜色
+  match: item => item.role === 'user' && item.content.startsWith('!'),
+  render: (view, host) => <article className="message message-user">
+    <div className="capsule" style={host.ui.bubbleStyle('hello-ui-shout')}>📣 {view.item.content.slice(1)}</div>
+  </article>,
+});
+```
+
+一个 assistant 条目分成几块来画，各有各的 `view`：它的思考（`view.reasoning`）、它的文字、它的每个工具调用（`view.call`）。文字永远是气泡，思考和工具调用永远是工作过程里的行。
+
+`view` 的字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `item` | 上下文条目 |
+| `sessionId` | 条目所在的会话；没有打开会话时为 `null`。附件图片的地址用 `host.agent.attachmentUrl(view.sessionId, file.id)` |
+| `live` | 正在产生，内容还会变（一轮里只有最新的一块是 live） |
+| `reasoning` | 这一块是条目的思考文字 |
+| `call` | 这一块是条目的某个工具调用 |
+| `output` | 运行中的工具已经输出的内容 |
+| `resultOf(callId)` | 某个工具调用的结果 |
+| `callOf(callId)` | 上下文里某个工具调用 |
+| `turnMs` | 所在回合已用的时间 |
+
+渲染器用 `placement` 说明这一块放在哪：
+
+| `placement` | 含义 |
+| --- | --- |
+| `message`（默认） | 独立的一条消息，比如气泡 |
+| `work` | 回合工作过程里的一行；`work: { kind, label }` 说明汇总行怎么数它 |
+| `hidden` | 不画，由别的块负责显示 |
+
+核心的渲染器：
+
+| id | 优先级 | 位置 | 画什么 |
+| --- | --- | --- | --- |
+| `user` | 100 | `message` | 用户消息，灰色气泡 |
+| `reply` | 100 | `message` | Agent 说的话，蓝色气泡 |
+| `thinking` | 100 | `work`：`段思考` | 模型的思考 |
+| `tool-call` | 100 | `work`：`次工具调用` | 条目里的一个工具调用 |
+| `tool` | 50 | `work`：`次工具调用` | 没有对应调用的工具结果 |
+| `tool-result` | 40 | `hidden` | 已有调用负责显示的结果 |
+| `injection` | 150 | `work`：`次上下文注入` | 带 `name` 的条目（插入的上下文和 `[harness]` 提示）以及 system 条目 |
+| `unknown` | -1000 | `message` | 兜底：显示原始 JSON |
+
+回复在流式输出时就是气泡，不会事后改。模型说的话不在工作过程里，它留在它发生的位置。
+
+一个回合里连续的 `work` 块收进同一个工作过程容器：上面一行汇总（`3 段思考、4 次工具调用、3 次上下文注入`），里面每块一行，点开看细节。回合在跑时容器是展开的，结束后收成一行。
+
+`host.ui.registerWorkGroup(Component, priority)` 换掉这个容器，组件收到 `{ host, live, durationMs, rows, children }`：`rows` 是每一步的 `{ id, kind, label }`，`children` 是已经画好的各行。`host.ui.registerTurnHeader(Component, priority)` 换掉每轮开头那一行（`{ host, live, durationMs }`）。`host.ui.bubbleStyle(id)` 返回让 `.capsule` 使用某个渲染器颜色的 style；带 `color` 的渲染器会在设置里出现一个颜色选择器。
+
+加一种新的工作行不用改核心：
+
+```jsx
+host.ui.registerRenderer({
+  id: 'review-step',
+  priority: 150,
+  placement: 'work',
+  work: { kind: 'review', label: '次审查' },
+  match: (item, view) => item.role === 'assistant' && view.call?.name === 'review',
+  render: view => <div className="work-row">审查：{view.call.arguments.target}</div>,
+});
+```
+
+渲染器抛错时只影响那一个条目，界面上显示条目的角色名，不会让对话崩溃。
+
+### 命令、中间件、存储
+
+```ts
+host.commands.register({ id: 'hello-ui.reset', label: '清零', shortcut: 'Mod+Shift+R', run: () => { /* … */ } });
+await host.commands.run('hello-ui.reset');
+
+host.middleware.use(async (request, next) => {       // 优先级低的先执行
+  if (request.text.startsWith('/')) return;          // 不调用 next 就不发送
+  await next(request);
+}, 50);
+
+host.storage.set('count', 1);
+host.storage.get('count', 0);
+```
+
+`shortcut` 是 `Mod+K`、`Mod+Shift+P` 这种写法，`Mod` 在 macOS 上是 Cmd，其他系统是 Ctrl。快捷键在输入框里不触发；插件停用时自动解绑。
+
+### 出错时
+
+- `host.agent` 的每个方法失败时抛出 `ApiError`，带 `message`、`kind`（`bad_request`、`not_found`、`conflict`、`internal`、`offline`）和 `status`。
+- 事件流断开后重连成功，核心发出 `stream_reset`；服务端发现落后时发出 `stream_lagged`。两种情况都要从 `readContext` 重建，不要依赖错过的事件。
+- 插件的路由、插槽、外壳、回合标题、工作过程容器出错的处理在 [错误处理](errors.md)。
+
+### 加载和热更新
+
+- 启动时和每次包发生变化时，核心重新读取已启用的包，用带时间戳的地址重新 `import` 界面模块，然后 `activate`。
+- 同 id 的插件先被停用再激活，所以热更新不会留下旧的注册。
+- 新版本加载失败时，已经在运行的版本保持不动，错误显示在插件页。
+- 包被停用或卸载时，插件注册的一切被移除。
+
+## 示例
+
+- `examples/plugins/hello-ui`：路由、顶栏插槽、命令、渲染器、依赖。
+- `examples/plugins/guard`：进程插件，Python。

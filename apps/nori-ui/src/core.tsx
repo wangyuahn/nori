@@ -1,0 +1,35 @@
+import { createContext, useContext } from 'react';
+import type { BridgeClient, Health, Runtime, RuntimeSettings, ModelOption } from './api';
+import type { PluginHost } from './plugin-host';
+import type { Session } from './plugin-api';
+
+export interface CoreState {
+  client: BridgeClient;
+  /** The registry behind the plugin API, for the core's own components. */
+  pluginHost: PluginHost;
+  health: Health | null;
+  runtime: Runtime | null;
+  models: ModelOption[];
+  sessionModels: Record<string,ModelOption|undefined>;
+  updateSettings(patch: Partial<RuntimeSettings>): Promise<void>;
+  newActivity(): void;
+  sessions: Session[];
+  refreshSessions(): Promise<void>;
+  /** Why a plugin's UI module could not be loaded or activated, by package id. */
+  pluginErrors: Record<string, string>;
+  reloadPlugins: () => Promise<void>;
+  /** The components plugins put in a named slot. */
+  renderSlot(name: string): React.ReactNode;
+  /** Whether a plugin replaced the slot's content, which hides what the core puts there. */
+  slotReplaced(name: string): boolean;
+  /** Forget a session that was removed; clears the selection when it was the current one. */
+  onSessionRemoved(sessionId: string): void;
+}
+
+export const CoreContext = createContext<CoreState | null>(null);
+
+export function useCore(): CoreState {
+  const core = useContext(CoreContext);
+  if (!core) throw new Error('This component must be rendered inside NoriApp.');
+  return core;
+}

@@ -1,0 +1,1267 @@
+//! The local HTTP API the UI talks to: sessions, turns with live events, the context file, and the
+//! plugin packages. It holds no logic of its own; it wires [`nori_core`] to [`nori_pkg`].
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    convert::Infallible,
+    path::{Path,PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequest, Path as UrlPath, Query, Request, State, rejection::QueryRejection},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, Sse},
+    },
+    routing::{any, get, post},
+};
+use nori_core::{
+    Agent, AgentBuilder, AgentEvent, ContextItem, CoreResult, FileContextStore, JsonSessionStore,
+    Model, OpenAiCompatible, PluginHost, ProcessPluginSpec, Session, SessionId, UnavailableModel,
+    parse_transcript,
+};
+use nori_pkg::{Installed, Manifest, PackageManager, Source};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tokio_util::sync::CancellationToken;
+use tower_http::services::{ServeDir, ServeFile};
+
+#[derive(Clone)]
+pub struct BridgeConfig {
+    /// Holds `sessions/` and the package manager's own directories.
+    pub root: PathBuf,
+    /// Working directory of new sessions.
+    pub workspace: PathBuf,
+    /// Directory of the built UI.
+    pub static_dir: Option<PathBuf>,
+    pub port: u16,
+    pub model: Option<OpenAiCompatible>,
+    /// Rust plugins compiled into the application. None is known to the bridge itself.
+    pub extensions: Vec<Arc<dyn BridgeExtension>>,
+}
+
+/// A Rust plugin compiled into the application. It can add tools and hooks to the agent, add API
+/// routes of its own, and see every event of every turn. Each method has a default that does
+/// nothing, so an extension implements only what it needs.
+pub trait BridgeExtension: Send + Sync + 'static {
+    fn id(&self) -> &str;
+    /// Add tools, hooks, a prompt or a configuration to the agent before it is built.
+    fn agent(&self, builder: AgentBuilder) -> CoreResult<AgentBuilder> {
+        Ok(builder)
+    }
+    /// Add API routes. Their state is the bridge itself, which exposes the agent, the plugin host
+    /// and the package manager.
+    fn routes(&self, router: Router<Shared>) -> Router<Shared> {
+        router
+    }
+    /// The application is up and the state is ready to be used.
+    fn on_start(&self, _state: &Shared) {}
+    /// Every event of every turn, as it happens. Runs on the task that delivers the event, so it
+    /// must not block.
+    fn on_event(&self, _event: &AgentEvent) {}
+}
+
+/// What `build` can fail with.
+pub type BuildError = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct Inner {
+    profile_lock: Mutex<()>,
+    config: BridgeConfig,
+    agent: Agent,
+    plugins: PluginHost,
+    packages: PackageManager,
+    sessions: Mutex<HashMap<SessionId, broadcast::Sender<AgentEvent>>>,
+    /// The events of the turn that is running in each session, so a stream that opens late still
+    /// sees the turn from its start.
+    history: Mutex<HashMap<SessionId, VecDeque<AgentEvent>>>,
+    turns: Mutex<HashMap<SessionId, CancellationToken>>,
+    plugin_events: broadcast::Sender<PluginEvent>,
+    plugin_errors: Mutex<BTreeMap<String, String>>,
+    extensions: Vec<Arc<dyn BridgeExtension>>,
+}
+
+pub type Shared = Arc<Inner>;
+
+impl Inner {
+    /// The agent: sessions, turns, the context file, tools and hooks.
+    pub fn agent(&self) -> &Agent {
+        &self.agent
+    }
+    /// The process plugins that are running.
+    pub fn plugins(&self) -> &PluginHost {
+        &self.plugins
+    }
+    /// The package manager.
+    pub fn packages(&self) -> &PackageManager {
+        &self.packages
+    }
+}
+
+/// Events kept per running turn for streams that open after the turn started.
+const HISTORY_LIMIT: usize = 8192;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginEvent {
+    pub changes: Vec<nori_pkg::Change>,
+}
+
+/// Every failed request answers with `{"error": "what went wrong", "kind": "what kind of failure"}`
+/// and a status that says what the caller can do about it.
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "error": self.message, "kind": self.kind })),
+        )
+            .into_response()
+    }
+}
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            kind: "bad_request",
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            kind: "not_found",
+            message: message.into(),
+        }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            kind: "conflict",
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: "internal",
+            message: message.into(),
+        }
+    }
+}
+
+impl From<nori_core::CoreError> for ApiError {
+    fn from(error: nori_core::CoreError) -> Self {
+        use nori_core::CoreError;
+        match &error {
+            CoreError::InvalidSessionId => ApiError::not_found("session not found"),
+            CoreError::Invalid(_) => ApiError::bad_request(error.to_string()),
+            CoreError::Busy(_) | CoreError::Cancelled => ApiError::conflict(error.to_string()),
+            _ => ApiError::internal(error.to_string()),
+        }
+    }
+}
+
+impl From<nori_pkg::PkgError> for ApiError {
+    fn from(error: nori_pkg::PkgError) -> Self {
+        match &error {
+            nori_pkg::PkgError::NotInstalled(_) => ApiError::not_found(error.to_string()),
+            nori_pkg::PkgError::Io { .. } => ApiError::internal(error.to_string()),
+            _ => ApiError::bad_request(error.to_string()),
+        }
+    }
+}
+
+fn bad(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request(message)
+}
+
+/// A JSON body. A body that is missing or malformed is answered with the same JSON error shape as
+/// everything else, not with axum's plain text.
+struct ApiJson<T>(T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(value)) => Ok(ApiJson(value)),
+            Err(rejection) => Err(ApiError::bad_request(rejection.body_text())),
+        }
+    }
+}
+
+fn parse_id(id: &str) -> Result<SessionId, ApiError> {
+    id.parse()
+        .map_err(|_| ApiError::bad_request("invalid session id"))
+}
+
+pub async fn build(config: BridgeConfig) -> Result<Shared, BuildError> {
+    let sessions = config.root.join("sessions");
+    tokio::fs::create_dir_all(&sessions)
+        .await
+        .map_err(|error| nori_pkg::PkgError::Io {
+            path: sessions.clone(),
+            error: error.to_string(),
+        })?;
+    let model: Arc<dyn Model> = match config.model.clone() {
+        Some(model) => Arc::new(model),
+        None => Arc::new(UnavailableModel(
+            "no model is configured; set NORI_API_BASE, NORI_API_KEY and NORI_MODEL".into(),
+        )),
+    };
+    let mut builder = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(&sessions)),
+        Arc::new(JsonSessionStore::new(&sessions)),
+    );
+    for extension in &config.extensions {
+        builder = extension.agent(builder)?;
+    }
+    let agent = builder.build();
+    match tokio::fs::read(config.root.join("settings.json")).await {
+        Ok(bytes) => *agent.settings.write().await = serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let plugins = PluginHost::new(agent.plugins());
+    let packages = PackageManager::open(&config.root).await?;
+    let (plugin_events, _) = broadcast::channel(64);
+    let extensions = config.extensions.clone();
+    let state: Shared = Arc::new(Inner {
+        profile_lock: Mutex::new(()),
+        config,
+        agent,
+        plugins,
+        packages,
+        sessions: Mutex::new(HashMap::new()),
+        history: Mutex::new(HashMap::new()),
+        turns: Mutex::new(HashMap::new()),
+        plugin_events,
+        plugin_errors: Mutex::new(BTreeMap::new()),
+        extensions,
+    });
+    for extension in &state.extensions {
+        extension.on_start(&state);
+    }
+    sync_plugins(&state, &[]).await;
+    Ok(state)
+}
+
+pub fn router(state: Shared) -> Router {
+    let mut app = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/settings", get(settings).patch(update_settings))
+        .route("/api/models", get(models))
+        .route("/api/providers/{id}", post(provider_config))
+        .route(
+            "/api/sessions/{id}/model",
+            axum::routing::put(session_model),
+        )
+        .route(
+            "/api/sessions/{id}",
+            get(get_session)
+                .patch(rename_session)
+                .delete(delete_session),
+        )
+        .route(
+            "/api/sessions/{id}/context",
+            get(get_context).put(put_context),
+        )
+        .route("/api/sessions/{id}/attachments", post(upload_attachment).layer(DefaultBodyLimit::max(66 * 1024 * 1024)))
+        .route("/api/sessions/{id}/attachments/{file}",get(get_attachment))
+        .route("/api/sessions/{id}/journal", get(get_journal))
+        .route("/api/sessions/{id}/context/insert", post(insert_context))
+        .route("/api/sessions/{id}/messages", post(send_message))
+        .route("/api/sessions/{id}/cancel", post(cancel_turn))
+        .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/tools", get(list_tools))
+        .route("/api/prompts", get(list_prompts))
+        .route("/api/events", get(plugin_events))
+        .route("/api/plugins", get(list_plugins))
+        .route("/api/plugins/install", post(install_plugins))
+        .route("/api/plugins/update", post(update_plugins))
+        .route("/api/plugins/search", get(search_plugins))
+        .route(
+            "/api/plugins/registries",
+            get(list_registries).post(add_registry),
+        )
+        .route(
+            "/api/plugins/registries/{name}",
+            axum::routing::delete(remove_registry),
+        )
+        .route("/api/plugins/link", post(link_plugin))
+        .route("/api/plugins/{id}", get(plugin_info).delete(remove_plugin))
+        .route("/api/plugins/{id}/enable", post(enable_plugin))
+        // An unknown API path answers with the API's error shape, not with the app's page.
+        .route("/api/{*rest}", any(api_not_found));
+    for extension in &state.extensions {
+        app = extension.routes(app);
+    }
+    let mut app = app.with_state(state.clone());
+    app = app.nest_service("/pkg", ServeDir::new(state.config.root.join("packages")));
+    app = app.nest_service("/links", ServeDir::new(state.config.root.join("links")));
+    match &state.config.static_dir {
+        Some(dir) => {
+            let index = dir.join("index.html");
+            app.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
+        }
+        None => app.fallback(get(|| async {
+            "The Nori UI is not built. Run `npm run build` in apps/nori-ui."
+        })),
+    }
+}
+
+/// Serve until the process is stopped.
+pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let port = config.port;
+    let state = build(config).await?;
+    let watcher = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(1500));
+        let mut reported = None;
+        loop {
+            interval.tick().await;
+            let changes = match watcher.packages.poll_changes().await {
+                Ok(changes) => {
+                    reported = None;
+                    changes
+                }
+                Err(error) => {
+                    // Say so once per problem; a watcher that fails every tick must not flood the log.
+                    let message = error.to_string();
+                    if reported.as_deref() != Some(message.as_str()) {
+                        eprintln!("nori: watching packages failed: {message}");
+                        reported = Some(message);
+                    }
+                    continue;
+                }
+            };
+            if changes.is_empty() {
+                continue;
+            }
+            let ids: Vec<String> = changes
+                .iter()
+                .filter(|change| change.kind == nori_pkg::ChangeKind::Changed)
+                .map(|change| change.id.clone())
+                .collect();
+            sync_plugins(&watcher, &ids).await;
+            let _ = watcher.plugin_events.send(PluginEvent { changes });
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    println!("Nori is running at http://127.0.0.1:{port}");
+    axum::serve(listener, router(state)).await?;
+    Ok(())
+}
+
+async fn health(State(state): State<Shared>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "model": state.agent.settings.read().await.model.as_deref().or_else(||state.config.model.as_ref().map(|model| model.model())),
+        "workspace": state.config.workspace,
+        "root": state.config.root,
+    }))
+}
+
+async fn models(State(state): State<Shared>) -> Json<Vec<String>> {
+    Json(match &state.config.model {
+        Some(provider) => provider.list_models().await,
+        None => vec![],
+    })
+}
+
+async fn provider_config(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(action): ApiJson<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let provider = state
+        .agent
+        .plugins()
+        .read()
+        .await
+        .model_providers()
+        .remove(&id)
+        .ok_or_else(|| ApiError::not_found("模型服务商插件未启用"))?;
+    provider
+        .configure(action)
+        .await
+        .map(Json)
+        .map_err(|e| bad(e.to_string()))
+}
+
+async fn session_model(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(selection): ApiJson<Option<nori_core::ModelSelection>>,
+) -> Result<Json<Session>, ApiError> {
+    let id = parse_id(&id)?;
+    let turns = state.turns.lock().await;
+    if turns.contains_key(&id) {
+        return Err(ApiError::conflict("活动运行时无法切换模型"));
+    }
+    Ok(Json(state.agent.set_session_model(&id, selection).await?))
+}
+
+async fn settings(State(state): State<Shared>) -> Json<Value> {
+    let registry = state.agent.plugins();
+    let registry = registry.read().await;
+    Json(
+        json!({"settings": *state.agent.settings.read().await,"profiles":registry.profiles(),
+        "providers":registry.model_providers().keys().collect::<Vec<_>>(),
+        "default_model":state.config.model.as_ref().map(|m|m.model()),
+        "tools":registry.tools().into_iter().map(|(name,_)|name).collect::<Vec<_>>() }),
+    )
+}
+
+async fn update_settings(
+    State(state): State<Shared>,
+    ApiJson(patch): ApiJson<BTreeMap<String, Value>>,
+) -> Result<Json<Value>, ApiError> {
+    let profiles = state.agent.plugins().read().await.profiles();
+    let mut current = state.agent.settings.write().await;
+    let mut next = json!(*current);
+    for (key, value) in patch {
+        if next.get(&key).is_none() {
+            return Err(bad("unknown setting"));
+        }
+        next[key] = value;
+    }
+    let next: nori_core::RuntimeSettings =
+        serde_json::from_value(next).map_err(|e| bad(e.to_string()))?;
+    let task = nori_core::ModelSelection {
+        model: next.model.clone(),
+        reasoning_effort: next.reasoning_effort.clone(),
+    };
+    if !task.valid()
+        || next.profile_models.iter().any(|(id, selection)| {
+            !selection.valid()
+                || (current.profile_models.get(id) != Some(selection)
+                    && !profiles.get(id).is_some_and(|p| p.independent_model))
+        })
+    {
+        return Err(bad("invalid model or reasoning_effort"));
+    }
+    for (id, value) in &next.profile_choices {
+        if profiles.get(id).is_some_and(|p| !p.choices.contains(value))
+            && current.profile_choices.get(id) != Some(value)
+        {
+            return Err(bad("invalid profile choice"));
+        }
+    }
+    let tmp = state.config.root.join(".settings.tmp");
+    tokio::fs::write(&tmp, json!(next).to_string())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    tokio::fs::rename(tmp, state.config.root.join("settings.json"))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    *current = next;
+    Ok(Json(json!(*current)))
+}
+
+async fn list_sessions(State(state): State<Shared>) -> Result<Json<Vec<Session>>, ApiError> {
+    Ok(Json(state.agent.list_sessions().await?))
+}
+
+#[derive(Deserialize)]
+struct CreateSession {
+    profile: Option<String>,
+    model_override: Option<nori_core::ModelSelection>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    workspace: Option<PathBuf>,
+}
+
+async fn create_session(
+    State(state): State<Shared>,
+    ApiJson(body): ApiJson<CreateSession>,
+) -> Result<Json<Session>, ApiError> {
+    let _guard = state.profile_lock.lock().await;
+    if let Some(id) = &body.profile {
+        if !state
+            .agent
+            .plugins()
+            .read()
+            .await
+            .profiles()
+            .contains_key(id)
+        {
+            return Err(bad("profile unavailable"));
+        }
+        if let Some(existing) = state
+            .agent
+            .list_sessions()
+            .await?
+            .into_iter()
+            .find(|s| s.profile.as_ref() == Some(id))
+        {
+            return Ok(Json(existing));
+        }
+    }
+    let workspace = body
+        .workspace
+        .unwrap_or_else(|| state.config.workspace.clone());
+    // Tools run in this directory; a wrong one would only fail later, in the middle of a turn.
+    if !tokio::fs::metadata(&workspace)
+        .await
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
+    {
+        return Err(bad(format!("{} is not a directory", workspace.display())));
+    }
+    Ok(Json(
+        state
+            .agent
+            .create_configured_session(
+                body.title.unwrap_or_else(|| "New conversation".into()),
+                workspace,
+                body.profile,
+                body.model_override,
+            )
+            .await?,
+    ))
+}
+
+async fn get_session(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Session>, ApiError> {
+    let id = parse_id(&id)?;
+    state
+        .agent
+        .get_session(&id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("session not found"))
+}
+
+#[derive(Deserialize)]
+struct RenameSession {
+    title: Option<String>,
+    summary: Option<String>,
+    previous_summary: Option<String>,
+}
+
+async fn rename_session(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(body): ApiJson<RenameSession>,
+) -> Result<Json<Session>, ApiError> {
+    let id = parse_id(&id)?;
+    let turns = state.turns.lock().await;
+    if turns.contains_key(&id) {
+        return Err(ApiError::conflict("activity is running"));
+    }
+    match (body.title, body.summary) {
+        (Some(title), None) => Ok(Json(state.agent.rename_session(&id, title).await?)),
+        (None, Some(summary)) => {
+            if let Some(previous) = body.previous_summary {
+                let session = state
+                    .agent
+                    .get_session(&id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found("活动不存在"))?;
+                if session.summary != previous {
+                    return Err(ApiError::conflict("活动简介已更新，请重新读取后再修改。"));
+                }
+            }
+            Ok(Json(state.agent.summarize_session(&id, summary).await?))
+        }
+        _ => Err(bad("provide either title or summary")),
+    }
+}
+
+async fn delete_session(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    if state.turns.lock().await.contains_key(&id) {
+        return Err(ApiError::conflict("a turn is running in this session"));
+    }
+    if state.agent.get_session(&id).await?.is_none() {
+        return Err(ApiError::not_found("session not found"));
+    }
+    state.agent.delete_session(&id).await?;
+    state.sessions.lock().await.remove(&id);
+    state.history.lock().await.remove(&id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("no such API route")
+}
+
+async fn get_context(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    if state.agent.get_session(&id).await?.is_none() {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let path = state.agent.context_path(&id);
+    let raw = state.agent.read_context(&id).await?;
+    let items: Vec<ContextItem> = match &raw {
+        Some(raw) => parse_transcript(raw).map_err(|error| bad(error.to_string()))?,
+        None => Vec::new(),
+    };
+    Ok(Json(json!({
+        "path": path,
+        "raw": raw.map(|raw| String::from_utf8_lossy(&raw).into_owned()),
+        "items": items,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PutContext {
+    items: Vec<ContextItem>,
+}
+
+/// Everything that happened in a session, one entry per line of `log/journal.jsonl`, including what
+/// was later edited out of the context.
+async fn get_journal(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    let id = parse_id(&id)?;
+    if state.agent.get_session(&id).await?.is_none() {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let path = state
+        .agent
+        .context_path(&id)
+        .parent()
+        .map(|dir| dir.join("log").join("journal.jsonl"))
+        .ok_or_else(|| bad("the session has no directory"))?;
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(ApiError::internal(format!("{}: {error}", path.display())));
+        }
+    };
+    Ok(Json(
+        text.lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect(),
+    ))
+}
+
+async fn put_context(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(body): ApiJson<PutContext>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    if state.turns.lock().await.contains_key(&id) {
+        return Err(ApiError::conflict("a turn is running in this session"));
+    }
+    state.agent.write_context(&id, &body.items).await?;
+    Ok(Json(json!({ "ok": true, "items": body.items.len() })))
+}
+
+#[derive(Deserialize)]
+struct SendMessage {
+    text: String,
+    #[serde(default)]
+    attachments: Vec<Value>,
+    #[serde(default)]
+    wait: bool,
+    parent: Option<String>,
+    #[serde(default)]
+    sender: nori_core::MessageSender,
+}
+
+async fn send_message(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(body): ApiJson<SendMessage>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    if body.text.trim().is_empty() && body.attachments.is_empty() {
+        return Err(bad("the message is empty"));
+    }
+    if body.attachments.len()>8 {return Err(bad("每条消息最多 8 个附件"));}
+    let mut turns = state.turns.lock().await;
+    if turns.contains_key(&id) {
+        return Err(ApiError::conflict(
+            "a turn is already running in this session",
+        ));
+    }
+    let session = state
+        .agent
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    if let Some(profile) = session.profile
+        && !state
+            .agent
+            .plugins()
+            .read()
+            .await
+            .profiles()
+            .contains_key(&profile)
+    {
+        return Err(ApiError::conflict("profile unavailable"));
+    }
+    let cancellation = if let Some(parent) = body.parent {
+        let token = turns
+            .get(&parse_id(&parent)?)
+            .filter(|token| !token.is_cancelled())
+            .ok_or_else(|| ApiError::conflict("parent inactive"))?;
+        token.child_token()
+    } else {
+        CancellationToken::new()
+    };
+    turns.insert(id.clone(), cancellation.clone());
+    drop(turns);
+    let wait = body.wait;
+    let events = state
+        .sessions
+        .lock()
+        .await
+        .entry(id.clone())
+        .or_insert_with(|| broadcast::channel(512).0)
+        .clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    state
+        .history
+        .lock()
+        .await
+        .insert(id.clone(), VecDeque::new());
+    let turn = {
+        let state = state.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            state
+                .agent
+                .send_content(&id, body.text, body.attachments, body.sender, cancellation, tx)
+                .await
+        })
+    };
+    let cleanup = state.clone();
+    let finished = tokio::spawn(async move {
+        let mut reply = String::new();
+        while let Some(event) = rx.recv().await {
+            if wait {
+                match &event {
+                    AgentEvent::TextDelta { text, .. } => reply.push_str(text),
+                    AgentEvent::ToolStarted { .. } => reply.clear(),
+                    _ => (),
+                }
+            }
+            // Broadcast and record under one lock, so a stream that opens at any moment sees every
+            // event exactly once: either replayed from the history or live, never both.
+            let mut history = cleanup.history.lock().await;
+            for extension in &cleanup.extensions {
+                extension.on_event(&event);
+            }
+            let _ = events.send(event.clone());
+            let entries = history.entry(id.clone()).or_default();
+            if entries.len() >= HISTORY_LIMIT {
+                entries.pop_front();
+            }
+            entries.push_back(event);
+        }
+        let outcome = turn.await;
+        if let Err(join) = &outcome {
+            // The turn's own errors are reported as events; reaching here means the task itself died.
+            let error = format!("the turn stopped unexpectedly: {join}");
+            let _ = cleanup.agent.fail_session(&id, &error).await;
+            let _ = events.send(AgentEvent::TurnFailed {
+                session_id: id.clone(),
+                error,
+            });
+        }
+        cleanup.history.lock().await.remove(&id);
+        cleanup.turns.lock().await.remove(&id);
+        match outcome {
+            Ok(Ok(outcome)) => {
+                json!({"outcome":outcome,"reply":if outcome==nori_core::TurnOutcome::Completed{reply}else{String::new()}})
+            }
+            Ok(Err(e)) => json!({"outcome":"failed","error":e.to_string()}),
+            Err(e) => json!({"outcome":"failed","error":e.to_string()}),
+        }
+    });
+    if wait {
+        return Ok(Json(
+            finished
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct UploadAttachment { name:String, mime_type:String, data:String }
+
+async fn upload_attachment(State(state):State<Shared>,UrlPath(raw_id):UrlPath<String>,ApiJson(body):ApiJson<UploadAttachment>)->Result<Json<Value>,ApiError>{
+    let id=parse_id(&raw_id)?;
+    if state.turns.lock().await.contains_key(&id){return Err(ApiError::conflict("活动运行时不能上传附件"));}
+    if state.agent.get_session(&id).await?.is_none(){return Err(ApiError::not_found("activity not found"));}
+    let mime=body.mime_type.to_ascii_lowercase();
+    let modality=if mime.starts_with("image/"){"image"}else if mime.starts_with("audio/"){"audio"}else if mime.starts_with("video/"){"video"}else{return Err(bad("只支持图片、音频和视频附件"));};
+    let encoded=body.data.strip_prefix("data:").and_then(|s|s.split_once(',').map(|(_,d)|d)).ok_or_else(||bad("attachment must be a data URL"))?;
+    let limit=if modality=="video"{48*1024*1024}else{20*1024*1024};
+    use base64::Engine;
+    let bytes=base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_|bad("invalid base64 attachment"))?;
+    if bytes.is_empty()||bytes.len()>limit{return Err(bad("附件大小超限（图片/音频 20MB，视频 48MB）"));}
+    let safe=Path::new(&body.name).file_name().and_then(|n|n.to_str()).unwrap_or("attachment").chars().filter(|c|c.is_ascii_alphanumeric()||"._-".contains(*c)).take(80).collect::<String>();
+    let path=state.agent.context_path(&id).parent().ok_or_else(||ApiError::internal("activity directory unavailable"))?.join("attachments").join(format!("{}-{}",uuid::Uuid::new_v4(),if safe.is_empty(){"attachment".into()}else{safe}));
+    tokio::fs::create_dir_all(path.parent().unwrap()).await.map_err(|e|ApiError::internal(e.to_string()))?;
+    tokio::fs::write(&path,&bytes).await.map_err(|e|ApiError::internal(e.to_string()))?;
+    Ok(Json(json!({"id":path.file_name().unwrap().to_string_lossy(),"name":body.name,"mime_type":mime,"modality":modality,"size":bytes.len(),"path":path.strip_prefix(state.agent.context_path(&id).parent().unwrap()).unwrap().to_string_lossy()})))
+}
+
+async fn get_attachment(State(state):State<Shared>,UrlPath((raw_id,file)):UrlPath<(String,String)>)->Result<Response,ApiError>{
+    let id=parse_id(&raw_id)?;
+    if state.agent.get_session(&id).await?.is_none(){return Err(ApiError::not_found("activity not found"));}
+    if file.contains('/')||file.contains('\\')||file.contains("..") {return Err(bad("invalid attachment name"));}
+    let path=state.agent.context_path(&id).parent().ok_or_else(||ApiError::not_found("attachment not found"))?.join("attachments").join(file);
+    let data=tokio::fs::read(&path).await.map_err(|_|ApiError::not_found("attachment not found"))?;
+    if data.len()>48*1024*1024{return Err(bad("attachment is too large"));}
+    let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("");
+    let mime=match ext.to_ascii_lowercase().as_str(){"png"=>"image/png","jpg"|"jpeg"=>"image/jpeg","gif"=>"image/gif","webp"=>"image/webp","svg"=>"image/svg+xml","mp3"=>"audio/mpeg","wav"=>"audio/wav","mp4"=>"video/mp4","webm"=>"video/webm",_=>"application/octet-stream"};
+    Ok(([(axum::http::header::CONTENT_TYPE,mime),(axum::http::header::X_CONTENT_TYPE_OPTIONS,"nosniff")],data).into_response())
+}
+
+async fn cancel_turn(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    let token = state.turns.lock().await.get(&id).cloned();
+    match token {
+        Some(token) => {
+            token.cancel();
+            Ok(Json(json!({ "ok": true })))
+        }
+        None => Err(ApiError::conflict("no turn is running in this session")),
+    }
+}
+
+async fn session_events(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let id = parse_id(&id)?;
+    let sender = state
+        .sessions
+        .lock()
+        .await
+        .entry(id.clone())
+        .or_insert_with(|| broadcast::channel(512).0)
+        .clone();
+    let history = state.history.lock().await;
+    let replay = history
+        .get(&id)
+        .map(|events| events.iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let missed_id = id.clone();
+    let live = BroadcastStream::new(sender.subscribe()).filter_map(move |event| match event {
+        Ok(event) => Event::default()
+            .json_data(event)
+            .ok()
+            .map(Ok::<_, Infallible>),
+        // A client that fell behind is told so and reloads from the context file, instead of
+        // silently missing what the turn did.
+        Err(BroadcastStreamRecvError::Lagged(missed)) => Event::default()
+            .json_data(
+                json!({ "type": "stream_lagged", "session_id": missed_id, "missed": missed }),
+            )
+            .ok()
+            .map(Ok),
+    });
+    drop(history);
+    let replay = tokio_stream::iter(
+        replay
+            .into_iter()
+            .filter_map(|event| Event::default().json_data(event).ok())
+            .map(Ok::<_, Infallible>),
+    );
+    Ok(Sse::new(replay.chain(live)).keep_alive(axum::response::sse::KeepAlive::default()))
+}
+
+async fn plugin_events(
+    State(state): State<Shared>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let stream = BroadcastStream::new(state.plugin_events.subscribe()).filter_map(|event| {
+        let event = event.ok()?;
+        Event::default().json_data(event).ok().map(Ok)
+    });
+    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
+}
+
+async fn list_tools(State(state): State<Shared>) -> Json<Vec<Value>> {
+    let plugins = state.agent.plugins();
+    let registry = plugins.read().await;
+    Json(
+        registry
+            .tools()
+            .into_iter()
+            .map(|(name, tool)| json!({ "name": name, "description": tool.description() }))
+            .collect(),
+    )
+}
+
+/// The named pieces the system prompt is made of: the agent's own and every enabled plugin's.
+async fn list_prompts(State(state): State<Shared>) -> Json<Vec<Value>> {
+    let sections = state.agent.prompt_sections().await;
+    Json(
+        sections
+            .into_iter()
+            .map(|section| {
+                json!({ "name": section.name, "text": section.text, "priority": section.priority })
+            })
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+struct InsertContext {
+    source: String,
+    items: Vec<ContextItem>,
+}
+
+/// Insert items into a session's context through the same path the `context_insert` tool takes.
+async fn insert_context(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(body): ApiJson<InsertContext>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    if state.agent.get_session(&id).await?.is_none() {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let items = state
+        .agent
+        .insert_context(&id, &body.source, body.items)
+        .await?;
+    let sender = state
+        .sessions
+        .lock()
+        .await
+        .entry(id.clone())
+        .or_insert_with(|| broadcast::channel(512).0)
+        .clone();
+    let _ = sender.send(AgentEvent::ContextInserted {
+        session_id: id,
+        source: body.source,
+        items: items.clone(),
+    });
+    Ok(Json(json!({ "ok": true, "items": items.len() })))
+}
+
+#[derive(Serialize)]
+struct PluginView {
+    #[serde(flatten)]
+    installed: Installed,
+    running: bool,
+    error: Option<String>,
+    ui: Option<String>,
+    has_process: bool,
+    /// How many named pieces of the system prompt the plugin contributes.
+    prompts: usize,
+}
+
+async fn plugin_views(state: &Shared) -> Vec<PluginView> {
+    let running = state.plugins.running().await;
+    let errors = state.plugin_errors.lock().await.clone();
+    let sections = state.agent.plugins().read().await.prompt_sections();
+    let mut views = Vec::new();
+    for installed in state.packages.list().await {
+        let manifest = state.packages.manifest(&installed.id).await.ok();
+        let ui = manifest
+            .as_ref()
+            .and_then(|manifest| manifest.ui.as_ref())
+            .map(|ui| {
+                let base = match installed.source {
+                    Source::Link { .. } => format!("/links/{}", installed.id),
+                    _ => format!("/pkg/{}/{}", installed.id, installed.version),
+                };
+                format!("{base}/{}", ui.module)
+            });
+        views.push(PluginView {
+            running: running.contains(&installed.id),
+            error: errors.get(&installed.id).cloned(),
+            ui,
+            has_process: manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.entry.is_some()),
+            prompts: sections
+                .iter()
+                .filter(|(owner, _)| owner == &installed.id)
+                .count(),
+            installed,
+        });
+    }
+    views
+}
+
+async fn list_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
+    Json(plugin_views(&state).await)
+}
+
+async fn plugin_info(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Json<nori_pkg::PackageInfo> {
+    Json(state.packages.info(&id).await)
+}
+
+#[derive(Deserialize)]
+struct Specs {
+    specs: Vec<String>,
+}
+
+async fn install_plugins(
+    State(state): State<Shared>,
+    ApiJson(body): ApiJson<Specs>,
+) -> Result<Json<nori_pkg::InstallReport>, ApiError> {
+    let report = state
+        .packages
+        .install(&body.specs, &state.config.workspace)
+        .await?;
+    sync_plugins(&state, &[]).await;
+    let _ = state.plugin_events.send(PluginEvent {
+        changes: Vec::new(),
+    });
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+struct Ids {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+async fn update_plugins(
+    State(state): State<Shared>,
+    ApiJson(body): ApiJson<Ids>,
+) -> Result<Json<nori_pkg::InstallReport>, ApiError> {
+    let report = state.packages.update(&body.ids).await?;
+    sync_plugins(&state, &[]).await;
+    let _ = state.plugin_events.send(PluginEvent {
+        changes: Vec::new(),
+    });
+    Ok(Json(report))
+}
+
+async fn remove_plugin(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let removed = state.packages.remove(&id).await?;
+    sync_plugins(&state, &[]).await;
+    let _ = state.plugin_events.send(PluginEvent {
+        changes: Vec::new(),
+    });
+    Ok(Json(json!({ "removed": removed })))
+}
+
+#[derive(Deserialize)]
+struct Enabled {
+    enabled: bool,
+}
+
+async fn enable_plugin(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(body): ApiJson<Enabled>,
+) -> Result<Json<Value>, ApiError> {
+    state.packages.set_enabled(&id, body.enabled).await?;
+    sync_plugins(&state, &[]).await;
+    let _ = state.plugin_events.send(PluginEvent {
+        changes: Vec::new(),
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct Search {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search_plugins(
+    State(state): State<Shared>,
+    query: Result<Query<Search>, QueryRejection>,
+) -> Result<Json<Vec<nori_pkg::SearchHit>>, ApiError> {
+    let Query(query) = query.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    Ok(Json(state.packages.search(&query.q).await))
+}
+
+async fn list_registries(State(state): State<Shared>) -> Json<Vec<nori_pkg::Registry>> {
+    Json(state.packages.registries().await)
+}
+
+async fn remove_registry(
+    State(state): State<Shared>,
+    UrlPath(name): UrlPath<String>,
+) -> Result<Json<Vec<nori_pkg::Registry>>, ApiError> {
+    state.packages.remove_registry(&name).await?;
+    Ok(Json(state.packages.registries().await))
+}
+
+#[derive(Deserialize)]
+struct RegistryBody {
+    name: String,
+    url: String,
+}
+
+async fn add_registry(
+    State(state): State<Shared>,
+    ApiJson(body): ApiJson<RegistryBody>,
+) -> Result<Json<Vec<nori_pkg::Registry>>, ApiError> {
+    state.packages.add_registry(&body.name, &body.url).await?;
+    Ok(Json(state.packages.registries().await))
+}
+
+#[derive(Deserialize)]
+struct LinkBody {
+    path: PathBuf,
+}
+
+async fn link_plugin(
+    State(state): State<Shared>,
+    ApiJson(body): ApiJson<LinkBody>,
+) -> Result<Json<Installed>, ApiError> {
+    let installed = state.packages.link(&body.path).await?;
+    sync_plugins(&state, &[]).await;
+    let _ = state.plugin_events.send(PluginEvent {
+        changes: Vec::new(),
+    });
+    Ok(Json(installed))
+}
+
+/// Make the running process plugins match the installed, enabled packages. Dependencies start first.
+async fn sync_plugins(state: &Shared, restart: &[String]) {
+    let mut manifests: BTreeMap<String, Manifest> = BTreeMap::new();
+    let mut unreadable: Vec<(String, String)> = Vec::new();
+    for installed in state.packages.list().await {
+        if !installed.enabled {
+            continue;
+        }
+        match state.packages.manifest(&installed.id).await {
+            Ok(manifest) if manifest.entry.is_some() => {
+                manifests.insert(manifest.id.clone(), manifest);
+            }
+            Ok(_) => {}
+            // A package whose manifest cannot be read is not silently skipped: the plugins page says why.
+            Err(error) => unreadable.push((installed.id, format!("清单读取失败：{error}"))),
+        }
+    }
+    let wanted: Vec<String> = manifests.keys().cloned().collect();
+    for id in state.plugins.running().await {
+        if !wanted.contains(&id) {
+            let _ = state.plugins.stop(&id).await;
+            state.plugin_errors.lock().await.remove(&id);
+        }
+    }
+    let mut errors = state.plugin_errors.lock().await;
+    errors.retain(|id, _| wanted.contains(id));
+    errors.extend(unreadable);
+    for id in dependency_order(&manifests) {
+        if !restart.contains(&id) && state.plugins.running().await.contains(&id) {
+            continue;
+        }
+        let manifest = &manifests[&id];
+        let Some(dir) = state.packages.package_dir(&id).await else {
+            errors.insert(id, "包目录不存在".to_owned());
+            continue;
+        };
+        let Some(entry) = manifest.entry.clone() else {
+            continue;
+        };
+        let mut env = entry.env;
+        env.insert(
+            "NORI_BRIDGE_URL".into(),
+            format!("http://127.0.0.1:{}", state.config.port),
+        );
+        env.insert("NORI_HOME".into(),state.config.root.to_string_lossy().into_owned());
+        env.insert(
+            "NORI_PLUGIN_DATA".into(),
+            state
+                .config
+                .root
+                .join("plugin-data")
+                .join(&id)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let spec = ProcessPluginSpec {
+            id: id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            dir,
+            command: entry.command,
+            env,
+        };
+        match state.plugins.start(spec).await {
+            Ok(()) => {
+                errors.remove(&id);
+            }
+            Err(error) => {
+                errors.insert(id, error.to_string());
+            }
+        }
+    }
+}
+
+/// Package ids with every dependency before the package that needs it. A cycle is broken by id order.
+fn dependency_order(manifests: &BTreeMap<String, Manifest>) -> Vec<String> {
+    fn visit(
+        id: &str,
+        manifests: &BTreeMap<String, Manifest>,
+        visiting: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if visited.contains(id) || !visiting.insert(id.to_owned()) {
+            return;
+        }
+        if let Some(manifest) = manifests.get(id) {
+            for dependency in manifest.dependencies.keys() {
+                if manifests.contains_key(dependency) {
+                    visit(dependency, manifests, visiting, visited, order);
+                }
+            }
+        }
+        visiting.remove(id);
+        if visited.insert(id.to_owned()) {
+            order.push(id.to_owned());
+        }
+    }
+    let mut order = Vec::new();
+    let (mut visiting, mut visited) = (BTreeSet::new(), BTreeSet::new());
+    for id in manifests.keys() {
+        visit(id, manifests, &mut visiting, &mut visited, &mut order);
+    }
+    order
+}

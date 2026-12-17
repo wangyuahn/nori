@@ -1,0 +1,83 @@
+//! Starts, stops and restarts process plugins in a registry. A package that changes on disk is
+//! restarted here; nothing else in the core needs to know.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use tokio::sync::{Mutex, RwLock};
+
+use crate::{CoreResult, PluginRegistry, ProcessPlugin, ProcessPluginSpec};
+
+pub struct PluginHost {
+    registry: Arc<RwLock<PluginRegistry>>,
+    running: Mutex<BTreeMap<String, ProcessPluginSpec>>,
+}
+
+impl PluginHost {
+    pub fn new(registry: Arc<RwLock<PluginRegistry>>) -> Self {
+        Self {
+            registry,
+            running: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn registry(&self) -> Arc<RwLock<PluginRegistry>> {
+        self.registry.clone()
+    }
+
+    /// Start a plugin, replacing a running one with the same id.
+    pub async fn start(&self, spec: ProcessPluginSpec) -> CoreResult<()> {
+        // Keep the live registration until the replacement has completed describe.
+        let plugin = ProcessPlugin::spawn(spec.clone()).await?;
+        self.registry.write().await.replace(plugin)?;
+        self.running.lock().await.insert(spec.id.clone(), spec);
+        Ok(())
+    }
+
+    pub async fn stop(&self, id: &str) -> CoreResult<bool> {
+        let removed = self.running.lock().await.remove(id).is_some();
+        self.registry.write().await.unregister(id);
+        Ok(removed)
+    }
+
+    pub async fn restart(&self, id: &str) -> CoreResult<()> {
+        let spec = self
+            .running
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| crate::CoreError::Plugin(format!("plugin `{id}` is not running")))?;
+        self.start(spec).await
+    }
+
+    /// Make the running plugins match `wanted`: start or replace what is missing or different, stop
+    /// what is no longer wanted. Returns the ids that were started.
+    pub async fn sync(&self, wanted: Vec<ProcessPluginSpec>) -> CoreResult<Vec<String>> {
+        let mut started = Vec::new();
+        let wanted_ids: Vec<String> = wanted.iter().map(|spec| spec.id.clone()).collect();
+        let current: Vec<String> = self.running.lock().await.keys().cloned().collect();
+        for id in current {
+            if !wanted_ids.contains(&id) {
+                self.stop(&id).await?;
+            }
+        }
+        for spec in wanted {
+            let unchanged = self.running.lock().await.get(&spec.id) == Some(&spec);
+            if !unchanged {
+                self.start(spec.clone()).await?;
+                started.push(spec.id);
+            }
+        }
+        Ok(started)
+    }
+
+    pub async fn running(&self) -> Vec<String> {
+        self.running.lock().await.keys().cloned().collect()
+    }
+
+    pub async fn stop_all(&self) {
+        for id in self.running().await {
+            let _ = self.stop(&id).await;
+        }
+    }
+}

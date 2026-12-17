@@ -1,0 +1,26 @@
+{
+  "packages": {
+    "guard": {
+      "description": "示例进程插件：count_words 工具、拦截 rm -rf / 的 before_tool 处理器、一段提示词。",
+      "versions": {
+        "0.1.0": {
+          "archive": "dist/guard-0.1.0.tar.gz",
+          "sha256": "0d7d554fecf0e734348ccd6f0b52f34a6cd6c7cd688924d7c97a6035cd00d143",
+          "dependencies": {}
+        }
+      }
+    },
+    "hello-ui": {
+      "description": "示例界面插件：一个路由、一个顶栏组件和一条命令。",
+      "versions": {
+        "0.1.0": {
+          "archive": "dist/hello-ui-0.1.0.tar.gz",
+          "sha256": "7d3423d7b815092068b5d04717680c70cb606152932e9316a881e07b4449d29c",
+          "dependencies": {
+            "guard": "0.1.0"
+          }
+        }
+      }
+    }
+  }
+}

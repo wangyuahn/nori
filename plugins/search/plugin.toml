@@ -1,0 +1,7 @@
+id = "search"
+name = "Search"
+version = "0.1.0"
+description = "搜索公开资料。支持 Wikipedia 和自建 SearXNG。"
+
+[entry]
+command = ["python3", "-u", "main.py"]

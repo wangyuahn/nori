@@ -1,0 +1,7 @@
+id = "mcp"
+name = "MCP"
+version = "0.1.0"
+description = "连接本地 stdio MCP 服务，将每个工具独立注册到全局权限。"
+
+[entry]
+command = ["python3", "-u", "main.py"]

@@ -1,0 +1,11 @@
+id = "hello-ui"
+name = "Hello UI"
+version = "0.1.0"
+description = "示例界面插件：一个路由、一个顶栏组件和一条命令。"
+license = "MIT"
+
+[dependencies]
+guard = "0.1.0"
+
+[ui]
+module = "ui/index.js"

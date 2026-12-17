@@ -1,0 +1,16 @@
+{
+  "name": "@nori/markdown",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/embed-katex-css.mjs && node ../../apps/nori-ui/scripts/build-ui-plugin.mjs src/index.jsx package/ui/index.js",
+    "build:css": "node scripts/embed-katex-css.mjs",
+    "test": "node --test test/render.test.mjs"
+  },
+  "devDependencies": {
+    "highlight.js": "^11.13.0",
+    "katex": "^0.19.1",
+    "markdown-it": "^14.1.1",
+    "markdown-it-footnote": "^4.1.0"
+  }
+}

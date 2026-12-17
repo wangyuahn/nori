@@ -1,0 +1,8 @@
+id = "guard"
+name = "Guard"
+version = "0.1.0"
+description = "示例进程插件：count_words 工具、拦截 rm -rf / 的 before_tool 处理器、一段提示词。"
+license = "MIT"
+
+[entry]
+command = ["python3", "main.py"]

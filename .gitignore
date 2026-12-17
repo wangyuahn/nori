@@ -1,0 +1,8 @@
+/target/
+/vendor/
+*.log
+.DS_Store
+node_modules/
+dist/
+__pycache__/
+plugins/markdown/src/generated/

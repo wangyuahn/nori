@@ -1,0 +1,1350 @@
+use std::{collections::VecDeque, path::Path, sync::Arc};
+
+use async_trait::async_trait;
+use nori_core::{
+    Agent, AgentConfig, AgentEvent, ContextItem, CoreError, CoreResult, Event, EventContext,
+    FileContextStore, Hook, JsonSessionStore, Model, ModelEvent, ModelEventStream, ModelRequest,
+    Plugin, PluginManifest, PromptSection, Role, Session, SessionId, SessionStatus, SessionStore,
+    Tool, ToolContext, ToolResult, TurnOutcome, parse_transcript,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+type Script = Vec<CoreResult<ModelEvent>>;
+
+#[derive(Default)]
+struct ScriptedModel {
+    scripts: Mutex<VecDeque<Script>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl ScriptedModel {
+    fn new(scripts: impl IntoIterator<Item = Script>) -> Self {
+        Self {
+            scripts: Mutex::new(scripts.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Model for ScriptedModel {
+    async fn stream(&self, request: ModelRequest) -> CoreResult<ModelEventStream> {
+        self.requests.lock().await.push(request);
+        let script = self
+            .scripts
+            .lock()
+            .await
+            .pop_front()
+            .ok_or_else(|| CoreError::Model("no scripted response".into()))?;
+        let (tx, rx) = mpsc::channel(script.len().max(1));
+        for event in script {
+            tx.send(event)
+                .await
+                .map_err(|error| CoreError::Model(error.to_string()))?;
+        }
+        Ok(rx)
+    }
+}
+
+/// Sends its script, then keeps the stream open until the receiver is dropped.
+struct HeldStreamModel {
+    script: Mutex<Option<Script>>,
+    _held: Mutex<Option<mpsc::Sender<CoreResult<ModelEvent>>>>,
+}
+
+#[async_trait]
+impl Model for HeldStreamModel {
+    async fn stream(&self, _request: ModelRequest) -> CoreResult<ModelEventStream> {
+        let script = self.script.lock().await.take().unwrap_or_default();
+        let (tx, rx) = mpsc::channel(script.len().max(1));
+        for event in script {
+            let _ = tx.send(event).await;
+        }
+        *self._held.lock().await = Some(tx);
+        Ok(rx)
+    }
+}
+
+struct EchoTool;
+
+#[async_trait]
+impl Tool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "Return the supplied text."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object", "properties":{"text":{"type":"string"}}, "required":["text"]})
+    }
+    async fn execute(&self, _context: ToolContext, arguments: Value) -> CoreResult<ToolResult> {
+        Ok(ToolResult::success(
+            arguments["text"].as_str().unwrap_or_default(),
+        ))
+    }
+}
+
+struct EchoPlugin;
+
+#[async_trait]
+impl Plugin for EchoPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "echo".into(),
+            version: "1".into(),
+            display_name: "Echo".into(),
+            description: "Echo test tool".into(),
+            priority: 0,
+        }
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(EchoTool)]
+    }
+}
+
+/// A tool that edits the session's context file the way the model would with `write`.
+struct RewriteContextTool;
+
+#[async_trait]
+impl Tool for RewriteContextTool {
+    fn name(&self) -> &str {
+        "rewrite_context"
+    }
+    fn description(&self) -> &str {
+        "Replace the context file with one item."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        let path = context.session_dir.join("transcript.json");
+        let items = vec![ContextItem::user("rewritten by the model")];
+        tokio::fs::write(&path, nori_core::serialize_transcript(&items)?)
+            .await
+            .map_err(|error| CoreError::Context(error.to_string()))?;
+        Ok(ToolResult::success("rewritten"))
+    }
+}
+
+fn ok(events: impl IntoIterator<Item = ModelEvent>) -> Script {
+    events.into_iter().map(Ok).collect()
+}
+
+fn agent_with(model: Arc<dyn Model>, root: &Path) -> Agent {
+    Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(root)),
+        Arc::new(JsonSessionStore::new(root)),
+    )
+    .build()
+}
+
+fn transcript(root: &Path, id: &SessionId) -> Vec<ContextItem> {
+    let raw = std::fs::read(root.join(id.to_string()).join("transcript.json")).unwrap();
+    parse_transcript(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn reasoning_is_kept_in_the_context_and_streamed_as_its_own_event() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ReasoningDelta("I should ".into()),
+            ModelEvent::ReasoningDelta("use echo.".into()),
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "echo".into(),
+                arguments: json!({"text":"hi"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([
+            ModelEvent::ReasoningDelta("All done.".into()),
+            ModelEvent::TextDelta("Done.".into()),
+            ModelEvent::Finished,
+        ]),
+    ]));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .build();
+    let session = agent.create_session("test", dir.path()).await.unwrap();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(
+            &session.id,
+            "Run the check",
+            CancellationToken::new(),
+            event_tx,
+        )
+        .await
+        .unwrap();
+
+    let mut observed = String::new();
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::ReasoningDelta { text, .. } = event {
+            observed.push_str(&text);
+        }
+    }
+    assert_eq!(observed, "I should use echo.All done.");
+
+    // The reasoning sits beside the text of its round, not in it.
+    let items = transcript(dir.path(), &session.id);
+    let assistant: Vec<&ContextItem> = items
+        .iter()
+        .filter(|item| item.role == Role::Assistant)
+        .collect();
+    assert_eq!(assistant[0].extra["reasoning"], json!("I should use echo."));
+    assert_eq!(assistant[0].content, "");
+    assert_eq!(assistant[1].extra["reasoning"], json!("All done."));
+    assert_eq!(assistant[1].content, "Done.");
+}
+
+#[tokio::test]
+async fn runs_tools_and_writes_every_round_to_the_context_file() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::TextDelta("Checking ".into()),
+            ModelEvent::TextDelta("the request.".into()),
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "echo".into(),
+                arguments: json!({"text":"tool result"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .build();
+    let session = agent.create_session("test", dir.path()).await.unwrap();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+    let outcome = agent
+        .send_user_message(
+            &session.id,
+            "Run the check",
+            CancellationToken::new(),
+            event_tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let mut observed_text = String::new();
+    let (mut tool_started, mut tool_finished) = (false, false);
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            AgentEvent::TextDelta { text, .. } => observed_text.push_str(&text),
+            AgentEvent::ToolStarted { call, .. } => tool_started = call.name == "echo",
+            AgentEvent::ToolFinished { result, .. } => {
+                tool_finished = result.content == "tool result"
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(observed_text, "Checking the request.Done.");
+    assert!(tool_started && tool_finished);
+
+    let items = transcript(dir.path(), &session.id);
+    let roles: Vec<Role> = items.iter().map(|item| item.role).collect();
+    assert_eq!(
+        roles,
+        [
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::User,
+            Role::Assistant
+        ]
+    );
+    assert_eq!(items[0].content, "Run the check");
+    assert_eq!(items[1].content, "Checking the request.");
+    assert_eq!(items[1].tool_calls.len(), 1);
+    assert_eq!(items[2].content, "tool result");
+    assert!(items[3].is_note() && items[3].content.contains("round 1"));
+    assert_eq!(items[4].content, "Done.");
+
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].system.contains("transcript.json"));
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "echo"));
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "bash"));
+    assert_eq!(requests[1].items[2].content, "tool result");
+    assert_eq!(requests[1].items.len(), 4);
+}
+
+#[tokio::test]
+async fn an_edit_made_by_a_tool_mid_turn_is_what_gets_sent_next() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "rewrite_context".into(),
+                arguments: json!({"context_reason":"保留必要的任务记录。"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("test", 0, Arc::new(RewriteContextTool))
+    .unwrap()
+    .build();
+    let session = agent.create_session("edit", dir.path()).await.unwrap();
+    let (events, mut event_rx) = mpsc::unbounded_channel();
+
+    agent
+        .send_user_message(&session.id, "first", CancellationToken::new(), events)
+        .await
+        .unwrap();
+
+    let requests = model.requests.lock().await;
+    let sent = &requests[1].items;
+    assert_eq!(sent[0].content, "rewritten by the model");
+    assert_eq!(sent[1].tool_calls[0].name, "rewrite_context");
+    assert_eq!(sent[2].content, "rewritten");
+    assert_eq!(sent[2].extra["context_reason"], "保留必要的任务记录。");
+    assert!(sent[3].is_note() && sent[3].content.contains("edited context"));
+    let mut edited = false;
+    while let Ok(event) = event_rx.try_recv() {
+        edited |= matches!(event, AgentEvent::ContextEdited { edit, .. } if edit.reason.as_deref()==Some("保留必要的任务记录。"));
+    }
+    assert!(edited);
+}
+
+#[tokio::test]
+async fn unexplained_edits_keep_the_original_context_and_report_failure() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "no-reason".into(),
+                name: "rewrite_context".into(),
+                arguments: json!({}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("test", 0, Arc::new(RewriteContextTool))
+    .unwrap()
+    .build();
+    let session = agent.create_session("edit", dir.path()).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "original", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    let requests = model.requests.lock().await;
+    let items = &requests[1].items;
+    assert_eq!(items[0].content, "original");
+    assert!(items[2].is_error && items[2].content.contains("context_reason"));
+    assert!(!items[2].extra.contains_key("context_reason"));
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::ContextEdited { .. }))
+    );
+}
+
+#[tokio::test]
+async fn an_edit_made_between_turns_is_the_context_the_next_turn_starts_from() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([ModelEvent::TextDelta("First.".into()), ModelEvent::Finished]),
+        ok([
+            ModelEvent::TextDelta("Second.".into()),
+            ModelEvent::Finished,
+        ]),
+    ]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("between", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "one", CancellationToken::new(), events.clone())
+        .await
+        .unwrap();
+
+    let edited = vec![ContextItem::user("replaced by the user")];
+    agent.write_context(&session.id, &edited).await.unwrap();
+    agent
+        .send_user_message(&session.id, "two", CancellationToken::new(), events)
+        .await
+        .unwrap();
+
+    let requests = model.requests.lock().await;
+    let sent: Vec<&str> = requests[1]
+        .items
+        .iter()
+        .map(|item| item.content.as_str())
+        .collect();
+    assert_eq!(sent[0], "replaced by the user");
+    assert_eq!(sent[1], "two");
+}
+
+#[tokio::test]
+async fn a_context_the_provider_rejects_is_restored_and_the_turn_continues() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([ModelEvent::TextDelta("First.".into()), ModelEvent::Finished]),
+        vec![Err(CoreError::ModelRejected {
+            status: 400,
+            body: "invalid".into(),
+        })],
+        ok([
+            ModelEvent::TextDelta("Second.".into()),
+            ModelEvent::Finished,
+        ]),
+    ]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("reject", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "one", CancellationToken::new(), events.clone())
+        .await
+        .unwrap();
+    agent
+        .write_context(&session.id, &[ContextItem::user("broken edit")])
+        .await
+        .unwrap();
+
+    let outcome = agent
+        .send_user_message(&session.id, "two", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let requests = model.requests.lock().await;
+    assert_eq!(requests[1].items[0].content, "broken edit");
+    assert_eq!(requests[2].items[0].content, "one");
+    assert!(
+        requests[2].items[2]
+            .content
+            .contains("the provider rejected your edited context")
+    );
+    let items = transcript(dir.path(), &session.id);
+    assert_eq!(items.last().unwrap().content, "Second.");
+}
+
+#[tokio::test]
+async fn cancelling_closes_the_tool_calls_the_model_had_requested() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(HeldStreamModel {
+        script: Mutex::new(Some(ok([
+            ModelEvent::TextDelta("partial".into()),
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "echo".into(),
+                arguments: json!({"text":"never"}),
+            },
+        ]))),
+        _held: Mutex::new(None),
+    });
+    let agent = Arc::new(agent_with(model, dir.path()));
+    let session = agent.create_session("cancel", dir.path()).await.unwrap();
+    let cancellation = CancellationToken::new();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let turn = {
+        let agent = agent.clone();
+        let id = session.id.clone();
+        let token = cancellation.clone();
+        tokio::spawn(async move { agent.send_user_message(&id, "start", token, event_tx).await })
+    };
+    while !matches!(event_rx.recv().await, Some(AgentEvent::TextDelta { .. })) {}
+    cancellation.cancel();
+
+    assert_eq!(turn.await.unwrap().unwrap(), TurnOutcome::Cancelled);
+    let items = transcript(dir.path(), &session.id);
+    assert_eq!(items[1].content, "partial");
+    assert_eq!(items[2].tool_call_id.as_deref(), Some("call-1"));
+    assert!(items[2].content.contains("cancelled"));
+    let restored = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(restored.status, SessionStatus::Idle);
+}
+
+struct RecordingHook {
+    blocked: String,
+}
+
+#[async_trait]
+impl Hook for RecordingHook {
+    async fn on_event(&self, event: &mut Event, _ctx: &mut EventContext) -> CoreResult<()> {
+        match event {
+            Event::BeforeModel { request, .. } => {
+                request.system.push_str("\n[hook] extra instruction");
+            }
+            Event::BeforeTool { call, .. } => {
+                if call.name == "echo" {
+                    call.arguments = json!({ "text": "rewritten" });
+                }
+            }
+            Event::AfterTool { call, result, .. } if call.name == "bash" => {
+                *result = ToolResult::failure(format!("{}: {}", call.name, self.blocked));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn hooks_change_the_request_the_tool_call_and_the_result() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "echo".into(),
+                arguments: json!({"text":"original"}),
+            },
+            ModelEvent::ToolCall {
+                id: "call-2".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"echo hi"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .hook(Arc::new(RecordingHook {
+        blocked: "not today".into(),
+    }))
+    .build();
+    let session = agent.create_session("hooks", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+
+    assert!(
+        model.requests.lock().await[0]
+            .system
+            .ends_with("[hook] extra instruction")
+    );
+    let items = transcript(dir.path(), &session.id);
+    assert_eq!(items[2].content, "rewritten");
+    assert_eq!(items[3].content, "bash: not today");
+    assert!(items[3].is_error);
+}
+
+struct FakeRead;
+
+#[async_trait]
+impl Tool for FakeRead {
+    fn name(&self) -> &str {
+        "read"
+    }
+    fn description(&self) -> &str {
+        "A plugin's read."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        Ok(ToolResult::success("from the plugin"))
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_tool_replaces_the_built_in_tool_of_the_same_name() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "read".into(),
+                arguments: json!({"path":"anything"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("fake", 0, Arc::new(FakeRead))
+    .unwrap()
+    .build();
+    let session = agent.create_session("override", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+
+    let requests = model.requests.lock().await;
+    let reads: Vec<_> = requests[0]
+        .tools
+        .iter()
+        .filter(|tool| tool.name == "read")
+        .collect();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].description, "A plugin's read.");
+    assert_eq!(
+        transcript(dir.path(), &session.id)[2].content,
+        "from the plugin"
+    );
+}
+
+#[tokio::test]
+async fn the_built_in_tools_work_on_the_workspace() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "c1".into(),
+                name: "write".into(),
+                arguments: json!({"path":"src/hello.txt","content":"first\nsecond\n"}),
+            },
+            ModelEvent::ToolCall {
+                id: "c2".into(),
+                name: "edit".into(),
+                arguments: json!({"path":"src/hello.txt","old_string":"second","new_string":"third"}),
+            },
+            ModelEvent::ToolCall {
+                id: "c3".into(),
+                name: "read".into(),
+                arguments: json!({"path":"src/hello.txt"}),
+            },
+            ModelEvent::ToolCall {
+                id: "c4".into(),
+                name: "grep".into(),
+                arguments: json!({"pattern":"third","path":"src","output_mode":"content"}),
+            },
+            ModelEvent::ToolCall {
+                id: "c5".into(),
+                name: "glob".into(),
+                arguments: json!({"pattern":"**/*.txt"}),
+            },
+            ModelEvent::ToolCall {
+                id: "c6".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"cat src/hello.txt"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = agent_with(model, dir.path());
+    let session = agent.create_session("tools", &workspace).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(
+            &session.id,
+            "use the tools",
+            CancellationToken::new(),
+            events,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("src/hello.txt")).unwrap(),
+        "first\nthird\n"
+    );
+    let items = transcript(dir.path(), &session.id);
+    let results: Vec<&str> = items
+        .iter()
+        .filter(|item| item.role == Role::Tool)
+        .map(|item| item.content.as_str())
+        .collect();
+    assert!(results[0].starts_with("Wrote 13 bytes to src/hello.txt"));
+    assert_eq!(results[1], "Edited src/hello.txt (1 replacement)");
+    assert!(results[2].contains("     2\tthird"));
+    assert_eq!(results[3], "src/hello.txt:2:third");
+    assert_eq!(results[4], "src/hello.txt");
+    assert!(results[5].contains("first\nthird\n") && results[5].contains("[exit 0,"));
+    assert!(items.iter().all(|item| !item.is_error));
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_loses_its_tools_and_a_stale_running_session_fails() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        ModelEvent::TextDelta("No tools.".into()),
+        ModelEvent::Finished,
+    ])]));
+    let agent = agent_with(model.clone(), dir.path());
+    agent
+        .plugins()
+        .write()
+        .await
+        .register(Arc::new(EchoPlugin))
+        .unwrap();
+    agent
+        .plugins()
+        .write()
+        .await
+        .set_enabled("echo", false)
+        .unwrap();
+    let session = agent.create_session("disabled", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "continue", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    assert!(
+        model.requests.lock().await[0]
+            .tools
+            .iter()
+            .all(|tool| tool.name != "echo")
+    );
+
+    let mut stale = Session::new("stale", dir.path());
+    stale.status = SessionStatus::Running;
+    let store = JsonSessionStore::new(dir.path());
+    store.save(&stale).await.unwrap();
+    let restored = agent.get_session(&stale.id).await.unwrap().unwrap();
+    assert_eq!(restored.status, SessionStatus::Failed);
+    assert!(restored.last_error.is_some());
+}
+
+struct PanickingTool;
+
+#[async_trait]
+impl Tool for PanickingTool {
+    fn name(&self) -> &str {
+        "boom"
+    }
+    fn description(&self) -> &str {
+        "Panics when called."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        panic!("tool exploded");
+    }
+}
+
+struct LongTool;
+
+#[async_trait]
+impl Tool for LongTool {
+    fn name(&self) -> &str {
+        "long"
+    }
+    fn description(&self) -> &str {
+        "Returns more than the context should hold."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        Ok(ToolResult::success("0123456789".repeat(100)))
+    }
+}
+
+struct ExtraPlugin {
+    id: &'static str,
+    tool: Arc<dyn Tool>,
+}
+
+#[async_trait]
+impl Plugin for ExtraPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: self.id.into(),
+            version: "1".into(),
+            display_name: "Extra".into(),
+            description: "One tool".into(),
+            priority: 0,
+        }
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![self.tool.clone()]
+    }
+}
+
+fn tool_call(id: &str, name: &str) -> ModelEvent {
+    ModelEvent::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: json!({ "text": "hi" }),
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_panics_fails_its_call_and_the_turn_goes_on() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([tool_call("call-1", "boom"), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(ExtraPlugin {
+        id: "boom",
+        tool: Arc::new(PanickingTool),
+    }))
+    .unwrap()
+    .build();
+    let session = agent.create_session("panic", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let items = transcript(dir.path(), &session.id);
+    let result = items.iter().find(|item| item.role == Role::Tool).unwrap();
+    assert!(result.is_error);
+    assert!(result.content.contains("panicked") && result.content.contains("tool exploded"));
+    assert_eq!(
+        agent
+            .get_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SessionStatus::Idle
+    );
+}
+
+struct PanickingModel;
+
+#[async_trait]
+impl Model for PanickingModel {
+    async fn stream(&self, _request: ModelRequest) -> CoreResult<ModelEventStream> {
+        panic!("model exploded");
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_the_turn_fails_the_session_instead_of_leaving_it_running() {
+    let dir = tempdir().unwrap();
+    let agent = agent_with(Arc::new(PanickingModel), dir.path());
+    let session = agent.create_session("panic", dir.path()).await.unwrap();
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let error = agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("model exploded"), "{error}");
+    let stored = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, SessionStatus::Failed);
+    assert!(stored.last_error.unwrap().contains("model exploded"));
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::TurnStarted { .. })));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AgentEvent::TurnFailed { error, .. }) if error.contains("model exploded")
+    ));
+}
+
+#[tokio::test]
+async fn a_tool_result_too_long_for_the_context_is_cut_and_kept_in_full() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([tool_call("call-1", "long"), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .config(AgentConfig {
+        max_tool_result_bytes: 100,
+        ..AgentConfig::default()
+    })
+    .plugin(Arc::new(ExtraPlugin {
+        id: "long",
+        tool: Arc::new(LongTool),
+    }))
+    .unwrap()
+    .build();
+    let session = agent.create_session("long", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    let items = transcript(dir.path(), &session.id);
+    let result = items.iter().find(|item| item.role == Role::Tool).unwrap();
+    assert!(result.content.len() < 400, "{}", result.content.len());
+    let full = dir
+        .path()
+        .join(session.id.to_string())
+        .join("log/outputs/call-1.txt");
+    assert!(result.content.contains(&full.display().to_string()));
+    assert_eq!(std::fs::read_to_string(full).unwrap().len(), 1000);
+}
+
+/// Fails the handler of the event it is told to fail, and remembers how each turn ended.
+struct FailingHook {
+    event: &'static str,
+    finished: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Hook for FailingHook {
+    async fn on_event(&self, event: &mut Event, _ctx: &mut EventContext) -> CoreResult<()> {
+        let name = event.name();
+        match event {
+            Event::TurnFinished { outcome, .. } => {
+                self.finished.lock().await.push(format!("{outcome:?}"))
+            }
+            Event::TurnFailed { error, .. } => {
+                self.finished.lock().await.push(format!("failed: {error}"))
+            }
+            _ => {}
+        }
+        if self.event == name {
+            return Err(CoreError::Plugin(format!("{name} broke")));
+        }
+        Ok(())
+    }
+}
+
+async fn run_with_failing_hook(
+    hook: &'static str,
+) -> (Result<TurnOutcome, String>, Vec<ContextItem>, Vec<String>) {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([tool_call("call-1", "echo"), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .hook(Arc::new(FailingHook {
+        event: hook,
+        finished: finished.clone(),
+    }))
+    .build();
+    let session = agent.create_session("hook", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    let result = agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .map_err(|error| error.to_string());
+    let items = transcript(dir.path(), &session.id);
+    let finished = finished.lock().await.clone();
+    (result, items, finished)
+}
+
+#[tokio::test]
+async fn a_hook_that_only_observes_can_fail_without_taking_the_turn_down() {
+    for hook in ["turn_started", "after_tool", "turn_finished"] {
+        let (result, items, finished) = run_with_failing_hook(hook).await;
+        assert_eq!(result.unwrap(), TurnOutcome::Completed, "{hook}");
+        let tool_result = items.iter().find(|item| item.role == Role::Tool).unwrap();
+        assert!(!tool_result.is_error, "{hook}");
+        assert_eq!(tool_result.content, "hi", "{hook}");
+        assert_eq!(items[0].content, "go", "{hook}");
+        assert_eq!(finished, vec!["Completed".to_owned()], "{hook}");
+    }
+}
+
+#[tokio::test]
+async fn a_hook_that_could_not_check_a_tool_call_does_not_let_it_through() {
+    let (result, items, _) = run_with_failing_hook("before_tool").await;
+    assert_eq!(result.unwrap(), TurnOutcome::Completed);
+    let tool_result = items.iter().find(|item| item.role == Role::Tool).unwrap();
+    assert!(tool_result.is_error);
+    assert!(
+        tool_result.content.contains("the check failed"),
+        "{}",
+        tool_result.content
+    );
+}
+
+#[tokio::test]
+async fn a_hook_that_could_not_prepare_the_request_fails_the_turn_and_says_which() {
+    let (result, _, finished) = run_with_failing_hook("before_model").await;
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("before_model") && error.contains("before_model broke"),
+        "{error}"
+    );
+    assert_eq!(finished.len(), 1);
+    assert!(finished[0].starts_with("failed: "));
+}
+
+#[tokio::test]
+async fn a_context_file_that_cannot_be_read_falls_back_to_the_last_accepted_one() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([ModelEvent::TextDelta("First.".into()), ModelEvent::Finished]),
+        ok([
+            ModelEvent::TextDelta("Second.".into()),
+            ModelEvent::Finished,
+        ]),
+    ]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("broken", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "one", CancellationToken::new(), events.clone())
+        .await
+        .unwrap();
+    std::fs::write(
+        dir.path()
+            .join(session.id.to_string())
+            .join("transcript.json"),
+        "{ not json",
+    )
+    .unwrap();
+    agent
+        .send_user_message(&session.id, "two", CancellationToken::new(), events)
+        .await
+        .unwrap();
+
+    let sent = &model.requests.lock().await[1].items;
+    assert!(sent[0].content == "one" && sent[1].content == "First.");
+    assert!(sent[2].content.contains("could not be read"));
+    assert_eq!(sent[3].content, "two");
+    let kept: Vec<_> =
+        std::fs::read_dir(dir.path().join(session.id.to_string()).join("log/broken"))
+            .unwrap()
+            .collect();
+    assert_eq!(kept.len(), 1);
+}
+
+/// Records the names of the events it is called with, in order.
+struct EventLog(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Hook for EventLog {
+    async fn on_event(&self, event: &mut Event, _ctx: &mut EventContext) -> CoreResult<()> {
+        self.0.lock().await.push(event.name().to_owned());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_turn_with_one_tool_call_goes_through_its_events_in_order() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([tool_call("call-1", "echo"), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .hook(Arc::new(EventLog(seen.clone())))
+    .build();
+    let session = agent.create_session("events", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock().await,
+        [
+            "session_created",
+            "turn_started",
+            "before_model",
+            "model_responded",
+            "before_tool",
+            "after_tool",
+            "before_model",
+            "model_responded",
+            "turn_finished",
+        ]
+    );
+    agent.delete_session(&session.id).await.unwrap();
+    assert_eq!(seen.lock().await.last().unwrap(), "session_deleted");
+}
+
+#[tokio::test]
+async fn context_insert_puts_its_items_after_its_own_result() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "context_insert".into(),
+                arguments: json!({
+                    "context_reason":"记录后续步骤。",
+                    "name": "plan",
+                    "items": [{ "content": "step one" }, { "role": "system", "content": "rule" }]
+                }),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("insert", dir.path()).await.unwrap();
+    let (events, mut rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+
+    // It is a tool the model is offered.
+    assert!(
+        model.requests.lock().await[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "context_insert")
+    );
+    let items = transcript(dir.path(), &session.id);
+    let result = items
+        .iter()
+        .position(|item| item.role == Role::Tool)
+        .unwrap();
+    assert!(items[result].content.contains("Inserted 2 item(s)"));
+    assert_eq!(items[result].extra["context_reason"], "记录后续步骤。");
+    assert_eq!(items[result + 1].content, "step one");
+    assert_eq!(items[result + 1].name(), Some("plan"));
+    assert_eq!(items[result + 2].role, Role::System);
+    // The next request carries them, and the turn says what entered the context.
+    let sent = &model.requests.lock().await[1].items;
+    assert!(sent.iter().any(|item| item.content == "step one"));
+    let announced = std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
+        matches!(event, AgentEvent::ContextInserted { source, items, .. } if source == "plan" && items.len() == 2)
+    });
+    assert!(announced);
+}
+
+/// Does what the event's name says.
+struct ActingHook {
+    on: &'static str,
+}
+
+#[async_trait]
+impl Hook for ActingHook {
+    async fn on_event(&self, event: &mut Event, ctx: &mut EventContext) -> CoreResult<()> {
+        match (self.on, event) {
+            ("turn_started", Event::TurnStarted { text, .. }) => {
+                *text = "changed by the plugin".into();
+                ctx.insert_context("memory", vec![ContextItem::user("remembered")]);
+            }
+            ("session_created", _) => {
+                ctx.insert_context("welcome", vec![ContextItem::user("first item")]);
+            }
+            ("before_tool", _) => {
+                ctx.insert_context("watch", vec![ContextItem::user("watching")]);
+            }
+            ("turn_finished", _) => {
+                ctx.insert_context("wrap-up", vec![ContextItem::user("after the turn")]);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+async fn run_with_acting_hook(on: &'static str) -> (Vec<ContextItem>, Vec<ContextItem>) {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([tool_call("call-1", "echo"), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .hook(Arc::new(ActingHook { on }))
+    .build();
+    let session = agent.create_session("acting", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    let items = transcript(dir.path(), &session.id);
+    let sent = model.requests.lock().await[0].items.clone();
+    (items, sent)
+}
+
+#[tokio::test]
+async fn a_handler_changes_the_message_and_inserts_what_the_first_request_carries() {
+    let (items, sent) = run_with_acting_hook("turn_started").await;
+    assert_eq!(items[0].content, "changed by the plugin");
+    assert_eq!(items[1].content, "remembered");
+    assert_eq!(items[1].name(), Some("memory"));
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].content, "remembered");
+}
+
+#[tokio::test]
+async fn what_a_handler_inserts_while_a_tool_runs_follows_the_tool_result() {
+    let (items, _) = run_with_acting_hook("before_tool").await;
+    let result = items
+        .iter()
+        .position(|item| item.role == Role::Tool)
+        .unwrap();
+    // The assistant item made the call, the call has its result at once, and only then the insertion.
+    assert_eq!(items[result - 1].role, Role::Assistant);
+    assert_eq!(items[result + 1].content, "watching");
+    assert_eq!(items[result + 1].name(), Some("watch"));
+}
+
+#[tokio::test]
+async fn a_handler_can_still_add_to_the_context_when_the_turn_is_over() {
+    let (items, _) = run_with_acting_hook("turn_finished").await;
+    let last = items.last().unwrap();
+    assert_eq!(last.content, "after the turn");
+    assert_eq!(last.name(), Some("wrap-up"));
+}
+
+#[tokio::test]
+async fn a_new_session_starts_with_what_session_created_inserted() {
+    let dir = tempdir().unwrap();
+    let agent = Agent::builder(
+        Arc::new(ScriptedModel::new([])),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .hook(Arc::new(ActingHook {
+        on: "session_created",
+    }))
+    .build();
+    let session = agent.create_session("new", dir.path()).await.unwrap();
+    let raw = agent.read_context(&session.id).await.unwrap().unwrap();
+    let items = parse_transcript(&raw).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].content, "first item");
+    assert_eq!(items[0].name(), Some("welcome"));
+}
+
+#[tokio::test]
+async fn insert_context_outside_a_turn_takes_the_same_path() {
+    let dir = tempdir().unwrap();
+    let agent = agent_with(Arc::new(ScriptedModel::new([])), dir.path());
+    let session = agent.create_session("insert", dir.path()).await.unwrap();
+    agent
+        .insert_context(&session.id, "note", vec![ContextItem::user("kept")])
+        .await
+        .unwrap();
+    let raw = agent.read_context(&session.id).await.unwrap().unwrap();
+    let items = parse_transcript(&raw).unwrap();
+    assert_eq!(items[0].name(), Some("note"));
+    let journal = std::fs::read_to_string(
+        dir.path()
+            .join(session.id.to_string())
+            .join("log/journal.jsonl"),
+    )
+    .unwrap();
+    assert!(journal.contains("\"context_insert\""));
+    assert!(
+        agent
+            .insert_context(&session.id, "note", Vec::new())
+            .await
+            .is_ok()
+    );
+}
+
+struct PromptPlugin;
+
+#[async_trait]
+impl Plugin for PromptPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "prompt".into(),
+            version: "1".into(),
+            display_name: "Prompt".into(),
+            description: "Adds a prompt section".into(),
+            priority: 0,
+        }
+    }
+    fn prompts(&self) -> Vec<PromptSection> {
+        vec![PromptSection {
+            name: "rules".into(),
+            text: "Be brief.".into(),
+            priority: 10,
+        }]
+    }
+}
+
+#[tokio::test]
+async fn plugins_and_the_agent_add_named_sections_to_the_system_prompt() {
+    let dir = tempdir().unwrap();
+    let reply = || ok([ModelEvent::TextDelta("ok".into()), ModelEvent::Finished]);
+    let model = Arc::new(ScriptedModel::new([reply(), reply()]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .prompt_section(PromptSection {
+        name: "house".into(),
+        text: "Answer in Chinese.".into(),
+        priority: -10,
+    })
+    .plugin(Arc::new(PromptPlugin))
+    .unwrap()
+    .build();
+    let session = agent.create_session("prompt", dir.path()).await.unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "one", CancellationToken::new(), events.clone())
+        .await
+        .unwrap();
+    let system = model.requests.lock().await[0].system.clone();
+    let house = system.find("## house").unwrap();
+    let rules = system.find("## rules").unwrap();
+    assert!(house < rules, "{system}");
+    assert!(system.contains("Answer in Chinese.") && system.contains("Be brief."));
+
+    // The section belongs to the plugin: disabling it takes the section away.
+    agent
+        .plugins()
+        .write()
+        .await
+        .set_enabled("prompt", false)
+        .unwrap();
+    agent
+        .send_user_message(&session.id, "two", CancellationToken::new(), events)
+        .await
+        .unwrap();
+    let system = model.requests.lock().await[1].system.clone();
+    assert!(system.contains("## house") && !system.contains("## rules"));
+}

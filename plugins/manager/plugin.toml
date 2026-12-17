@@ -1,0 +1,7 @@
+id = "manager"
+name = "Manager"
+version = "0.1.0"
+description = "协调活动、澄清需求、跟进交付并维护任务记忆。"
+
+[entry]
+command = ["python3", "-u", "main.py"]

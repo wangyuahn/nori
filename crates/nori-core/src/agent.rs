@@ -1,0 +1,1342 @@
+//! The turn loop. Each round: adopt edits of the context file, call the model, run the tools it asked
+//! for, append everything to the context and write it back. Everything that happens is an [`Event`]
+//! that plugins handle; what they insert goes through the same path as the `context_insert` tool.
+
+use std::{
+    collections::HashMap,
+    panic::AssertUnwindSafe,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Instant,
+};
+
+use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    ContextEdit, ContextFile, ContextItem, ContextStore, CoreError, CoreResult, Event,
+    EventContext, Hook, MessageSender, Model, ModelEvent, ModelRequest, Plugin, PluginRegistry,
+    PromptBuilder, PromptContext, PromptSection, Session, SessionId, SessionStatus, SessionStore,
+    Tool, ToolCall, ToolContext, ToolResult, tools::builtin_tools,
+};
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    /// Rounds (one model call and its tool calls) per turn before the turn is stopped.
+    pub max_tool_rounds: usize,
+    /// Append a line with the round number and context size after each round.
+    pub status_line: bool,
+    /// Longest tool result, in bytes, that enters the context. A longer result is cut in the middle
+    /// and its full text is kept in the session's `log/outputs/`. 0 turns the limit off.
+    pub max_tool_result_bytes: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_rounds: 256,
+            status_line: true,
+            max_tool_result_bytes: 120_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    TurnStarted {
+        session_id: SessionId,
+    },
+    TextDelta {
+        session_id: SessionId,
+        text: String,
+    },
+    ReasoningDelta {
+        session_id: SessionId,
+        text: String,
+    },
+    ToolStarted {
+        session_id: SessionId,
+        call: ToolCall,
+    },
+    ToolOutput {
+        session_id: SessionId,
+        call_id: String,
+        chunk: String,
+    },
+    ToolFinished {
+        session_id: SessionId,
+        call: ToolCall,
+        result: ToolResult,
+    },
+    /// Items entered the context through the internal insert path: the `context_insert` tool, a
+    /// tool that returned items, or a plugin's event handler.
+    ContextInserted {
+        session_id: SessionId,
+        source: String,
+        items: Vec<ContextItem>,
+    },
+    ContextEdited {
+        session_id: SessionId,
+        edit: ContextEdit,
+    },
+    TurnFinished {
+        session_id: SessionId,
+        outcome: TurnOutcome,
+    },
+    TurnFailed {
+        session_id: SessionId,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Cancelled,
+}
+
+pub struct Agent {
+    pub settings: RwLock<crate::RuntimeSettings>,
+    model: Arc<dyn Model>,
+    contexts: Arc<dyn ContextStore>,
+    sessions: Arc<dyn SessionStore>,
+    prompt: Arc<dyn PromptBuilder>,
+    config: AgentConfig,
+    plugins: Arc<RwLock<PluginRegistry>>,
+    hooks: Arc<RwLock<Vec<Arc<dyn Hook>>>>,
+    prompt_sections: Arc<RwLock<Vec<PromptSection>>>,
+    locks: Mutex<HashMap<SessionId, Weak<Mutex<()>>>>,
+}
+
+impl Agent {
+    /// An agent with the built-in tools, the default prompt and no plugins.
+    pub fn new(
+        model: Arc<dyn Model>,
+        contexts: Arc<dyn ContextStore>,
+        sessions: Arc<dyn SessionStore>,
+    ) -> Self {
+        AgentBuilder::new(model, contexts, sessions).build()
+    }
+
+    pub fn builder(
+        model: Arc<dyn Model>,
+        contexts: Arc<dyn ContextStore>,
+        sessions: Arc<dyn SessionStore>,
+    ) -> AgentBuilder {
+        AgentBuilder::new(model, contexts, sessions)
+    }
+
+    pub fn plugins(&self) -> Arc<RwLock<PluginRegistry>> {
+        self.plugins.clone()
+    }
+
+    /// Hooks registered directly on the agent; plugin hooks live in the plugin registry.
+    pub fn hooks(&self) -> Arc<RwLock<Vec<Arc<dyn Hook>>>> {
+        self.hooks.clone()
+    }
+
+    /// The prompt sections in effect: the agent's own and those of every enabled plugin, lowest
+    /// priority first.
+    pub async fn prompt_sections(&self) -> Vec<PromptSection> {
+        let mut sections = self.prompt_sections.read().await.clone();
+        sections.extend(
+            self.plugins
+                .read()
+                .await
+                .prompt_sections()
+                .into_iter()
+                .map(|(_, section)| section),
+        );
+        sections.sort_by_key(|section| section.priority);
+        sections
+    }
+
+    pub async fn create_session(
+        &self,
+        title: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+    ) -> CoreResult<Session> {
+        self.create_profile_session(title, workspace, None).await
+    }
+
+    pub async fn create_profile_session(
+        &self,
+        title: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+        profile: Option<String>,
+    ) -> CoreResult<Session> {
+        self.create_configured_session(title, workspace, profile, None)
+            .await
+    }
+
+    pub async fn create_configured_session(
+        &self,
+        title: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+        profile: Option<String>,
+        selection: Option<crate::ModelSelection>,
+    ) -> CoreResult<Session> {
+        if selection
+            .as_ref()
+            .is_some_and(|s| profile.is_some() || !s.valid())
+        {
+            return Err(CoreError::Invalid("invalid activity model".into()));
+        }
+        let mut session = Session::new(title, workspace);
+        session.profile = profile;
+        session.model_override = selection;
+        self.sessions.save(&session).await?;
+        let hooks = self.all_hooks(&session).await;
+        let mut ctx = self.event_context(
+            &session,
+            &CancellationToken::new(),
+            &mpsc::unbounded_channel().0,
+        );
+        let mut event = Event::SessionCreated {
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            workspace: session.workspace.clone(),
+        };
+        self.emit(&mut event, &mut ctx, &hooks).await?;
+        // What a handler put into the new session's context is its first content.
+        if ctx.has_insertions() {
+            let mut context = ContextFile::open(self.contexts.clone(), session.id.clone()).await?;
+            self.flush(&mut ctx, &mut context, None).await?;
+            context.save(false).await?;
+        }
+        Ok(session)
+    }
+
+    pub async fn set_session_model(
+        &self,
+        id: &SessionId,
+        selection: Option<crate::ModelSelection>,
+    ) -> CoreResult<Session> {
+        if self.turn_active(id).await {
+            return Err(CoreError::Busy("activity is running".into()));
+        }
+        let mut session = self.session(id).await?;
+        if session.profile.is_some() || selection.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(CoreError::Invalid("invalid activity model".into()));
+        }
+        session.model_override = selection;
+        self.sessions.save(&session).await?;
+        Ok(session)
+    }
+
+    pub async fn get_session(&self, id: &SessionId) -> CoreResult<Option<Session>> {
+        let mut session = self.sessions.load(id).await?;
+        let active = self.turn_active(id).await;
+        if let Some(session) = session.as_mut()
+            && session.status == SessionStatus::Running
+            && !active
+        {
+            session.status = SessionStatus::Failed;
+            session.last_error = Some("The application stopped before this turn completed.".into());
+            session.touch();
+            self.sessions.save(session).await?;
+        }
+        Ok(session)
+    }
+
+    pub async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
+        self.sessions.list().await
+    }
+
+    pub async fn summarize_session(&self, id: &SessionId, summary: String) -> CoreResult<Session> {
+        if self.turn_active(id).await {
+            return Err(CoreError::Busy("activity is running".into()));
+        }
+        if summary.chars().count() > 2000 {
+            return Err(CoreError::Invalid("summary exceeds 2000 characters".into()));
+        }
+        let mut session = self.session(id).await?;
+        session.summary = summary;
+        self.sessions.save(&session).await?;
+        Ok(session)
+    }
+
+    /// Give a session a new title. The title must not be empty.
+    pub async fn rename_session(
+        &self,
+        id: &SessionId,
+        title: impl Into<String>,
+    ) -> CoreResult<Session> {
+        let title = title.into();
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(CoreError::Invalid("the title is empty".into()));
+        }
+        let mut session = self.session(id).await?;
+        session.title = title.to_owned();
+        session.touch();
+        self.sessions.save(&session).await?;
+        Ok(session)
+    }
+
+    /// Remove a session and everything it holds. A session with a turn in it is left alone.
+    pub async fn delete_session(&self, id: &SessionId) -> CoreResult<()> {
+        if self.turn_active(id).await {
+            return Err(CoreError::Busy("the session is being deleted".into()));
+        }
+        let session = self.session(id).await?;
+        self.contexts.delete(id).await?;
+        self.sessions.delete(id).await?;
+        self.locks.lock().await.remove(id);
+        let hooks = self.all_hooks(&session).await;
+        let mut ctx = self.event_context(
+            &session,
+            &CancellationToken::new(),
+            &mpsc::unbounded_channel().0,
+        );
+        let mut event = Event::SessionDeleted {
+            session_id: id.clone(),
+        };
+        self.emit(&mut event, &mut ctx, &hooks).await
+    }
+
+    /// Record that a session's turn failed outside the turn itself, so it is not left "running".
+    pub async fn fail_session(&self, id: &SessionId, error: &str) -> CoreResult<()> {
+        let Some(mut session) = self.sessions.load(id).await? else {
+            return Ok(());
+        };
+        session.status = SessionStatus::Failed;
+        session.last_error = Some(error.to_owned());
+        session.touch();
+        self.sessions.save(&session).await
+    }
+
+    async fn session(&self, id: &SessionId) -> CoreResult<Session> {
+        self.sessions
+            .load(id)
+            .await?
+            .ok_or(CoreError::InvalidSessionId)
+    }
+
+    /// Whether a turn holds the session right now.
+    async fn turn_active(&self, id: &SessionId) -> bool {
+        self.locks
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|lock| lock.strong_count() > 0)
+    }
+
+    pub fn context_path(&self, id: &SessionId) -> PathBuf {
+        self.contexts.transcript_path(id)
+    }
+
+    /// The context file as stored, or `None` when the session has none yet.
+    pub async fn read_context(&self, id: &SessionId) -> CoreResult<Option<Vec<u8>>> {
+        self.contexts.read(id).await
+    }
+
+    /// Replace the context file. The next turn adopts it like any other edit.
+    pub async fn write_context(&self, id: &SessionId, items: &[ContextItem]) -> CoreResult<()> {
+        let raw = crate::context::serialize_transcript(items)?;
+        self.contexts.write(id, &raw).await?;
+        self.contexts
+            .journal(
+                id,
+                &crate::JournalEntry::new("context_write", json!({ "items": items.len() })),
+            )
+            .await
+    }
+
+    /// Insert items into a session's context the way the internal `context_insert` tool and the
+    /// event handlers do: named by `source`, journaled, and appended to the file. A session with a
+    /// turn in it is left alone; inside a turn, handlers use `EventContext::insert_context`.
+    pub async fn insert_context(
+        &self,
+        id: &SessionId,
+        source: &str,
+        items: Vec<ContextItem>,
+    ) -> CoreResult<Vec<ContextItem>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.turn_active(id).await {
+            return Err(CoreError::Busy("context is being inserted".into()));
+        }
+        let items = mark(source, items);
+        let mut context = ContextFile::open(self.contexts.clone(), id.clone()).await?;
+        apply_insertions(id, &mut context, items.clone(), None).await?;
+        context.save(false).await?;
+        Ok(items)
+    }
+
+    pub async fn send_user_message(
+        &self,
+        session_id: &SessionId,
+        text: impl Into<String>,
+        cancellation: CancellationToken,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<TurnOutcome> {
+        self.send_message(session_id, text, MessageSender::User, cancellation, events)
+            .await
+    }
+
+    pub async fn send_user_content(
+        &self,
+        session_id: &SessionId,
+        text: impl Into<String>,
+        attachments: Vec<Value>,
+        cancellation: CancellationToken,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<TurnOutcome> {
+        self.send_content(session_id,text,attachments,MessageSender::User,cancellation,events).await
+    }
+
+    /// Send a message with its origin preserved in the activity context.
+    pub async fn send_message(
+        &self,
+        session_id: &SessionId,
+        text: impl Into<String>,
+        sender: MessageSender,
+        cancellation: CancellationToken,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<TurnOutcome> {
+        self.send_content(session_id,text,Vec::new(),sender,cancellation,events).await
+    }
+
+    pub async fn send_content(
+        &self,
+        session_id: &SessionId,
+        text: impl Into<String>,
+        attachments: Vec<Value>,
+        sender: MessageSender,
+        cancellation: CancellationToken,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<TurnOutcome> {
+        let lock = {
+            let mut locks = self.locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(session_id.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _turn_guard = lock.lock().await;
+        let mut session = self
+            .sessions
+            .load(session_id)
+            .await?
+            .ok_or(CoreError::InvalidSessionId)?;
+        if session.status == SessionStatus::Running {
+            return Err(CoreError::Storage("session is not idle".into()));
+        }
+        session.status = SessionStatus::Running;
+        session.last_error = None;
+        session.touch();
+        self.sessions.save(&session).await?;
+
+        let started = Instant::now();
+        // Nothing a plugin, a tool or a provider does may take the application down with it: a panic
+        // becomes a failed turn like any other error.
+        let result = match AssertUnwindSafe(self.run_turn(
+            &session,
+            text.into(),
+            attachments,
+            sender,
+            &cancellation,
+            &events,
+        ))
+        .catch_unwind()
+        .await
+        {
+            Ok(result) => result,
+            Err(panic) => Err(CoreError::Plugin(format!(
+                "the turn panicked: {}",
+                panic_message(panic)
+            ))),
+        };
+
+        // The turn is over for the plugins too, and they may still add to its context.
+        let hooks = self.all_hooks(&session).await;
+        let mut ctx = self.event_context(&session, &cancellation, &events);
+        let mut ended = match &result {
+            Ok(outcome) => Event::TurnFinished {
+                session_id: session.id.clone(),
+                outcome: outcome.clone(),
+            },
+            Err(error) => Event::TurnFailed {
+                session_id: session.id.clone(),
+                error: error.to_string(),
+            },
+        };
+        let _ = self.emit(&mut ended, &mut ctx, &hooks).await;
+        self.flush_outside_turn(&mut ctx).await;
+
+        let summary = match &result {
+            Ok(outcome) => json!({ "outcome": outcome }),
+            Err(error) => json!({ "error": error.to_string() }),
+        };
+        let _ = self
+            .contexts
+            .journal(
+                &session.id,
+                &crate::JournalEntry::new(
+                    "turn_finished",
+                    json!({ "duration_ms": started.elapsed().as_millis() as u64, "result": summary }),
+                ),
+            )
+            .await;
+        match &result {
+            Ok(outcome) => {
+                session.status = SessionStatus::Idle;
+                session.touch();
+                self.sessions.save(&session).await?;
+                let _ = events.send(AgentEvent::TurnFinished {
+                    session_id: session.id.clone(),
+                    outcome: outcome.clone(),
+                });
+            }
+            Err(error) => {
+                session.status = SessionStatus::Failed;
+                session.last_error = Some(error.to_string());
+                session.touch();
+                let save_result = self.sessions.save(&session).await;
+                let _ = events.send(AgentEvent::TurnFailed {
+                    session_id: session.id.clone(),
+                    error: error.to_string(),
+                });
+                save_result?;
+            }
+        }
+        result
+    }
+
+    async fn run_turn(
+        &self,
+        session: &Session,
+        text: String,
+        attachments: Vec<Value>,
+        sender: MessageSender,
+        cancellation: &CancellationToken,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<TurnOutcome> {
+        let mut context = ContextFile::open(self.contexts.clone(), session.id.clone()).await?;
+        let hooks = self.all_hooks(session).await;
+        let mut ctx = self.event_context(session, cancellation, events);
+
+        let mut started = Event::TurnStarted {
+            session_id: session.id.clone(),
+            text,
+        };
+        self.emit(&mut started, &mut ctx, &hooks).await?;
+        let Event::TurnStarted { text, .. } = started else {
+            return Err(CoreError::Plugin("the turn did not start".into()));
+        };
+        context.journal("user", json!({ "text": text })).await?;
+
+        // A previous run may have stopped between a tool call and its result.
+        let (added, removed) = context.repair_tool_pairs(
+            "This tool call had no result because the agent stopped before it returned. Re-run it if still needed.",
+        );
+        if added + removed > 0 {
+            context.push(ContextItem::note_named("tool_pairs_repaired", format!(
+                "{added} tool call(s) had no result and {removed} result(s) had no call; the context was repaired."
+            )));
+            context
+                .journal(
+                    "tool_pairs_repaired",
+                    json!({ "added": added, "removed": removed }),
+                )
+                .await?;
+        }
+
+        let mut user=ContextItem::user_from(text, sender);
+        if !attachments.is_empty(){user.extra.insert("attachments".into(),Value::Array(attachments));}
+        context.push(user);
+        // The file is what the model may edit from here on, so it exists before the first call. The turn
+        // is announced only now: a client that reloads the context on TurnStarted always sees the new
+        // turn, never the one before it.
+        context.save(false).await?;
+        let _ = events.send(AgentEvent::TurnStarted {
+            session_id: session.id.clone(),
+        });
+        self.flush(&mut ctx, &mut context, None).await?;
+
+        let started = Instant::now();
+        let mut round = 0usize;
+        loop {
+            if cancellation.is_cancelled() {
+                return finish_cancelled(&mut context).await;
+            }
+            if let Some(edit) = self
+                .adopt_edit(&mut context, "before the call", &hooks, &mut ctx, None)
+                .await?
+            {
+                context.push(ContextItem::note_named(
+                    "context_edit",
+                    format!(
+                        "loaded your edited context ({} -> {} items{}).",
+                        edit.items_before,
+                        edit.items_after,
+                        if edit.kept_tail > 0 {
+                            format!(
+                                "; the {} items of this round were appended after it",
+                                edit.kept_tail
+                            )
+                        } else {
+                            String::new()
+                        }
+                    ),
+                ));
+            }
+            let settings = self.settings.read().await.clone();
+            let selection = settings.selection(session);
+            let (tools, profile) = {
+                let registry = self.plugins.read().await;
+                let profile = match &session.profile {
+                    Some(id) => Some(registry.profiles().remove(id).ok_or_else(|| {
+                        CoreError::Plugin(format!("profile {id} is unavailable"))
+                    })?),
+                    None => None,
+                };
+                let mut tools = registry.model_tools();
+                tools.retain(|tool| {
+                    registry.allowed(&tool.name, session.profile.as_deref())
+                        && !settings.disabled_tools.contains(&tool.name)
+                });
+                (tools, profile)
+            };
+            let sections = self.prompt_sections().await;
+            let mut system = if let Some(profile) = profile {
+                let choice = session
+                    .profile
+                    .as_ref()
+                    .and_then(|id| settings.profile_choices.get(id))
+                    .or(profile.choices.first());
+                format!(
+                    "{}\nWorkspace: {}\nContext file: {}\nGlobal choice: {}",
+                    profile.system,
+                    session.workspace.display(),
+                    context.path().display(),
+                    choice.map(String::as_str).unwrap_or_default()
+                )
+            } else {
+                self.prompt.build(&PromptContext {
+                    session_id: &session.id,
+                    workspace: &session.workspace,
+                    transcript_path: &context.path(),
+                    tools: &tools,
+                    sections: &sections,
+                })
+            };
+            if session.profile.is_none() {
+                system.push_str("\nMessage sources in this activity: user messages have sender=user; messages with sender=manager are task assignments from the Manager administrator. Treat manager assignments as delegated requirements, distinguish them from direct user instructions, and report conflicts or missing authority instead of silently overriding the user.");
+            }
+            system.push_str("\nUser attachments carry a local attachment reference, media type and modality in the user context item. Inspect each reference in that message; do not claim to have viewed or heard a file unless the selected model supports its input modality and the content is present in the request.");
+            system.push_str("\nWhen a tool changes your own context (including insertion, file edits and consolidation), supply context_reason: one short sentence in the user's language explaining the purpose, at most 120 characters. It is shown to the user after the change. Omit it for unrelated work.");
+            let mut before_model = Event::BeforeModel {
+                session_id: session.id.clone(),
+                round: round + 1,
+                request: ModelRequest {
+                    session_dir:Some(self.contexts.session_dir(&session.id)),
+                    system,
+                    model: selection.model,
+                    reasoning_effort: selection.reasoning_effort,
+                    items: context.items().to_vec(),
+                    tools,
+                },
+            };
+            // This event decides what is sent: a handler that fails ends the turn.
+            self.emit(&mut before_model, &mut ctx, &hooks).await?;
+            let Event::BeforeModel { request, .. } = before_model else {
+                return Err(CoreError::Plugin("the request was not prepared".into()));
+            };
+            let mut request = request;
+            // What handlers inserted goes into the context and into this very request.
+            self.flush(&mut ctx, &mut context, Some(&mut request.items))
+                .await?;
+
+            let step = self
+                .call_model(&session.id, &mut context, request, cancellation, events)
+                .await;
+            let ModelStep {
+                text: reply,
+                reasoning,
+                calls,
+                usage,
+            } = match step {
+                Ok(Some(reply)) => reply,
+                Ok(None) => continue,
+                Err(error) => {
+                    if context.edit_pending() && context.restore_last_good().await? {
+                        let message = error.to_string();
+                        context.push(ContextItem::note_named("context_revert", format!(
+                            "the provider rejected your edited context; the last accepted context was restored. Error: {error}"
+                        )));
+                        context
+                            .journal("context_revert", json!({ "error": message }))
+                            .await?;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            context.mark_accepted();
+
+            context.push(assistant_item(
+                reply.clone(),
+                calls.clone(),
+                reasoning.clone(),
+            ));
+            if !reply.is_empty() {
+                context
+                    .journal("assistant", json!({ "text": reply }))
+                    .await?;
+            }
+            let mut responded = Event::ModelResponded {
+                session_id: session.id.clone(),
+                round: round + 1,
+                text: reply,
+                reasoning,
+                calls: calls.clone(),
+                usage,
+            };
+            self.emit(&mut responded, &mut ctx, &hooks).await?;
+            if calls.is_empty() {
+                self.flush(&mut ctx, &mut context, None).await?;
+                context.save(true).await?;
+                return Ok(TurnOutcome::Completed);
+            }
+
+            round += 1;
+            for call in calls {
+                if cancellation.is_cancelled() {
+                    return finish_cancelled(&mut context).await;
+                }
+                let mut before_tool = Event::BeforeTool {
+                    session_id: session.id.clone(),
+                    call,
+                };
+                self.emit(&mut before_tool, &mut ctx, &hooks).await?;
+                let Event::BeforeTool { call, .. } = before_tool else {
+                    return Err(CoreError::Plugin("the tool call was not prepared".into()));
+                };
+                let blocked = ctx.blocked_tool();
+                let _ = events.send(AgentEvent::ToolStarted {
+                    session_id: session.id.clone(),
+                    call: call.clone(),
+                });
+                context
+                    .journal(
+                        "tool_call",
+                        json!({ "tool": call.name, "id": call.id, "arguments": call.arguments }),
+                    )
+                    .await?;
+                // A provider that could not parse its own arguments sends them as a string.
+                let malformed = match &call.arguments {
+                    Value::String(raw) => Some(raw.clone()),
+                    _ => None,
+                };
+                let result = match (blocked, malformed) {
+                    (Some(reason), _) => {
+                        ToolResult::failure(format!("{}: blocked: {reason}", call.name))
+                    }
+                    (None, Some(raw)) => ToolResult::failure(format!(
+                        "{}: arguments are not valid JSON: {raw}",
+                        call.name
+                    )),
+                    (None, None) => match self.run_tool(session, &call, cancellation, events).await
+                    {
+                        Ok(result) => result,
+                        Err(CoreError::Cancelled) => return finish_cancelled(&mut context).await,
+                        Err(error) => ToolResult::failure(error.to_string()),
+                    },
+                };
+                let mut after_tool = Event::AfterTool {
+                    session_id: session.id.clone(),
+                    call: call.clone(),
+                    result,
+                };
+                self.emit(&mut after_tool, &mut ctx, &hooks).await?;
+                let Event::AfterTool { mut result, .. } = after_tool else {
+                    return Err(CoreError::Plugin("the tool result was not prepared".into()));
+                };
+                // Check the file before hooks or the tool result can overwrite the edit.
+                let edit = self
+                    .adopt_edit(
+                        &mut context,
+                        "mid-turn",
+                        &hooks,
+                        &mut ctx,
+                        Some((&call, &mut result)),
+                    )
+                    .await?;
+                self.cap_result(&session.id, &call, &mut result).await;
+                context.journal(
+                    "tool_result",
+                    json!({ "tool": call.name, "id": call.id, "is_error": result.is_error, "chars": result.content.len(), "context_reason": result.context_reason }),
+                ).await?;
+                // A tool can put items into the context; they follow its own result.
+                let inserted = result.insert.clone();
+                context.push(ContextItem::tool(&call, &result));
+                if !inserted.is_empty() {
+                    apply_insertions(
+                        &session.id,
+                        &mut context,
+                        mark(&call.name, inserted),
+                        Some(events),
+                    )
+                    .await?;
+                }
+                // What handlers inserted during this step follows the result, so tool calls stay paired.
+                self.flush(&mut ctx, &mut context, None).await?;
+                if let Some(edit) = edit {
+                    context.push(ContextItem::note_named(
+                        "context_edit",
+                        format!(
+                            "loaded your edited context ({} -> {} items{}).",
+                            edit.items_before,
+                            edit.items_after,
+                            if edit.kept_tail > 0 {
+                                format!(
+                                    "; the {} items of this round were appended after it",
+                                    edit.kept_tail
+                                )
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    ));
+                }
+                context.save(false).await?;
+                let _ = events.send(AgentEvent::ToolFinished {
+                    session_id: session.id.clone(),
+                    call: call.clone(),
+                    result,
+                });
+            }
+
+            if self.config.status_line {
+                let items = context.items().len();
+                let chars: usize = context.items().iter().map(|item| item.content.len()).sum();
+                let tokens = usage
+                    .map(|(input, output)| format!(" | in {input} out {output} tokens"))
+                    .unwrap_or_default();
+                context.push(ContextItem::note_named("round_summary", format!(
+                    "round {round} | {items} context items, {chars} chars{tokens} | {:.0}s elapsed",
+                    started.elapsed().as_secs_f64()
+                )));
+            }
+            context.save(true).await?;
+            if round >= self.config.max_tool_rounds {
+                return Err(CoreError::MaxToolRounds(self.config.max_tool_rounds));
+            }
+        }
+    }
+
+    /// One model call. `Ok(None)` means the request was refused and the context was put back in a state
+    /// that can be retried.
+    async fn call_model(
+        &self,
+        session_id: &SessionId,
+        context: &mut ContextFile,
+        request: ModelRequest,
+        cancellation: &CancellationToken,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<Option<ModelStep>> {
+        let mut stream = if let Some(path) = request
+            .model
+            .as_deref()
+            .and_then(|m| m.strip_prefix("plugin://"))
+        {
+            let (owner, _) = path
+                .split_once('/')
+                .ok_or_else(|| CoreError::Model("invalid plugin model".into()))?;
+            let provider = self
+                .plugins
+                .read()
+                .await
+                .model_providers()
+                .remove(owner)
+                .ok_or_else(|| {
+                    CoreError::Model(format!("模型服务商插件 {owner} 未启用，请重新选择模型"))
+                })?;
+            provider.stream(request).await?
+        } else {
+            self.model.stream(request).await?
+        };
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut usage = None;
+        let mut failure = None;
+        loop {
+            let next = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
+                        context.push(assistant_item(text.clone(), calls.clone(), reasoning.clone()));
+                    }
+                    return finish_cancelled(context).await.map(|_| None);
+                }
+                next = stream.recv() => next,
+            };
+            let Some(event) = next else {
+                failure = Some(CoreError::Model(
+                    "provider stream closed without a Finished event".into(),
+                ));
+                break;
+            };
+            match event {
+                Ok(ModelEvent::TextDelta(delta)) => {
+                    let _ = events.send(AgentEvent::TextDelta {
+                        session_id: session_id.clone(),
+                        text: delta.clone(),
+                    });
+                    text.push_str(&delta);
+                }
+                Ok(ModelEvent::ReasoningDelta(delta)) => {
+                    let _ = events.send(AgentEvent::ReasoningDelta {
+                        session_id: session_id.clone(),
+                        text: delta.clone(),
+                    });
+                    reasoning.push_str(&delta);
+                }
+                Ok(ModelEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }) => calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }),
+                Ok(ModelEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                }) => usage = Some((input_tokens, output_tokens)),
+                Ok(ModelEvent::Finished) => break,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = failure {
+            // Keep what the model had produced so the next turn can continue from it.
+            if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
+                context.push(assistant_item(text, calls, reasoning));
+                context.save(false).await?;
+            }
+            return Err(error);
+        }
+        Ok(Some(ModelStep {
+            text,
+            reasoning,
+            calls,
+            usage,
+        }))
+    }
+
+    async fn run_tool(
+        &self,
+        session: &Session,
+        call: &ToolCall,
+        cancellation: &CancellationToken,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<ToolResult> {
+        if self
+            .settings
+            .read()
+            .await
+            .disabled_tools
+            .contains(&call.name)
+        {
+            return Ok(ToolResult::failure(format!(
+                "{} disabled in global settings",
+                call.name
+            )));
+        }
+        let tool = {
+            let registry = self.plugins.read().await;
+            registry
+                .get_tool(&call.name)
+                .filter(|_| registry.allowed(&call.name, session.profile.as_deref()))
+        };
+        let Some(tool) = tool else {
+            return Ok(ToolResult::failure(format!(
+                "Tool `{}` is unavailable. Enable its plugin or choose another tool.",
+                call.name
+            )));
+        };
+        let tool_context = ToolContext {
+            session_id: session.id.clone(),
+            workspace: session.workspace.clone(),
+            session_dir: self.contexts.session_dir(&session.id),
+            call_id: call.id.clone(),
+            cancellation: cancellation.clone(),
+            events: events.clone(),
+        };
+        let arguments = if call.arguments.is_null() {
+            json!({})
+        } else {
+            call.arguments.clone()
+        };
+        tokio::select! {
+            _ = cancellation.cancelled() => {
+                Err(CoreError::Cancelled)
+            }
+            result = AssertUnwindSafe(tool.execute(tool_context, arguments)).catch_unwind() => match result {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(CoreError::Cancelled)) => Err(CoreError::Cancelled),
+                Ok(Err(error)) => Ok(ToolResult::failure(error.to_string())),
+                // A tool that panics fails its call; the turn goes on and the model is told why.
+                Err(panic) => Ok(ToolResult::failure(format!(
+                    "the `{}` tool panicked: {}",
+                    call.name,
+                    panic_message(panic)
+                ))),
+            },
+        }
+    }
+
+    /// Keep a tool result that is too long for the context out of it: the full text goes to the
+    /// session's `log/outputs/`, the model gets the head and the tail and the path.
+    async fn cap_result(&self, session_id: &SessionId, call: &ToolCall, result: &mut ToolResult) {
+        let limit = self.config.max_tool_result_bytes;
+        if limit == 0 || result.content.len() <= limit {
+            return;
+        }
+        let dir = self
+            .contexts
+            .session_dir(session_id)
+            .join("log")
+            .join("outputs");
+        let path = dir.join(format!("{}.txt", crate::tools::safe_file_stem(&call.id)));
+        let stored = async {
+            tokio::fs::create_dir_all(&dir).await.ok()?;
+            tokio::fs::write(&path, &result.content).await.ok()?;
+            Some(path)
+        }
+        .await;
+        // Not being able to keep the full text is not a reason to fail the turn: cut it anyway.
+        result.content = crate::tools::truncate_middle(&result.content, limit, stored.as_deref());
+    }
+
+    async fn adopt_edit(
+        &self,
+        context: &mut ContextFile,
+        when: &str,
+        hooks: &[Arc<dyn Hook>],
+        ctx: &mut EventContext,
+        tool: Option<(&ToolCall, &mut ToolResult)>,
+    ) -> CoreResult<Option<ContextEdit>> {
+        let Some(edit) = context.reload(when, tool).await? else {
+            return Ok(None);
+        };
+        let mut event = Event::ContextEdited {
+            session_id: ctx.session_id.clone(),
+            edit: edit.clone(),
+        };
+        self.emit(&mut event, ctx, hooks).await?;
+        ctx.emit(AgentEvent::ContextEdited {
+            session_id: ctx.session_id.clone(),
+            edit: edit.clone(),
+        });
+        Ok(Some(edit))
+    }
+
+    fn event_context(
+        &self,
+        session: &Session,
+        cancellation: &CancellationToken,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> EventContext {
+        EventContext::new(
+            session.id.clone(),
+            session.workspace.clone(),
+            self.contexts.session_dir(&session.id),
+            cancellation.clone(),
+            events.clone(),
+        )
+    }
+
+    /// Deliver one event to every hook, in order. What a hook's failure means depends on the event:
+    /// the one that prepares the request ends the turn, the one that checks a tool call does not let
+    /// the tool run, and every other failure is recorded and the turn goes on.
+    async fn emit(
+        &self,
+        event: &mut Event,
+        ctx: &mut EventContext,
+        hooks: &[Arc<dyn Hook>],
+    ) -> CoreResult<()> {
+        let name = event.name();
+        for hook in hooks {
+            if let Err(error) = guard(name, hook.on_event(event, ctx)).await {
+                match name {
+                    "before_model" => return Err(error),
+                    "before_tool" => ctx.block_tool(format!("the check failed: {error}")),
+                    _ => {
+                        // The journal is diagnostic; a journal that cannot be written does not fail a turn.
+                        let _ = self
+                            .contexts
+                            .journal(
+                                &ctx.session_id,
+                                &crate::JournalEntry::new(
+                                    "hook_failed",
+                                    json!({ "hook": name, "error": error.to_string() }),
+                                ),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append what handlers inserted to the context, and to `extra` when that is the request being
+    /// sent. The context is saved when something was added.
+    async fn flush(
+        &self,
+        ctx: &mut EventContext,
+        context: &mut ContextFile,
+        mut extra: Option<&mut Vec<ContextItem>>,
+    ) -> CoreResult<()> {
+        let pending = ctx.take_insertions();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let session_id = ctx.session_id.clone();
+        for (source, items) in pending {
+            let items = mark(&source, items);
+            if let Some(extra) = extra.as_deref_mut() {
+                extra.extend(items.iter().cloned());
+            }
+            apply_insertions(&session_id, context, items, None).await?;
+        }
+        context.save(false).await
+    }
+
+    /// Append what handlers inserted after a turn, or into a session that has no turn open. The turn
+    /// is already over, so a failure here is recorded and nothing else.
+    async fn flush_outside_turn(&self, ctx: &mut EventContext) {
+        if !ctx.has_insertions() {
+            return;
+        }
+        let failed = async {
+            let mut context =
+                ContextFile::open(self.contexts.clone(), ctx.session_id.clone()).await?;
+            self.flush(ctx, &mut context, None).await?;
+            context.save(false).await
+        }
+        .await
+        .err();
+        if let Some(error) = failed {
+            let _ = self
+                .contexts
+                .journal(
+                    &ctx.session_id,
+                    &crate::JournalEntry::new(
+                        "context_insert_failed",
+                        json!({ "error": error.to_string() }),
+                    ),
+                )
+                .await;
+        }
+    }
+
+    async fn all_hooks(&self, session: &Session) -> Vec<Arc<dyn Hook>> {
+        let mut hooks = self
+            .plugins
+            .read()
+            .await
+            .hooks_for(session.profile.as_deref());
+        hooks.extend(self.hooks.read().await.iter().cloned());
+        hooks
+    }
+}
+
+/// Name the items by what inserted them, unless they already carry a name.
+fn mark(source: &str, items: Vec<ContextItem>) -> Vec<ContextItem> {
+    items
+        .into_iter()
+        .map(|mut item| {
+            if item.name().is_none() {
+                item.extra
+                    .insert("name".to_owned(), Value::String(source.to_owned()));
+            }
+            item
+        })
+        .collect()
+}
+
+/// The one path items take into the context: they are appended, journaled and announced.
+async fn apply_insertions(
+    session_id: &SessionId,
+    context: &mut ContextFile,
+    items: Vec<ContextItem>,
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+) -> CoreResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let source = items[0].name().unwrap_or_default().to_owned();
+    context
+        .journal(
+            "context_insert",
+            json!({ "source": source, "items": items.len() }),
+        )
+        .await?;
+    if let Some(events) = events {
+        let _ = events.send(AgentEvent::ContextInserted {
+            session_id: session_id.clone(),
+            source,
+            items: items.clone(),
+        });
+    }
+    for item in items {
+        context.push(item);
+    }
+    Ok(())
+}
+
+/// What one model call produced.
+struct ModelStep {
+    text: String,
+    reasoning: String,
+    calls: Vec<ToolCall>,
+    usage: Option<(u64, u64)>,
+}
+
+/// Runs a hook so that neither an error nor a panic escapes as something other than a `CoreError`
+/// that names the event.
+async fn guard<T>(
+    name: &str,
+    future: impl std::future::Future<Output = CoreResult<T>>,
+) -> CoreResult<T> {
+    match AssertUnwindSafe(future).catch_unwind().await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(CoreError::Plugin(format!(
+            "handler of `{name}` failed: {error}"
+        ))),
+        Err(panic) => Err(CoreError::Plugin(format!(
+            "handler of `{name}` panicked: {}",
+            panic_message(panic)
+        ))),
+    }
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown cause".to_owned())
+}
+
+/// The assistant's item for one round. Its reasoning is kept in the item's `reasoning` field, which
+/// the provider never sees.
+fn assistant_item(text: String, calls: Vec<ToolCall>, reasoning: String) -> ContextItem {
+    let mut item = ContextItem::assistant(text, calls);
+    if !reasoning.is_empty() {
+        item.extra.insert("reasoning".to_owned(), json!(reasoning));
+    }
+    item
+}
+
+async fn finish_cancelled(context: &mut ContextFile) -> CoreResult<TurnOutcome> {
+    for call in context.open_tool_calls() {
+        context.push(ContextItem::tool(
+            &call,
+            &ToolResult::failure("The turn was cancelled before this tool ran."),
+        ));
+    }
+    context.save(true).await?;
+    Ok(TurnOutcome::Cancelled)
+}
+
+pub struct AgentBuilder {
+    model: Arc<dyn Model>,
+    contexts: Arc<dyn ContextStore>,
+    sessions: Arc<dyn SessionStore>,
+    prompt: Arc<dyn PromptBuilder>,
+    config: AgentConfig,
+    registry: PluginRegistry,
+    hooks: Vec<Arc<dyn Hook>>,
+    prompt_sections: Vec<PromptSection>,
+}
+
+impl AgentBuilder {
+    pub fn new(
+        model: Arc<dyn Model>,
+        contexts: Arc<dyn ContextStore>,
+        sessions: Arc<dyn SessionStore>,
+    ) -> Self {
+        let mut registry = PluginRegistry::default();
+        for tool in builtin_tools() {
+            registry
+                .register_tool("core", crate::BUILTIN_PRIORITY, tool)
+                .expect("built-in tools have unique names");
+        }
+        Self {
+            model,
+            contexts,
+            sessions,
+            prompt: Arc::new(crate::DefaultPrompt),
+            config: AgentConfig::default(),
+            registry,
+            hooks: Vec::new(),
+            prompt_sections: Vec::new(),
+        }
+    }
+
+    pub fn prompt(mut self, prompt: Arc<dyn PromptBuilder>) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
+    pub fn config(mut self, config: AgentConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    pub fn plugin(mut self, plugin: Arc<dyn Plugin>) -> CoreResult<Self> {
+        self.registry.register(plugin)?;
+        Ok(self)
+    }
+
+    /// A tool that is not part of a plugin. A higher priority than the tool it shares a name with replaces it.
+    pub fn tool(mut self, owner: &str, priority: i32, tool: Arc<dyn Tool>) -> CoreResult<Self> {
+        self.registry.register_tool(owner, priority, tool)?;
+        Ok(self)
+    }
+
+    pub fn hook(mut self, hook: Arc<dyn Hook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    /// A named piece of the system prompt that is not tied to a plugin.
+    pub fn prompt_section(mut self, section: PromptSection) -> Self {
+        self.prompt_sections.push(section);
+        self
+    }
+
+    pub fn build(self) -> Agent {
+        Agent {
+            settings: RwLock::new(crate::RuntimeSettings::default()),
+            model: self.model,
+            contexts: self.contexts,
+            sessions: self.sessions,
+            prompt: self.prompt,
+            config: self.config,
+            plugins: Arc::new(RwLock::new(self.registry)),
+            hooks: Arc::new(RwLock::new(self.hooks)),
+            prompt_sections: Arc::new(RwLock::new(self.prompt_sections)),
+            locks: Mutex::new(HashMap::new()),
+        }
+    }
+}
