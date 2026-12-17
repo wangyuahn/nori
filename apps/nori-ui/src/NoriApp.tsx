@@ -13,10 +13,13 @@ import { PluginsPage } from './components/PluginsPage';
 import { SettingsPage } from './components/SettingsPage';
 import { CoreTurnHeader, CoreWorkGroup, coreRenderers } from './components/renderers';
 import { PluginBoundary } from './components/PluginBoundary';
+import { WindowControls } from './components/WindowControls';
+import { WorkspacePicker } from './components/WorkspacePicker';
 import type { NoriPlugin, PluginInfo, RouteProps, Session } from './plugin-api';
 
 const ROUTE_KEY = 'nori.core.route';
 const SESSION_KEY = 'nori.core.session';
+const WORKSPACE_KEY = 'nori.core.workspace';
 const HOME_ROUTE = 'conversation';
 const overlays = ['plugins', 'settings', 'activity'];
 const compact = window.matchMedia('(max-width: 1100px)');
@@ -52,6 +55,7 @@ export function NoriApp() {
   });
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(() => localStorage.getItem(SESSION_KEY));
+  const [pendingWorkspace, setPendingWorkspace] = useState<string | undefined>(() => localStorage.getItem(WORKSPACE_KEY) || undefined);
   const [working, setWorking] = useState(false);
   const [panel, setPanel] = useState<'activity' | 'context' | null>(null);
   const [widths,setWidths]=useState({activity:panelWidth('activity'),context:panelWidth('context')});
@@ -295,6 +299,7 @@ export function NoriApp() {
     },
     client,
     pluginHost: host,
+    pendingWorkspace,
     health,
     sessions,
     refreshSessions,
@@ -313,7 +318,11 @@ export function NoriApp() {
   },[current?.profile,runtime,selectSession]);
   const home = activeRoute === HOME_ROUTE;
   const title = home ? current?.title || '新活动' : host.routes.find(item => item.id === activeRoute)?.label ?? '';
-  const workspace = current?.workspace || health?.workspace;
+  const workspace = current?.workspace || pendingWorkspace || health?.workspace;
+  const chooseWorkspace = useCallback((path: string | undefined) => {
+    setPendingWorkspace(path);
+    if (path) localStorage.setItem(WORKSPACE_KEY, path); else localStorage.removeItem(WORKSPACE_KEY);
+  }, []);
   const openSession = (id: string | null) => {
     if (!canLeaveContext()) return;
     selectSession(id);
@@ -343,8 +352,12 @@ export function NoriApp() {
         <button className="brand" title="对话" onClick={()=>navigate(HOME_ROUTE)}><img src="/nori.png" alt="Nori"/><span>Nori</span></button>
         <i className="status-dot" title={offline?'服务已断开':working?'处理中':'已连接'} data-status={offline?'failed':working?'running':'ready'}/>
         {Object.entries(runtime?.profiles??{}).map(([id,p])=><button key={id} className="profile-tab" aria-pressed={home && current?.profile===id} onClick={()=>void openProfile(id,p.label)}>{p.label}</button>)}
-        {workspace && !current?.profile && <span className="directory" title={workspace}><Folder size={16}/><span className="ellipsis">{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>}
-        {(!current?.profile || !home) && <strong className="ellipsis" title={title}>{title}</strong>}
+        {workspace && !current?.profile && (home && !current
+          ? <WorkspacePicker value={pendingWorkspace} fallback={health?.workspace} known={[...new Set(sessions.map(session => session.workspace))]} onChange={chooseWorkspace}/>
+          : <span className="directory" title={workspace} data-tauri-drag-region><Folder size={16}/><span className="ellipsis" data-tauri-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>)}
+        {(!current?.profile || !home) && <strong className="ellipsis" title={title} data-tauri-drag-region>{title}</strong>}
+        {/* Where the desktop window is dragged from. Only empty space carries it, so no button sits inside. */}
+        <div className="top-bar-drag" data-tauri-drag-region/>
         <div className="top-bar-actions">
           {host.routes.filter(item=>item.pluginId!=='core').map(item=>nav(item.id))}
           {renderSlot('navigation')}
@@ -354,6 +367,7 @@ export function NoriApp() {
           <button title="活动" aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span></button>
           {nav('plugins')}{nav('settings')}
         </div>
+        <WindowControls/>
       </header>
       <div className="content-area">{renderRoute(activeRoute)}{renderSlot('workspace')}</div>
     </div>
@@ -394,6 +408,7 @@ function ConversationRoute({ host, sessionId, onSessionChange }: RouteProps) {
     host={host}
     sessionId={sessionId}
     onSessionChange={onSessionChange}
+    workspace={core.pendingWorkspace}
     composerExtras={replaced ? null : core.renderSlot('composer')}
     composerReplacement={replaced ? core.renderSlot('composer') : null}
   />;

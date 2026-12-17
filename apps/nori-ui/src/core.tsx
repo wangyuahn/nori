@@ -22,6 +22,8 @@ export interface CoreState {
   renderSlot(name: string): React.ReactNode;
   /** Whether a plugin replaced the slot's content, which hides what the core puts there. */
   slotReplaced(name: string): boolean;
+  /** The directory a new activity starts in; the server's own when it is not set. */
+  pendingWorkspace?: string;
   /** Forget a session that was removed; clears the selection when it was the current one. */
   onSessionRemoved(sessionId: string): void;
 }

@@ -127,14 +127,23 @@ button svg, .lucide { flex-shrink: 0; }
 .top-bar strong { font-weight: 550; font-size: 14px; }
 .top-bar-actions { margin-left: auto; gap: 6px; overflow-x: auto; scrollbar-width:none; flex-shrink:0; max-width:65%; }
 .top-bar-actions > button { padding: 0 10px; }
+.top-bar-drag { flex: 1; min-width: 0; align-self: stretch; }
+.window-controls { display: flex; align-self: stretch; flex: none; margin-right: -24px; }
+.window-controls button { display: grid; place-items: center; width: 44px; border-radius: 0; color: var(--text-secondary); }
+.window-controls button:hover { background: var(--hover); color: var(--text); }
+.window-controls button.close:hover { background: #c42b1c; color: #fff; }
+.directory.picker { cursor: pointer; }
+.directory.picker:hover { color: var(--text); }
+.directory-input { flex: 1; min-width: 0; max-width: 42%; height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--focus); background: var(--surface); color: var(--text); font: 13px var(--mono); outline: none; }
 .scrim { display: none; position: fixed; inset: 0; background: #09191742; z-index: 3; }
 @container main (max-width: 620px) {
-  .directory, .top-bar-actions > button > span, .brand span,.top-bar>.status-dot { display: none; }
+  .directory:not(.picker), .top-bar-actions > button > span, .brand span,.top-bar>.status-dot { display: none; }
   .brand {padding:0;flex:none;}
   .profile-tab {padding:4px;}
   .composer-model {gap:2px;}
   .top-bar { padding: 0 10px; gap: 4px; height: 54px; }
   .top-bar-actions { gap: 0; }
+  .window-controls { margin-right: -10px; }
   .top-bar-actions > button { padding: 0 7px; }
 }
 @media (max-width: 1100px) {

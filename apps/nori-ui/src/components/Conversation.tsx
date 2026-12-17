@@ -26,13 +26,15 @@ export interface ConversationProps {
   host: PluginHostApi;
   sessionId: string | null;
   onSessionChange: (session: Session) => void;
+  /** The directory a new session's tools run in; the server's own when left out. */
+  workspace?: string;
   /** Components plugins added to the composer toolbar. */
   composerExtras?: React.ReactNode;
   /** What plugins put in place of the composer. */
   composerReplacement?: React.ReactNode;
 }
 
-export function Conversation({ agent, host, sessionId, onSessionChange, composerExtras, composerReplacement }: ConversationProps) {
+export function Conversation({ agent, host, sessionId, onSessionChange, composerExtras, composerReplacement, workspace }: ConversationProps) {
   const { pluginHost, runtime, sessions, refreshSessions, client, models, sessionModels } = useCore();
   const current=sessions.find(s=>s.id===sessionId);
   const profileId=current?.profile;
@@ -211,7 +213,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     const pendingAttachments=attachments;
     try {
       if (!id) {
-        const session = await agent.createSession({ title: (text||attachments[0]?.name||'新活动').slice(0, 60), model_override: pendingModel });
+        const session = await agent.createSession({ title: (text||attachments[0]?.name||'新活动').slice(0, 60), model_override: pendingModel, workspace });
         setPendingModel(undefined);
         if (currentId.current === sessionId) onSessionChange(session);
         id = session.id;
@@ -248,7 +250,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setUploading(true);setError('');
     try{
       let id=sessionId;
-      if(!id){const session=await agent.createSession({title:(draft||accepted[0].name).slice(0,60),model_override:pendingModel});onSessionChange(session);id=session.id;currentId.current=id;}
+      if(!id){const session=await agent.createSession({title:(draft||accepted[0].name).slice(0,60),model_override:pendingModel,workspace});onSessionChange(session);id=session.id;currentId.current=id;}
       const uploaded=await Promise.all(accepted.map(file=>client.uploadAttachment(id!,file)));
       setAttachments(current=>{const next=[...current,...uploaded];attachmentDrafts.set(id!,next);return next;});
     }catch(reason){setError(message(reason));}

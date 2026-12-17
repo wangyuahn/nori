@@ -20,6 +20,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let ui = ui_dir(app)?;
             let port = free_port()?;
@@ -39,17 +40,14 @@ fn main() {
             });
             wait_for_server(port)?;
             let url = Url::parse(&format!("http://127.0.0.1:{port}/"))?;
-            let mut window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            // No system title bar: the app's own top bar carries the window controls and drags the
+            // window, so there is no second bar above it.
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Nori")
                 .inner_size(1200.0, 800.0)
-                .min_inner_size(720.0, 480.0);
-            // On Linux the window manager's title bar is a second bar above the app's own top bar;
-            // the window manager's shortcuts still move and close the window. Windows and macOS keep
-            // their title bar, which is where their close and resize controls are.
-            if cfg!(target_os = "linux") {
-                window = window.decorations(false);
-            }
-            window.build()?;
+                .min_inner_size(720.0, 480.0)
+                .decorations(false)
+                .build()?;
             Ok(())
         })
         .run(tauri::generate_context!())
