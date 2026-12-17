@@ -2,10 +2,9 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nori",
   "version": "0.1.0",
-  "identifier": "dev.nori.app",
+  "identifier": "dev.nori.desktop",
   "build": {
-    "frontendDist": "../nori-ui/dist",
-    "beforeBuildCommand": "npm --prefix ../nori-ui ci && npm --prefix ../nori-ui run build"
+    "frontendDist": "../nori-ui/dist"
   },
   "app": {
     "windows": [],

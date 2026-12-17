@@ -70,7 +70,7 @@ nori pkg install hello-ui        # 会把依赖 guard 一起装上
 
 桌面版与 `nori serve` 共用数据目录（`~/.nori` 或 `NORI_HOME`）。窗口没有工作目录，所以会话的工具默认在用户主目录里运行，可用 `NORI_WORKSPACE` 指定。Python 插件仍需系统里有 Python 3.11+。
 
-本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)，然后在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
+本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)：先在 `apps/nori-ui` 里运行 `npm ci && npm run build`，再在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
 
 ## 验证
 

@@ -75,7 +75,12 @@ jobs:
           cache: npm
           cache-dependency-path: apps/nori-ui/package-lock.json
 
-      # `tauri build` runs the interface's own build first (`beforeBuildCommand` in tauri.conf.json).
+      # The interface is built here rather than by `beforeBuildCommand`, which runs in a directory
+      # Tauri picks (the parent of the app's) and so cannot be given a stable relative path.
+      - name: Build the interface
+        working-directory: apps/nori-ui
+        run: npm ci && npm run build
+
       - name: Build the desktop app
         working-directory: apps/nori-desktop
         env:
