@@ -1140,8 +1140,7 @@ async fn list_directories(
         let is_dir = if file_type.is_symlink() {
             tokio::fs::metadata(entry.path())
                 .await
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false)
+                .is_ok_and(|meta| meta.is_dir())
         } else {
             file_type.is_dir()
         };

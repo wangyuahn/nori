@@ -268,7 +268,7 @@ async fn directories_are_listed_for_the_activity_chooser() {
     // No path: the server's workspace. Only directories are listed, whatever the case of the name.
     let (status, body) = call(&state, "GET", "/api/directories", None).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["path"], root.to_string_lossy());
+    assert_eq!(body["path"], root.to_str().unwrap());
     let names: Vec<&str> = body["entries"]
         .as_array()
         .unwrap()
@@ -286,8 +286,8 @@ async fn directories_are_listed_for_the_activity_chooser() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["path"], inside.to_string_lossy());
-    assert_eq!(body["parent"], root.to_string_lossy());
+    assert_eq!(body["path"], inside.to_str().unwrap());
+    assert_eq!(body["parent"], root.to_str().unwrap());
     assert_eq!(body["entries"], json!([]));
 
     let (status, body) = call(&state, "GET", "/api/directories?path=/no/such/dir", None).await;
