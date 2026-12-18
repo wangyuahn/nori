@@ -717,7 +717,7 @@ impl Agent {
             };
             self.emit(&mut responded, &mut ctx, &hooks).await?;
             // How full the context window is after this call, for whoever watches or reacts to it.
-            let window = self.model.context_window(selection.model.as_deref()).await;
+            let window = self.context_window(selection.model.as_deref()).await;
             let (used, output, estimated) = match usage {
                 Some((input, output)) => (input, output, false),
                 None => (estimate, 0, true),
@@ -881,6 +881,17 @@ impl Agent {
 
     /// One model call. `Ok(None)` means the request was refused and the context was put back in a state
     /// that can be retried.
+    /// The context window of the model a call would use. A plugin's provider is asked the same way
+    /// `call_model` picks it.
+    async fn context_window(&self, model: Option<&str>) -> Option<u64> {
+        if let Some(path) = model.and_then(|model| model.strip_prefix("plugin://")) {
+            let (owner, _) = path.split_once('/')?;
+            let provider = self.plugins.read().await.model_providers().remove(owner)?;
+            return provider.context_window(model).await;
+        }
+        self.model.context_window(model).await
+    }
+
     async fn call_model(
         &self,
         session_id: &SessionId,

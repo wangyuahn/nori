@@ -69,6 +69,8 @@ pub struct ProcessPlugin {
     tools: Vec<Arc<dyn Tool>>,
     hooks: Vec<Arc<dyn Hook>>,
     prompts: Vec<PromptSection>,
+    /// The model catalog and when it was read, shared by every handle on this process.
+    catalog: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>,
 }
 
 impl ProcessPlugin {
@@ -183,6 +185,7 @@ impl ProcessPlugin {
             tools,
             hooks,
             prompts,
+            catalog: Arc::new(tokio::sync::Mutex::new(None)),
         }))
     }
 }
@@ -196,7 +199,7 @@ impl Plugin for ProcessPlugin {
         Some(Arc::new(ProcessProvider {
             spec: self.spec.clone(),
             channel: self.channel.clone(),
-            catalog: tokio::sync::Mutex::new(None),
+            catalog: self.catalog.clone(),
         }))
     }
     fn profile(&self) -> Option<crate::ChatProfile> {
@@ -229,7 +232,7 @@ struct ProcessProvider {
     spec: ProcessPluginSpec,
     channel: Arc<Mutex<Channel>>,
     /// The provider's catalog and when it was read.
-    catalog: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    catalog: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>,
 }
 
 #[async_trait]
