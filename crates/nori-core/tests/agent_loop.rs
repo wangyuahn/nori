@@ -1087,10 +1087,12 @@ async fn a_turn_with_one_tool_call_goes_through_its_events_in_order() {
             "turn_started",
             "before_model",
             "model_responded",
+            "context_usage",
             "before_tool",
             "after_tool",
             "before_model",
             "model_responded",
+            "context_usage",
             "turn_finished",
         ]
     );
@@ -1347,4 +1349,45 @@ async fn plugins_and_the_agent_add_named_sections_to_the_system_prompt() {
         .unwrap();
     let system = model.requests.lock().await[1].system.clone();
     assert!(system.contains("## house") && !system.contains("## rules"));
+}
+
+#[tokio::test]
+async fn context_usage_follows_every_model_call() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::Usage {
+                input_tokens: 1200,
+                output_tokens: 30,
+            },
+            ModelEvent::TextDelta("One.".into()),
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Two.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = agent_with(model, dir.path());
+    let session = agent.create_session("usage", dir.path()).await.unwrap();
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let mut usage = Vec::new();
+    for text in ["go", "again"] {
+        agent
+            .send_user_message(&session.id, text, CancellationToken::new(), events.clone())
+            .await
+            .unwrap();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ContextUsage {
+                used,
+                output,
+                estimated,
+                ..
+            } = event
+            {
+                usage.push((used, output, estimated));
+            }
+        }
+    }
+    // The provider's own count when it reports one, a count of the text when it does not.
+    assert_eq!(usage[0], (1200, 30, false));
+    assert_eq!(usage[1].1, 0);
+    assert!(usage[1].2 && usage[1].0 > 0, "{usage:?}");
 }
