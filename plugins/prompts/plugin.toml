@@ -1,0 +1,7 @@
+id = "prompts"
+name = "提示词规则"
+version = "0.1.0"
+description = "用代码定义自定义提示词和触发规则；默认在上下文占用达到 80% 时要求模型整理上下文。"
+
+[entry]
+command = ["python3", "-B", "-u", "main.py"]

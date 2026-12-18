@@ -16,7 +16,7 @@
 | `nori-ui` | `apps/nori-ui` | 界面本体 |
 | 示例 | `examples/` | 两个示例插件和一个本地源 |
 
-`plugins/` 下的 Manager、MCP、搜索、模型服务商和 Markdown 可以独立链接和停用。除 Markdown 外需要 Python 3.11+。Manager 启用后默认进入管理员聊天，简单改动可直接完成，复杂工作可委派给右侧的活动。右键活动可查看或修改简介。
+`plugins/` 下的 Manager、MCP、搜索、模型服务商、提示词规则和 Markdown 可以独立链接和停用。除 Markdown 外需要 Python 3.11+。Manager 启用后默认进入管理员聊天，简单改动可直接完成，复杂工作可委派给右侧的活动。右键活动可查看或修改简介。
 
 ## 运行
 
@@ -71,6 +71,25 @@ nori pkg install hello-ui        # 会把依赖 guard 一起装上
 桌面窗口不带系统标题栏：最小化、最大化和关闭按钮在应用顶栏的右侧，拖动顶栏的空白处可以移动窗口。新建活动时点击顶栏的目录可以选择项目目录（桌面版打开系统的文件夹选择框，浏览器里弹出目录浏览窗口，路径栏里也可以直接输入绝对路径）。桌面版与 `nori serve` 共用数据目录（`~/.nori` 或 `NORI_HOME`）。窗口没有工作目录，所以会话的工具默认在用户主目录里运行，可用 `NORI_WORKSPACE` 指定。Python 插件仍需系统里有 Python 3.11+。
 
 本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)：先在 `apps/nori-ui` 里运行 `npm ci && npm run build`，再在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
+
+## 提示词规则
+
+`plugins/prompts` 把自定义提示词和触发规则写成代码：提示词先进列表（唯一名字，id 为 `rules.<名字>`），规则是 `rules.py` 里的 `if` 和事件处理，触发时用 `inject(提示词, to=谁)` 注入上下文。默认规则是上下文占用达到 80% 时要求模型整理上下文。可用的函数见 `plugins/prompts/sdk.py`，改完 `rules.py` 后插件自动重载。
+
+```python
+from sdk import *
+
+style = prompt('style', '回答用中文；代码里的注释用英文。')      # 所有普通活动的系统提示词都带上它
+
+testing = prompt('testing', '改完代码后运行相关测试，把结果贴出来。', to='none')
+
+@on('turn_started')
+def _(event, session):
+    if '测试' in event.text:
+        inject(testing, to='self')                              # 只注入当前会话
+```
+
+输入框工具栏里显示当前会话的上下文占用；80% 变黄，95% 变红。
 
 ## 验证
 

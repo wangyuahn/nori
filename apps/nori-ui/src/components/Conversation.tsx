@@ -58,6 +58,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
   const [error, setError] = useState('');
+  const [usage, setUsage] = useState<ContextUsage | null>(null);
   const drafts = useRef(new Map<string | null, string>());
   const [draft, setText] = useState('');
   const setDraft = (value: string) => {
@@ -82,6 +83,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       if (sessionId !== currentId.current) return null;
       setItems(context.items);
       setJournal(entries);
+      setUsage(lastUsage(entries));
       return { items: context.items, journal: entries };
     } catch (reason) {
       if (sessionId === currentId.current) setError(message(reason));
@@ -121,6 +123,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setBlocks([]);
     setRunning(false);
     setError('');
+    setUsage(null);
     stick.current = true;
     void resync();
   }, [resync]);
@@ -163,6 +166,9 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         case 'tool_finished':
           setBlocks(current => current.map(block =>
             block.kind === 'tool' && block.call.id === event.call.id ? { ...block, result: event.result } : block));
+          break;
+        case 'context_usage':
+          setUsage({ used: event.used, window: event.window, ratio: event.ratio, estimated: event.estimated });
           break;
         case 'context_edited':
         case 'context_inserted':
@@ -499,6 +505,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
                 catch(e) {setError(message(e));}
                 finally {setChangingModel(false);}
               }}/>
+            {usage && <ContextUsage usage={usage}/>}
             {composerExtras}
           </div>
           <div className="composer-toolbar-right">
@@ -526,6 +533,37 @@ function AttachmentChip({ item, preview, onRemove }: { item: AttachedFile; previ
       : <>{item.modality === 'image' ? <ImageIcon size={15}/> : item.modality === 'audio' ? <AudioLines size={15}/> : <Video size={15}/>}<span>{item.name}</span></>}
     <button type="button" aria-label={`移除附件 ${item.name}`} onClick={onRemove}><X size={13}/></button>
   </span>;
+}
+
+/** How full the model's context window is after a session's last model call. */
+interface ContextUsage {
+  used: number;
+  window: number | null;
+  ratio: number | null;
+  estimated: boolean;
+}
+
+/** The latest usage the journal recorded, so the gauge is right when a session is opened. */
+function lastUsage(journal: JournalEntry[]): ContextUsage | null {
+  for (let index = journal.length - 1; index >= 0; index -= 1) {
+    const entry = journal[index];
+    if (entry.kind !== 'usage' || typeof entry.used !== 'number') continue;
+    return {
+      used: entry.used,
+      window: typeof entry.window === 'number' ? entry.window : null,
+      ratio: typeof entry.ratio === 'number' ? entry.ratio : null,
+      estimated: entry.estimated === true,
+    };
+  }
+  return null;
+}
+
+function ContextUsage({ usage }: { usage: ContextUsage }) {
+  const level = usage.ratio === null ? '' : usage.ratio >= 0.95 ? ' danger' : usage.ratio >= 0.8 ? ' warning' : '';
+  const label = usage.ratio === null ? `${Math.round(usage.used / 1000)}k tokens` : `上下文 ${Math.round(usage.ratio * 100)}%`;
+  const title = `${usage.estimated ? '估算' : '服务商报告'}：已用 ${usage.used.toLocaleString()} tokens`
+    + (usage.window ? `，窗口 ${usage.window.toLocaleString()}` : '，窗口未知');
+  return <span className={`context-usage${level}`} title={title}>{label}</span>;
 }
 
 function isUserMessage(item: ContextItem): boolean {

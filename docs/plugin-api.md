@@ -56,6 +56,7 @@ module = "ui/index.js"
 | `before_model` | 新的 `system`、`items`、`tools` |
 | `before_tool` | `{"decision":"allow"}`、`{"decision":"block","reason":"…"}`、`{"decision":"rewrite","call":{…}}` |
 | `after_tool` | 新的 `content`、`is_error` |
+| `context_usage` | 只读：上下文用了多少、窗口多大、占比多少；可以插入上下文 |
 | 任何事件 | `{"insert":{"source":"…","items":[{"role":"user","content":"…"}]}}`：往上下文里插入条目 |
 
 工具的 `result` 可以带 `insert`，和上面走同一条插入路径。

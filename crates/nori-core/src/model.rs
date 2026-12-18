@@ -93,6 +93,11 @@ pub type ModelEventStream = mpsc::Receiver<CoreResult<ModelEvent>>;
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn stream(&self, request: ModelRequest) -> CoreResult<ModelEventStream>;
+
+    /// The context window of `model`, in tokens, when the provider knows it.
+    async fn context_window(&self, _model: Option<&str>) -> Option<u64> {
+        None
+    }
 }
 
 /// Provider configuration is separate from model-visible tools and messages.

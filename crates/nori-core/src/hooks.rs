@@ -43,6 +43,17 @@ pub enum Event {
         calls: Vec<ToolCall>,
         usage: Option<(u64, u64)>,
     },
+    /// How much of the model's context window the session's next call would use. For reading only.
+    /// `estimated` says the provider reported no usage and the figure is a count of the text.
+    ContextUsage {
+        session_id: SessionId,
+        round: usize,
+        used: u64,
+        output: u64,
+        window: Option<u64>,
+        ratio: Option<f64>,
+        estimated: bool,
+    },
     /// A tool is about to run. `call` may be changed; `EventContext::block_tool` stops it.
     BeforeTool {
         session_id: SessionId,
@@ -80,6 +91,7 @@ impl Event {
             Event::TurnStarted { .. } => "turn_started",
             Event::BeforeModel { .. } => "before_model",
             Event::ModelResponded { .. } => "model_responded",
+            Event::ContextUsage { .. } => "context_usage",
             Event::BeforeTool { .. } => "before_tool",
             Event::AfterTool { .. } => "after_tool",
             Event::ContextEdited { .. } => "context_edited",

@@ -97,9 +97,25 @@ def build(request, protocol, model):
     return 'chat/completions', body
 
 
+def usage(event, protocol):
+    """Token usage as the API reports it in this event, or None when it reports none."""
+    if protocol == 'chat':
+        found = event.get('usage') or {}
+        keys = ('prompt_tokens', 'completion_tokens')
+    elif protocol == 'responses':
+        found = (event.get('response') or {}).get('usage') or {}
+        keys = ('input_tokens', 'output_tokens')
+    else:
+        found = event.get('usage') or (event.get('message') or {}).get('usage') or {}
+        keys = ('input_tokens', 'output_tokens')
+    found = {key: found[key] for key in keys if found.get(key)}
+    return found or None
+
+
 def stream(request, protocol, model, connect, emit):
     path, body = build(request, protocol, model)
     calls = {}
+    totals = {}
     completed = False
     with connect(path, body) as response:
         for line in response:
@@ -115,6 +131,7 @@ def stream(request, protocol, model, connect, emit):
             kind = event.get('type')
             if event.get('error') or kind in ('error', 'response.failed', 'response.incomplete'):
                 raise ValueError('服务商未能完成本次请求')
+            totals.update(usage(event, protocol) or {})
             if protocol == 'chat':
                 if not event.get('choices'):
                     continue
@@ -164,6 +181,9 @@ def stream(request, protocol, model, connect, emit):
                 break
     if not completed:
         raise ValueError('未收到完整的流式回复，检查协议和地址')
+    if totals:
+        emit(dict(usage=dict(input_tokens=totals.get('prompt_tokens', totals.get('input_tokens', 0)),
+                             output_tokens=totals.get('completion_tokens', totals.get('output_tokens', 0)))))
     for tool in calls.values():
         tool['arguments'] = json.loads(tool['arguments'] or '{}')
         emit(dict(tool_call=tool))

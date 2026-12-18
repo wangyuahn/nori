@@ -98,12 +98,13 @@ pub struct ChatProfile {
 }
 
 /// The events a plugin may handle.
-pub const EVENTS: [&str; 10] = [
+pub const EVENTS: [&str; 11] = [
     "session_created",
     "session_deleted",
     "turn_started",
     "before_model",
     "model_responded",
+    "context_usage",
     "before_tool",
     "after_tool",
     "context_edited",

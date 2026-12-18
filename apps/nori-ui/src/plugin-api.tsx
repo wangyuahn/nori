@@ -93,6 +93,8 @@ export type AgentEvent =
   | { type: 'context_edited'; session_id: string; edit: ContextEdit }
   | { type: 'turn_finished'; session_id: string; outcome: 'completed' | 'cancelled' }
   | { type: 'turn_failed'; session_id: string; error: string }
+  /** How full the model's context window is after a model call; `estimated` when the provider reported no usage. */
+  | { type: 'context_usage'; session_id: string; used: number; output: number; window: number | null; ratio: number | null; estimated: boolean }
   /** The server dropped events this client fell behind on. Reload from the context file. */
   | { type: 'stream_lagged'; session_id: string; missed: number }
   /** The event stream was reconnected after it broke. Reload from the context file. */

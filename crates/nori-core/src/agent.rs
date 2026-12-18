@@ -83,6 +83,16 @@ pub enum AgentEvent {
         session_id: SessionId,
         edit: ContextEdit,
     },
+    /// How much of the model's context window the session's next call would use. `estimated` says
+    /// the provider reported no usage and the figure is a count of the text.
+    ContextUsage {
+        session_id: SessionId,
+        used: u64,
+        output: u64,
+        window: Option<u64>,
+        ratio: Option<f64>,
+        estimated: bool,
+    },
     TurnFinished {
         session_id: SessionId,
         outcome: TurnOutcome,
@@ -643,7 +653,7 @@ impl Agent {
                 request: ModelRequest {
                     session_dir:Some(self.contexts.session_dir(&session.id)),
                     system,
-                    model: selection.model,
+                    model: selection.model.clone(),
                     reasoning_effort: selection.reasoning_effort,
                     items: context.items().to_vec(),
                     tools,
@@ -658,6 +668,7 @@ impl Agent {
             // What handlers inserted goes into the context and into this very request.
             self.flush(&mut ctx, &mut context, Some(&mut request.items))
                 .await?;
+            let estimate = estimate_request_tokens(&request);
 
             let step = self
                 .call_model(&session.id, &mut context, request, cancellation, events)
@@ -705,6 +716,37 @@ impl Agent {
                 usage,
             };
             self.emit(&mut responded, &mut ctx, &hooks).await?;
+            // How full the context window is after this call, for whoever watches or reacts to it.
+            let window = self.model.context_window(selection.model.as_deref()).await;
+            let (used, output, estimated) = match usage {
+                Some((input, output)) => (input, output, false),
+                None => (estimate, 0, true),
+            };
+            let ratio = window.map(|window| used as f64 / window as f64);
+            context
+                .journal(
+                    "usage",
+                    json!({ "used": used, "output": output, "window": window, "ratio": ratio, "estimated": estimated }),
+                )
+                .await?;
+            let _ = events.send(AgentEvent::ContextUsage {
+                session_id: session.id.clone(),
+                used,
+                output,
+                window,
+                ratio,
+                estimated,
+            });
+            let mut usage_event = Event::ContextUsage {
+                session_id: session.id.clone(),
+                round: round + 1,
+                used,
+                output,
+                window,
+                ratio,
+                estimated,
+            };
+            self.emit(&mut usage_event, &mut ctx, &hooks).await?;
             if calls.is_empty() {
                 self.flush(&mut ctx, &mut context, None).await?;
                 context.save(true).await?;
@@ -1237,6 +1279,32 @@ fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "unknown cause".to_owned())
 }
 
+/// A rough token count for text no provider has counted: ASCII at about four characters a token,
+/// everything else (CJK, emoji) at about one.
+fn estimate_tokens(text: &str) -> u64 {
+    let ascii = text.bytes().filter(|byte| byte.is_ascii()).count() as u64;
+    ascii / 4 + (text.chars().count() as u64 - ascii)
+}
+
+/// The same estimate for a whole request: what the system prompt, the tools and the context hold.
+/// An attachment is counted at a fixed guess, as its size on the wire says little about its tokens.
+fn estimate_request_tokens(request: &ModelRequest) -> u64 {
+    let mut total = estimate_tokens(&request.system);
+    for tool in &request.tools {
+        total += 8
+            + estimate_tokens(&tool.name)
+            + estimate_tokens(&tool.description)
+            + estimate_tokens(&tool.parameters.to_string());
+    }
+    for item in &request.items {
+        total += 4 + estimate_tokens(&item.content) + 1_500 * item.attachments().len() as u64;
+        for call in &item.tool_calls {
+            total += 8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string());
+        }
+    }
+    total
+}
+
 /// The assistant's item for one round. Its reasoning is kept in the item's `reasoning` field, which
 /// the provider never sees.
 fn assistant_item(text: String, calls: Vec<ToolCall>, reasoning: String) -> ContextItem {
@@ -1338,5 +1406,36 @@ impl AgentBuilder {
             prompt_sections: Arc::new(RwLock::new(self.prompt_sections)),
             locks: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_estimated_per_script() {
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 1);
+        assert_eq!(estimate_tokens("上下文"), 3);
+        assert_eq!(estimate_tokens("ab上下文"), 3);
+    }
+
+    #[test]
+    fn a_request_counts_its_prompt_tools_and_items() {
+        let request = ModelRequest {
+            session_dir: None,
+            model: None,
+            reasoning_effort: None,
+            system: "abcd".into(),
+            items: vec![ContextItem::user("上下文")],
+            tools: vec![crate::ModelTool {
+                name: "bash".into(),
+                description: "Run.".into(),
+                parameters: json!({}),
+            }],
+        };
+        // 1 for the prompt, 4 + 3 for the item, 8 + 1 + 1 for the tool.
+        assert_eq!(estimate_request_tokens(&request), 18);
     }
 }

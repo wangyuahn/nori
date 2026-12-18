@@ -196,6 +196,7 @@ impl Plugin for ProcessPlugin {
         Some(Arc::new(ProcessProvider {
             spec: self.spec.clone(),
             channel: self.channel.clone(),
+            catalog: tokio::sync::Mutex::new(None),
         }))
     }
     fn profile(&self) -> Option<crate::ChatProfile> {
@@ -227,6 +228,8 @@ impl Plugin for ProcessPlugin {
 struct ProcessProvider {
     spec: ProcessPluginSpec,
     channel: Arc<Mutex<Channel>>,
+    /// The provider's catalog and when it was read.
+    catalog: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
 }
 
 #[async_trait]
@@ -299,6 +302,35 @@ impl crate::Model for ProcessProvider {
             let _ = child.kill().await;
         });
         Ok(rx)
+    }
+
+    /// The provider's own catalog says how large each model's window is. It is read at most once a
+    /// minute, and a provider that is busy or slow never holds a turn up.
+    async fn context_window(&self, model: Option<&str>) -> Option<u64> {
+        let model = model?;
+        let mut cached = self.catalog.lock().await;
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60));
+        if !fresh {
+            let asked = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::ModelProvider::configure(self, json!({"op": "catalog"})),
+            )
+            .await;
+            let catalog = match asked {
+                Ok(Ok(catalog)) => catalog,
+                _ => Value::Null,
+            };
+            *cached = Some((std::time::Instant::now(), catalog));
+        }
+        let (_, catalog) = cached.as_ref()?;
+        catalog
+            .as_array()?
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(model))
+            .and_then(|entry| entry["context"].as_u64())
+            .filter(|window| *window > 0)
     }
 }
 
