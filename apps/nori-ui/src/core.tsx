@@ -13,6 +13,8 @@ export interface CoreState {
   sessionModels: Record<string,ModelOption|undefined>;
   updateSettings(patch: Partial<RuntimeSettings>): Promise<void>;
   newActivity(): void;
+  /** Opens the right-hand context file inspector for the current session. */
+  openContextPanel(): void;
   sessions: Session[];
   refreshSessions(): Promise<void>;
   /** Why a plugin's UI module could not be loaded or activated, by package id. */

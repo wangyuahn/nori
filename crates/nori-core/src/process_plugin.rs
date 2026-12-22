@@ -6,6 +6,7 @@
 //!   `{"type":"describe"}`
 //!   `{"type":"call","id":"1","method":"tool","name":"x","arguments":{},"context":{...}}`
 //!   `{"type":"call","id":"2","method":"hook","hook":"before_tool","payload":{"event":{...},"session":{...}}}`
+//!   `{"type":"call","id":"3","method":"plugin_api","op":"custom","params":{...}}` (answered with `data`)
 //! Plugin to host:
 //!   `{"type":"describe","tools":[{"name","description","parameters"}],"hooks":["before_tool"],"prompts":[{"name","text","priority"}]}`
 //!   `{"type":"output","id":"1","chunk":"..."}` (any number, before the result)
@@ -64,6 +65,7 @@ struct Channel {
 pub struct ProcessPlugin {
     provider: bool,
     profile: Option<crate::ChatProfile>,
+    hooks_global: bool,
     spec: ProcessPluginSpec,
     channel: Arc<Mutex<Channel>>,
     tools: Vec<Arc<dyn Tool>>,
@@ -180,6 +182,7 @@ impl ProcessPlugin {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .map_err(|e| CoreError::Plugin(format!("invalid profile: {e}")))?,
+            hooks_global: described["hooks_global"] == true,
             spec,
             channel,
             tools,
@@ -212,7 +215,22 @@ impl Plugin for ProcessPlugin {
             display_name: self.spec.name.clone(),
             description: self.spec.description.clone(),
             priority: 0,
+            hooks_global: self.hooks_global,
         }
+    }
+
+    async fn call(&self, method: &str, params: Value) -> CoreResult<Value> {
+        let response = tokio::time::timeout(
+            Duration::from_secs(60),
+            request(
+                &self.channel,
+                json!({"type":"call","method":"plugin_api","op":method,"params":params}),
+                |_| {},
+            ),
+        )
+        .await
+        .map_err(|_| CoreError::Plugin(format!("plugin call `{method}` timed out")))??;
+        Ok(response["data"].clone())
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

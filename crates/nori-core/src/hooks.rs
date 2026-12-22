@@ -9,8 +9,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AgentEvent, ContextEdit, ContextItem, CoreResult, ModelRequest, SessionId, ToolCall,
-    ToolResult, TurnOutcome,
+    AgentEvent, ContextBreakdown, ContextEdit, ContextItem, CoreResult, ModelRequest, SessionId,
+    ToolCall, ToolResult, TurnOutcome,
 };
 
 /// Everything that happens in a session. The fields are what a handler may change; everything else
@@ -53,6 +53,7 @@ pub enum Event {
         window: Option<u64>,
         ratio: Option<f64>,
         estimated: bool,
+        breakdown: ContextBreakdown,
     },
     /// A tool is about to run. `call` may be changed; `EventContext::block_tool` stops it.
     BeforeTool {

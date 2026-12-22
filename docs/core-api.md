@@ -109,7 +109,7 @@ pub trait Hook: Send + Sync {
 | `turn_started` | 用户消息进上下文之前 | 改用户的消息；插入上下文（会随第一次请求发出） |
 | `before_model` | 每次模型调用的请求已经备好 | 改系统提示词、上下文条目、工具列表；插入上下文（进这次请求） |
 | `model_responded` | 模型答完、它的条目已进上下文 | 只读：模型的文字、思考、工具调用和用量 |
-| `context_usage` | 一次模型调用之后 | 只读：已用、输出、窗口、占比、是否估算；插入上下文（进下一次请求） |
+| `context_usage` | 一次模型调用之后 | 只读：已用、输出、窗口、占比、是否估算、分类估算 `breakdown`（`system`/`tools`/`user`/`reminders`/`assistant`/`tool_results`）；插入上下文（进下一次请求） |
 | `before_tool` | 每个工具调用执行之前 | 改写调用；`ctx.block_tool(原因)` 拦下它；插入上下文（排在工具结果之后） |
 | `after_tool` | 工具返回、结果进上下文之前 | 改结果的内容和成败；插入上下文（排在工具结果之后） |
 | `context_edited` | 上下文文件的外部修改被采用 | 只读 |

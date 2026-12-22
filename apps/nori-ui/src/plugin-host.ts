@@ -2,8 +2,8 @@ import * as React from 'react';
 import type { CSSProperties, ComponentType, ReactNode } from 'react';
 import type { BridgeClient } from './api';
 import type {
-  AgentApi, AgentMiddleware, AgentRequest, CommandsApi, IconComponent, ItemRenderer, ItemView, MiddlewareApi,
-  NoriPlugin, PackageApi, PluginHostApi, RouteProps, StorageApi, TurnHeaderProps, UiApi, WorkGroupProps,
+  AgentApi, AgentMiddleware, AgentRequest, BubbleColor, CommandsApi, IconComponent, ItemRenderer, ItemView, MiddlewareApi,
+  NoriPlugin, PackageApi, PanelContribution, PluginHostApi, RouteProps, SlotProps, StorageApi, TurnFooterProps, TurnHeaderProps, UiApi, WorkGroupProps,
 } from './plugin-api';
 
 const RENDERER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -20,7 +20,7 @@ export interface HostRoute {
 export interface SlotEntry {
   id: string;
   pluginId: string;
-  component: ComponentType<{ host: PluginHostApi }>;
+  component: ComponentType<SlotProps>;
   order: number;
   placement: 'append' | 'prepend' | 'replace';
 }
@@ -32,6 +32,7 @@ interface Override {
 }
 
 type TurnHeaderComponent = ComponentType<TurnHeaderProps>;
+type TurnFooterComponent = ComponentType<TurnFooterProps>;
 type WorkGroupComponent = ComponentType<WorkGroupProps>;
 
 export type ShellComponent = ComponentType<{
@@ -52,6 +53,9 @@ export class PluginHost {
   readonly #slots = new Map<string, SlotEntry[]>();
   readonly #overrides = new Map<string, Override[]>();
   readonly #renderers: { renderer: ItemRenderer; pluginId: string }[] = [];
+  readonly #bubbleColors: { color: BubbleColor; pluginId: string }[] = [];
+  readonly #panels = new Map<string, PanelContribution & { pluginId: string }>();
+  #panelOpener?: ((id: string) => void) | null;
   readonly #coreRenderers: ItemRenderer[] = [];
   readonly #commands = new Map<string, { run: () => void | Promise<void>; pluginId: string; unbind?: () => void }>();
   readonly #middlewares: { run: AgentMiddleware; priority: number; pluginId: string }[] = [];
@@ -60,6 +64,7 @@ export class PluginHost {
   readonly #listeners = new Set<() => void>();
   #shell?: { component: ShellComponent; priority: number; pluginId: string };
   #turnHeader?: { component: TurnHeaderComponent; priority: number; pluginId: string };
+  #turnFooter?: { component: TurnFooterComponent; priority: number; pluginId: string };
   #workGroup?: { component: WorkGroupComponent; priority: number; pluginId: string };
   #coreTurnHeader?: TurnHeaderComponent;
   #coreWorkGroup?: WorkGroupComponent;
@@ -80,6 +85,7 @@ export class PluginHost {
       attachmentUrl:(id,file)=>client.attachmentUrl(id,file),
       cancelTurn: id => client.cancelTurn(id),
       readContext: id => client.readContext(id),
+      readContextUsage: id => client.readContextUsage(id),
       readJournal: id => client.readJournal(id),
       writeContext: (id, items) => client.writeContext(id, items),
       insertContext: (id, source, items) => client.insertContext(id, source, items),
@@ -110,13 +116,25 @@ export class PluginHost {
     const ui: UiApi = {
       registerRoute: route => this.#registerRoute(pluginId, route),
       registerSlot: (slot, component, options = {}) => this.#registerSlot(pluginId, slot, component, options),
+      registerPanel: panel => this.#registerPanel(pluginId, panel),
+      openPanel: id => {
+        if (id !== 'activity' && id !== 'context' && !this.#panels.has(id)) throw new Error(`Unknown panel: ${id}`);
+        this.#panelOpener?.(id);
+      },
       overrideRoute: (routeId, component, priority = 100) => this.#overrideRoute(pluginId, routeId, component, priority),
       registerRenderer: renderer => this.#registerRenderer(pluginId, renderer),
       bubbleStyle: rendererId => {
         if (!RENDERER_ID.test(rendererId)) throw new Error(`Invalid renderer id: ${rendererId}`);
         return { '--bubble': `var(--bubble-${rendererId})` } as CSSProperties;
       },
+      registerBubbleColor: color => this.#registerBubbleColor(pluginId, color),
       registerTurnHeader: (component, priority = 100) => this.#setTurnHeader(pluginId, component, priority),
+      registerTurnFooter: (component, priority = 100) => {
+        if (!this.#turnFooter || priority > this.#turnFooter.priority) {
+          this.#turnFooter = { component, priority, pluginId };
+          this.#changed();
+        }
+      },
       registerWorkGroup: (component, priority = 100) => this.#setWorkGroup(pluginId, component, priority),
       setShell: (component, priority = 100) => this.#setShell(pluginId, component, priority),
     };
@@ -188,6 +206,12 @@ export class PluginHost {
     for (let index = this.#renderers.length - 1; index >= 0; index--) {
       if (this.#renderers[index].pluginId === pluginId) this.#renderers.splice(index, 1);
     }
+    for (let index = this.#bubbleColors.length - 1; index >= 0; index--) {
+      if (this.#bubbleColors[index].pluginId === pluginId) this.#bubbleColors.splice(index, 1);
+    }
+    for (const [id, entry] of this.#panels) {
+      if (entry.pluginId === pluginId) this.#panels.delete(id);
+    }
     for (const [id, command] of this.#commands) {
       if (command.pluginId !== pluginId) continue;
       command.unbind?.();
@@ -198,6 +222,7 @@ export class PluginHost {
     }
     if (this.#shell?.pluginId === pluginId) this.#shell = undefined;
     if (this.#turnHeader?.pluginId === pluginId) this.#turnHeader = undefined;
+    if (this.#turnFooter?.pluginId === pluginId) this.#turnFooter = undefined;
     if (this.#workGroup?.pluginId === pluginId) this.#workGroup = undefined;
     if (wasDefault) this.#defaultRoute = undefined;
     this.#changed();
@@ -242,8 +267,32 @@ export class PluginHost {
       .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
   }
 
+  panelFor(id: string): (PanelContribution & { pluginId: string }) | undefined {
+    return this.#panels.get(id);
+  }
+
+  setPanelOpener(opener: ((id: string) => void) | null): void {
+    this.#panelOpener = opener;
+  }
+
+  #registerPanel(pluginId: string, panel: PanelContribution): void {
+    if (!panel.id || panel.id === 'activity' || panel.id === 'context' || this.#panels.has(panel.id)) throw new Error(`Invalid or duplicate panel id: ${panel.id}`);
+    if (!panel.label || typeof panel.component !== 'function') throw new Error(`Panel ${panel.id} needs a label and component`);
+    this.#panels.set(panel.id, { ...panel, pluginId });
+    this.#changed();
+  }
+
+  /** Colors registered by plugins without an item renderer, applied as `--bubble-<id>`. */
+  get bubbleColors(): BubbleColor[] {
+    return this.#bubbleColors.map(entry => entry.color);
+  }
+
   rendererFor(view: ItemView): ItemRenderer | undefined {
     return this.renderers.find(renderer => renderer.match(view.item, view));
+  }
+
+  get turnFooter(): TurnFooterComponent | undefined {
+    return this.#turnFooter?.component;
   }
 
   get turnHeader(): TurnHeaderComponent | undefined {
@@ -304,7 +353,7 @@ export class PluginHost {
   #registerSlot(
     pluginId: string,
     slot: string,
-    component: ComponentType<{ host: PluginHostApi }>,
+    component: ComponentType<SlotProps>,
     options: { order?: number; placement?: 'append' | 'prepend' | 'replace' },
   ): void {
     const entries = this.#slots.get(slot) ?? [];
@@ -336,8 +385,16 @@ export class PluginHost {
   #registerRenderer(pluginId: string, renderer: ItemRenderer): void {
     checkRendererId(renderer.id);
     if (renderer.placement === 'work' && !renderer.work) throw new Error(`Renderer ${renderer.id} is placed in the work group but has no work label`);
-    if (this.renderers.some(existing => existing.id === renderer.id)) throw new Error(`Renderer already registered: ${renderer.id}`);
+    if (this.renderers.some(existing => existing.id === renderer.id) || this.#bubbleColors.some(entry => entry.color.id === renderer.id)) throw new Error(`Renderer already registered: ${renderer.id}`);
     this.#renderers.push({ renderer, pluginId });
+    this.#changed();
+  }
+
+  #registerBubbleColor(pluginId: string, color: BubbleColor): void {
+    checkRendererId(color.id);
+    if (!color.label) throw new Error(`Bubble color ${color.id} needs a label`);
+    if (this.bubbleColors.some(existing => existing.id === color.id) || this.renderers.some(renderer => renderer.id === color.id)) throw new Error(`Bubble color already registered: ${color.id}`);
+    this.#bubbleColors.push({ color: { ...color }, pluginId });
     this.#changed();
   }
 

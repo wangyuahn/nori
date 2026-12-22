@@ -66,6 +66,23 @@ export interface ContextFile {
   items: ContextItem[];
 }
 
+/** Estimated token counts of the six parts of a model request; their sum is the request estimate. */
+export interface ContextBreakdown {
+  system: number;
+  tools: number;
+  user: number;
+  reminders: number;
+  assistant: number;
+  tool_results: number;
+}
+
+/** Live token estimate of a session's current context by category, computed without running a turn. */
+export interface ContextUsageSnapshot {
+  window: number | null;
+  estimate: number;
+  breakdown: ContextBreakdown;
+}
+
 export interface ContextEdit {
   reason?: string;
   when: string;
@@ -94,7 +111,7 @@ export type AgentEvent =
   | { type: 'turn_finished'; session_id: string; outcome: 'completed' | 'cancelled' }
   | { type: 'turn_failed'; session_id: string; error: string }
   /** How full the model's context window is after a model call; `estimated` when the provider reported no usage. */
-  | { type: 'context_usage'; session_id: string; used: number; output: number; window: number | null; ratio: number | null; estimated: boolean }
+  | { type: 'context_usage'; session_id: string; used: number; output: number; window: number | null; ratio: number | null; estimated: boolean; breakdown?: ContextBreakdown }
   /** The server dropped events this client fell behind on. Reload from the context file. */
   | { type: 'stream_lagged'; session_id: string; missed: number }
   /** The event stream was reconnected after it broke. Reload from the context file. */
@@ -113,6 +130,7 @@ export type AgentMiddleware = (
 export interface AgentApi {
   listSessions(): Promise<Session[]>;
   getSession(sessionId: string): Promise<Session>;
+  /** With `profile`, returns the existing chat for that profile if one exists (never assume the returned session is new or disposable). */
   createSession(options?: { title?: string; workspace?: string; profile?: string; model_override?: ModelSelection }): Promise<Session>;
   setSessionModel(id: string, selection: ModelSelection | null): Promise<Session>;
   renameSession(sessionId: string, title: string): Promise<Session>;
@@ -125,6 +143,8 @@ export interface AgentApi {
   attachmentUrl(sessionId:string,id:string):string;
   cancelTurn(sessionId: string): Promise<void>;
   readContext(sessionId: string): Promise<ContextFile>;
+  /** Estimated context usage and category breakdown from the session's current context, prompt and tools. */
+  readContextUsage(sessionId: string): Promise<ContextUsageSnapshot>;
   /** Everything that happened in the session, including what was later edited out of the context. */
   readJournal(sessionId: string): Promise<JournalEntry[]>;
   /** Replace the context file. The next turn sends this version. */
@@ -272,6 +292,16 @@ export interface TurnHeaderProps {
   durationMs: number | null;
 }
 
+/** Drawn right after a turn's output in the message flow; `live` is true only while that turn is still running. */
+export interface TurnFooterProps {
+  host: PluginHostApi;
+  sessionId: string | null;
+  /** Zero-based index among the context's user messages. */
+  turn: number;
+  userText: string;
+  live: boolean;
+}
+
 /** One step of a turn's work, as the work group counts it. */
 export interface WorkRow {
   id: string;
@@ -292,6 +322,33 @@ export interface WorkGroupProps {
   children: ReactNode;
 }
 
+/** A color a plugin offers in the message color settings; applied as the CSS variable `--bubble-<id>`. */
+export interface BubbleColor {
+  id: string;
+  label: string;
+  dark: string;
+  light: string;
+}
+
+export interface SlotProps {
+  host: PluginHostApi;
+  /** Currently open session, if the slot is rendered for one. */
+  sessionId: string | null;
+  activeRoute: string;
+}
+
+export interface PanelProps {
+  host: PluginHostApi;
+  sessionId: string | null;
+}
+
+export interface PanelContribution {
+  id: string;
+  label: string;
+  icon: IconComponent;
+  component: ComponentType<PanelProps>;
+}
+
 export interface UiApi {
   /** Add a view with its own entry in the navigation rail. */
   registerRoute(route: {
@@ -301,20 +358,28 @@ export interface UiApi {
     component: ComponentType<RouteProps>;
     order?: number;
   }): void;
-  /** Add a component to a named place: `topbar`, `navigation`, `workspace`, `composer`, `settings`. */
-  registerSlot(slot: string, component: ComponentType<{ host: PluginHostApi }>, options?: {
+  /** Add a component to a named place: `topbar`, `navigation`, `workspace`, `composer`, `aboveComposer`, `modelSettings`, `settings`. */
+  registerSlot(slot: string, component: ComponentType<SlotProps>, options?: {
     order?: number;
     /** `replace` hides the other components in the slot. */
     placement?: 'append' | 'prepend' | 'replace';
   }): void;
+  /** Register a panel that can open in the right sidebar, like the core's activity and context panels. */
+  registerPanel(panel: PanelContribution): void;
+  /** Open a right-sidebar panel by id (`activity`, `context`, or a registered panel id). */
+  openPanel(id: string): void;
   /** Replace what a route shows. The highest priority wins; the core route stays when the plugin is disabled. */
   overrideRoute(routeId: string, component: ComponentType<RouteProps>, priority?: number): void;
   /** Add a way to draw context items, or replace a built-in one with a higher priority. */
   registerRenderer(renderer: ItemRenderer): void;
   /** The style that makes a `.capsule` use the color of the renderer with this id. */
   bubbleStyle(rendererId: string): CSSProperties;
+  /** Offers a color in the settings without registering an item renderer; sets `--bubble-<id>`. */
+  registerBubbleColor(color: BubbleColor): void;
   /** Replace the line that opens an agent turn. The highest priority wins. */
   registerTurnHeader(component: ComponentType<TurnHeaderProps>, priority?: number): void;
+  /** Draw content after each agent turn in the conversation flow (e.g. that turn's file changes). */
+  registerTurnFooter(component: ComponentType<TurnFooterProps>, priority?: number): void;
   /** Replace the container that holds a turn's work. The highest priority wins. */
   registerWorkGroup(component: ComponentType<WorkGroupProps>, priority?: number): void;
   /** Replace the frame around the workspace (top bar, rail, status bar). The highest priority wins. */

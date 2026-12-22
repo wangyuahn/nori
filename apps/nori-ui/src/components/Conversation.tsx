@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, AudioLines, Bug, CircleAlert, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Square, Video, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, AudioLines, Bug, ChevronDown, CircleAlert, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Square, Video, X } from 'lucide-react';
 import { ModelPicker } from './ModelPicker';
 import type { AttachedFile, ModelSelection } from '../plugin-api';
 import { useCore } from '../core';
 import { CopyButton, CoreTurnHeader, CoreWorkGroup, RenderBoundary } from './renderers';
 import { PluginBoundary } from './PluginBoundary';
 import type {
-  AgentApi, ContextItem, ItemView, JournalEntry, PluginHostApi, Session, ToolCall, ToolResult, WorkRow,
+  AgentApi, ContextBreakdown, ContextItem, ContextUsageSnapshot, ItemView, JournalEntry, PluginHostApi, Session, ToolCall, ToolResult, WorkRow,
 } from '../plugin-api';
 
 /** What the running turn has produced so far, before it is written to the context file. */
@@ -30,11 +30,13 @@ export interface ConversationProps {
   workspace?: string;
   /** Components plugins added to the composer toolbar. */
   composerExtras?: React.ReactNode;
+  /** Plugin components rendered above the composer input area. */
+  aboveComposer?: React.ReactNode;
   /** What plugins put in place of the composer. */
   composerReplacement?: React.ReactNode;
 }
 
-export function Conversation({ agent, host, sessionId, onSessionChange, composerExtras, composerReplacement, workspace }: ConversationProps) {
+export function Conversation({ agent, host, sessionId, onSessionChange, composerExtras, composerReplacement, aboveComposer, workspace }: ConversationProps) {
   const { pluginHost, runtime, sessions, refreshSessions, client, models, sessionModels } = useCore();
   const current=sessions.find(s=>s.id===sessionId);
   const profileId=current?.profile;
@@ -53,7 +55,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const fileInput=useRef<HTMLInputElement>(null);
   const [items, setItems] = useState<ContextItem[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
-  const [blocks, setBlocks] = useState<LiveBlock[]>([]);
+  const [streamedTurns, setStreamedTurns] = useState<Record<number, LiveBlock[]>>({});
   const [running, setRunning] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
@@ -69,21 +71,39 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const [scrolled, setScrolled] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const currentId = useRef(sessionId);
+  const itemsRef = useRef(items);
+  const runningRef = useRef(false);
+  const runningTurn = useRef(0);
+  const usageSeq = useRef(0);
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const userScrollAt = useRef(0);
+  const setStick = useCallback((next: boolean) => {
+    stick.current = next;
+    if (scroll.current) scroll.current.style.overflowAnchor = next ? 'none' : 'auto';
+  }, []);
+  const markUserScroll = () => { userScrollAt.current = performance.now(); };
 
   const refresh = useCallback(async (): Promise<{ items: ContextItem[]; journal: JournalEntry[] } | null> => {
     if (!sessionId) {
+      itemsRef.current = [];
       setItems([]);
       setJournal([]);
       return null;
     }
     try {
-      const [context, entries] = await Promise.all([agent.readContext(sessionId), agent.readJournal(sessionId)]);
+      const usageSeqAtStart = usageSeq.current;
+      const [context, entries, snapshot] = await Promise.all([
+        agent.readContext(sessionId),
+        agent.readJournal(sessionId),
+        agent.readContextUsage(sessionId).catch(() => null),
+      ]);
       if (sessionId !== currentId.current) return null;
+      itemsRef.current = context.items;
       setItems(context.items);
       setJournal(entries);
-      setUsage(lastUsage(entries));
+      if (usageSeq.current === usageSeqAtStart) setUsage(mergeUsage(lastUsage(entries), snapshot));
+      setStreamedTurns(prev => reconcileStreamedTurns(prev, context.items, runningRef.current ? runningTurn.current : -1));
       return { items: context.items, journal: entries };
     } catch (reason) {
       if (sessionId === currentId.current) setError(message(reason));
@@ -99,11 +119,14 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       const session = await agent.getSession(sessionId);
       if (sessionId !== currentId.current) return;
       if (session.status === 'running') {
+        runningTurn.current = Math.max(0, countUserMessages(loaded.items) - 1);
+        runningRef.current = true;
         setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
         setNow(Date.now());
         setRunning(true);
       } else {
-        setBlocks([]);
+        runningRef.current = false;
+        setStreamedTurns({});
         setRunning(false);
         // A turn that died with the application leaves the session failed without an event to say so.
         if (session.status === 'failed' && session.last_error) setError(session.last_error);
@@ -115,18 +138,22 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
 
   useEffect(() => {
     currentId.current = sessionId;
+    usageSeq.current += 1;
+    itemsRef.current = [];
     setItems([]);
     setJournal([]);
     setText(drafts.current.get(sessionId) ?? '');
     setAttachments(attachmentDrafts.get(sessionId)??[]);
     setScrolled(false);
-    setBlocks([]);
+    runningRef.current = false;
+    setStreamedTurns({});
     setRunning(false);
     setError('');
     setUsage(null);
-    stick.current = true;
+    setStick(true);
+    setScrolled(false);
     void resync();
-  }, [resync]);
+  }, [resync, setStick]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -134,56 +161,87 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     const off = agent.subscribe(event => {
       if (event.session_id !== sessionId) return;
       switch (event.type) {
-        case 'turn_started':
-          setBlocks([]);
-          // The turn is announced once its user message is in the context file, so it is the last one
-          // there. Reload first, then count it as running.
+        case 'turn_started': {
+          // The turn is announced once its user message is in the context file, so its index is how
+          // many user messages were in context before this reload.
+          const turn = countUserMessages(itemsRef.current);
+          runningTurn.current = turn;
+          runningRef.current = true;
+          setStreamedTurns(prev => prev[turn] ? prev : { ...prev, [turn]: [] });
+          // Reload first so the running turn's user message and clock are right, without dropping deltas.
           void refresh().then(loaded => {
-            if (sessionId !== currentId.current) return;
-            setStartedAt((loaded && lastUserAt(loaded.journal)) ?? Date.now());
+            if (sessionId !== currentId.current || !loaded) return;
+            const loadedTurn = Math.max(0, countUserMessages(loaded.items) - 1);
+            if (loadedTurn !== runningTurn.current) {
+              const previousTurn = runningTurn.current;
+              runningTurn.current = loadedTurn;
+              setStreamedTurns(prev => {
+                if (!(previousTurn in prev)) return prev;
+                const next = { ...prev, [loadedTurn]: prev[previousTurn] };
+                delete next[previousTurn];
+                return next;
+              });
+            }
+            setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
             setNow(Date.now());
             setRunning(true);
           });
           break;
+        }
         case 'text_delta':
-          setBlocks(current => appendText(current, 'text', event.text));
+          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => appendText(list, 'text', event.text)));
           break;
         case 'reasoning_delta':
-          setBlocks(current => appendText(current, 'reasoning', event.text));
+          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => appendText(list, 'reasoning', event.text)));
           break;
         case 'tool_started':
-          setBlocks(current => [
-            ...current,
+          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => [
+            ...list,
             { kind: 'tool', call: event.call, output: '', result: null },
-          ]);
+          ]));
           break;
         case 'tool_output':
-          setBlocks(current => current.map(block =>
+          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => list.map(block =>
             block.kind === 'tool' && block.call.id === event.call_id
               ? { ...block, output: block.output + event.chunk }
-              : block));
+              : block)));
           break;
         case 'tool_finished':
-          setBlocks(current => current.map(block =>
-            block.kind === 'tool' && block.call.id === event.call.id ? { ...block, result: event.result } : block));
+          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => list.map(block =>
+            block.kind === 'tool' && block.call.id === event.call.id ? { ...block, result: event.result } : block)));
           break;
         case 'context_usage':
-          setUsage({ used: event.used, window: event.window, ratio: event.ratio, estimated: event.estimated });
+          usageSeq.current += 1;
+          setUsage({ used: event.used, window: event.window, ratio: event.ratio, estimated: event.estimated, breakdown: event.breakdown });
           break;
         case 'context_edited':
         case 'context_inserted':
           void refresh();
           break;
         case 'turn_finished':
-        case 'turn_failed':
+        case 'turn_failed': {
           if (event.type === 'turn_failed') setError(event.error);
-          // The turn stays drawn from what it produced until the context file has it all.
-          void refresh().then(() => {
+          // Keep the turn drawn from what it streamed (same nodes, no remount) when it matches the
+          // saved context; only overwrite when the context actually differs.
+          const finishedTurn = runningTurn.current;
+          void refresh().then(loaded => {
             if (sessionId !== currentId.current) return;
-            setBlocks([]);
+            runningRef.current = false;
             setRunning(false);
+            if (!loaded) return;
+            setStreamedTurns(current => {
+              const list = current[finishedTurn];
+              if (!list) return current;
+              if (!list.length || !blocksMatchTurnItems(list, itemsOfTurn(loaded.items, finishedTurn))) {
+                const next = { ...current };
+                delete next[finishedTurn];
+                return next;
+              }
+              return current;
+            });
           });
           break;
+        }
         case 'stream_lagged':
         case 'stream_reset':
           void resync();
@@ -205,10 +263,10 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     return () => window.clearInterval(timer);
   }, [running]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = scroll.current;
     if (element && stick.current) element.scrollTop = element.scrollHeight;
-  }, [items, blocks]);
+  }, [items, streamedTurns, running]);
 
   const send = async () => {
     const text = draft.trim();
@@ -225,7 +283,8 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         id = session.id;
       }
       if (currentId.current === sessionId) {setDraft('');setAttachments([]);attachmentDrafts.delete(sessionId);}
-      stick.current = true;
+      setStick(true);
+      setScrolled(false);
       await client.sendMessage(id,text,pendingAttachments);
     } catch (reason) {
       drafts.current.set(id, text);
@@ -291,9 +350,10 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     for (const item of items) for (const call of item.tool_calls ?? []) map.set(call.id, call);
     return map;
   }, [items]);
-  const durations = useMemo(() => turnDurations(journal), [journal]);
+  const durations = useMemo(() => alignedTurnDurations(items, journal), [items, journal]);
   const liveMs = running ? Math.max(0, now - startedAt) : null;
   const TurnHeader = pluginHost.turnHeader ?? CoreTurnHeader;
+  const TurnFooter = pluginHost.turnFooter;
   const WorkGroup = pluginHost.workGroup ?? CoreWorkGroup;
   // The running turn is the last one in the context; -1 when none is.
   const liveTurnIndex = running ? countUserMessages(items) - 1 : -1;
@@ -373,18 +433,71 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     calls.forEach((call, index) => draw(`${key}-call-${index}`, { ...view, call }));
   };
 
+  /** Draws a turn's streamed blocks in place. Keys never change between streaming and settled. */
+  const drawStreamed = (t: number, list: LiveBlock[]) => {
+    const base = {
+      sessionId,
+      output: '',
+      resultOf: () => undefined,
+      callOf: () => undefined,
+      turnMs: isLive(t) ? liveMs : durations[t] ?? null,
+    };
+    list.forEach((block, index) => {
+      // Only the newest block of a running turn is still being produced; the ones before it are done.
+      const viewBase = { ...base, live: isLive(t) && index === list.length - 1 };
+      const key = `turn-${t}-live-${index}`;
+      if (block.kind === 'reasoning') {
+        draw(key, { ...viewBase, item: { role: 'assistant', content: '' }, reasoning: block.text });
+      } else if (block.kind === 'text') {
+        draw(key, { ...viewBase, item: { role: 'assistant', content: block.text } });
+      } else {
+        const result = block.result;
+        draw(key, {
+          ...viewBase,
+          item: { role: 'assistant', content: '', tool_calls: [block.call] },
+          call: block.call,
+          output: block.output,
+          resultOf: callId => callId === block.call.id && result
+            ? { role: 'tool', content: result.content, is_error: result.is_error, tool_call_id: callId }
+            : undefined,
+          callOf: callId => callId === block.call.id ? block.call : undefined,
+        });
+        drawReason(key, result?.context_reason);
+      }
+    });
+  };
+
+  const drawTurnFooter = (t: number, userText: string, live: boolean) => {
+    if (!TurnFooter) return;
+    rows.push(<PluginBoundary key={`turn-footer-${t}`} label="回合尾部" fallback={null}>
+      <TurnFooter host={host} sessionId={sessionId} turn={t} userText={userText} live={live}/>
+    </PluginBoundary>);
+  };
+
+  const drawnStreamed = new Set<number>();
+  let lastUserText = '';
   items.forEach((item, index) => {
     if (isUserMessage(item)) {
       closeWork();
+      if (turn >= 0) drawTurnFooter(turn, lastUserText, false);
       turn += 1;
       headed = false;
+      lastUserText = item.content;
     } else if (!headed && turn >= 0) {
       headed = true;
       rows.push(<TurnHeader key={`turn-${turn}`} agentLabel={profile?.label} host={host} live={isLive(turn)} durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}/>);
     }
-    // A running turn is drawn from what it produces as it happens, which has all of it from the start
-    // of the turn; its items in the context file would only repeat the rounds that are already done.
-    if (isLive(turn) && !isUserMessage(item)) return;
+    // A turn drawn from its streamed blocks keeps them until the saved context actually differs.
+    const list = streamedTurns[turn];
+    if (!isUserMessage(item) && (isLive(turn) || Boolean(list?.length))) {
+      if (list?.length && !drawnStreamed.has(turn)) {
+        drawnStreamed.add(turn);
+        closeWork();
+        drawStreamed(turn, list);
+        closeWork();
+      }
+      return;
+    }
     drawItem(String(index), item, {
       sessionId,
       live: false,
@@ -395,63 +508,38 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     });
     if (item.role === 'tool') drawReason(String(index), item.context_reason);
   });
-  if (blocks.length > 0) {
-    // What is being produced belongs to the running turn, whatever the context file holds right now.
-    const blockTurn = liveTurnIndex >= 0 ? liveTurnIndex : turn;
-    if (blockTurn !== turn) {
-      closeWork();
-      turn = blockTurn;
-      headed = false;
-    }
+  for (const [key, list] of Object.entries(streamedTurns)) {
+    const t = Number(key);
+    if (drawnStreamed.has(t) || !list.length || t < turn) continue;
+    closeWork();
+    turn = t;
     if (!headed) {
-      const core = <CoreTurnHeader key={`turn-${turn}`} agentLabel={profile?.label} host={host} live durationMs={liveMs}/>;
-      rows.push(TurnHeader === CoreTurnHeader
-        ? core
-        : <PluginBoundary key={`turn-${turn}`} label="回合标题" fallback={core}>
-          <TurnHeader agentLabel={profile?.label} host={host} live durationMs={liveMs}/>
-        </PluginBoundary>);
+      headed = true;
+      rows.push(<TurnHeader key={`turn-${t}`} agentLabel={profile?.label} host={host} live={isLive(t)} durationMs={isLive(t) ? liveMs : durations[t] ?? null}/>);
     }
-    const base = {
-      sessionId,
-      output: '',
-      resultOf: () => undefined,
-      callOf: () => undefined,
-      turnMs: liveMs,
-    };
-    blocks.forEach((block, index) => {
-      // Only the newest block is still being produced; the ones before it are done.
-      const live = { ...base, live: index === blocks.length - 1 };
-      if (block.kind === 'reasoning') {
-        draw(`live-${index}`, { ...live, item: { role: 'assistant', content: '' }, reasoning: block.text });
-      } else if (block.kind === 'text') {
-        draw(`live-${index}`, { ...live, item: { role: 'assistant', content: block.text } });
-      } else {
-        const result = block.result;
-        draw(`live-${index}`, {
-          ...live,
-          item: { role: 'assistant', content: '', tool_calls: [block.call] },
-          call: block.call,
-          output: block.output,
-          resultOf: callId => callId === block.call.id && result
-            ? { role: 'tool', content: result.content, is_error: result.is_error, tool_call_id: callId }
-            : undefined,
-          callOf: callId => callId === block.call.id ? block.call : undefined,
-        });
-        drawReason(`live-${index}`, result?.context_reason);
-      }
-    });
+    drawStreamed(t, list);
+    closeWork();
   }
   closeWork();
+  if (turn >= 0) drawTurnFooter(turn, lastUserText, isLive(turn));
 
   const empty = rows.length === 0 && !running;
-  return <section className={`chat-view${empty ? ' is-empty' : ''}`} style={profile?.color?{'--bubble-reply':profile.color} as React.CSSProperties:undefined}>
+  return <section className={`chat-view${empty ? ' is-empty' : ''}`} data-profile={profileId}>
     <div
       className="chat-messages"
       ref={scroll}
+      onWheel={markUserScroll}
+      onTouchStart={markUserScroll}
+      onPointerDown={event => { if (event.target === event.currentTarget) markUserScroll(); }}
+      onKeyDown={event => {
+        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) markUserScroll();
+      }}
       onScroll={event => {
+        if (performance.now() - userScrollAt.current > 250) return;
         const element = event.currentTarget;
-        stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 72;
-        setScrolled(!stick.current);
+        const away = element.scrollHeight - element.scrollTop - element.clientHeight >= 72;
+        setStick(!away);
+        setScrolled(away);
       }}
     >
       {empty ? <div className="chat-welcome">
@@ -459,16 +547,21 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         <h1>{profile ? `交给 ${profile.label} 什么任务？` : '今天想做点什么？'}</h1>
       </div> : <div className="thread">
         {rows}
-        {running && !blocks.length && <div className="thinking-indicator"><LoaderCircle className="spin" size={16}/>正在处理…</div>}
+        {running && !Object.values(streamedTurns).some(list => list.length > 0) && <div className="thinking-indicator"><LoaderCircle className="spin" size={16}/>正在处理…</div>}
       </div>}
     </div>
     {composerReplacement ?? <div className="chat-composer-wrap">
-      {!empty && scrolled && <button className="jump" aria-label="回到底部" title="回到底部" onClick={() => scroll.current?.scrollTo({ top: scroll.current.scrollHeight })}><ArrowDown size={17}/></button>}
+      {!empty && scrolled && <button className="jump" aria-label="回到底部" title="回到底部" onClick={() => {
+        setStick(true);
+        setScrolled(false);
+        scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' });
+      }}><ArrowDown size={17}/></button>}
       {error && <div className="banner error" role="alert">
         <CircleAlert size={14}/>
         <span>{error}</span>
         <button className="btn-icon small" type="button" aria-label="关闭提示" title="关闭提示" onClick={() => setError('')}><X size={13}/></button>
       </div>}
+      {aboveComposer}
       <div className="chat-input-area">
         <div className="attachment-chips" hidden={!attachments.length}>{attachments.map(item=><AttachmentChip
           key={item.id}
@@ -505,7 +598,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
                 catch(e) {setError(message(e));}
                 finally {setChangingModel(false);}
               }}/>
-            {usage && <ContextUsage usage={usage}/>}
+            {usage && <ContextUsage key={sessionId ?? 'none'} usage={usage} sessionId={sessionId} running={running} onError={text => setError(text)}/>}
             {composerExtras}
           </div>
           <div className="composer-toolbar-right">
@@ -541,7 +634,17 @@ interface ContextUsage {
   window: number | null;
   ratio: number | null;
   estimated: boolean;
+  breakdown?: ContextBreakdown;
 }
+
+const BREAKDOWN_PARTS: { key: keyof ContextBreakdown; label: string; color: string }[] = [
+  { key: 'system', label: '系统提示词', color: '#9ca3af' },
+  { key: 'tools', label: '工具定义', color: '#b794d8' },
+  { key: 'user', label: '用户消息', color: '#3b9eff' },
+  { key: 'reminders', label: '系统提醒', color: '#e3c15a' },
+  { key: 'assistant', label: '模型回复', color: '#4ecdc4' },
+  { key: 'tool_results', label: '工具结果', color: '#f28c52' },
+];
 
 /** The latest usage the journal recorded, so the gauge is right when a session is opened. */
 function lastUsage(journal: JournalEntry[]): ContextUsage | null {
@@ -553,17 +656,240 @@ function lastUsage(journal: JournalEntry[]): ContextUsage | null {
       window: typeof entry.window === 'number' ? entry.window : null,
       ratio: typeof entry.ratio === 'number' ? entry.ratio : null,
       estimated: entry.estimated === true,
+      breakdown: readBreakdown(entry.breakdown),
     };
   }
   return null;
 }
 
-function ContextUsage({ usage }: { usage: ContextUsage }) {
-  const level = usage.ratio === null ? '' : usage.ratio >= 0.95 ? ' danger' : usage.ratio >= 0.8 ? ' warning' : '';
-  const label = usage.ratio === null ? `${Math.round(usage.used / 1000)}k tokens` : `上下文 ${Math.round(usage.ratio * 100)}%`;
+function mergeUsage(base: ContextUsage | null, snapshot: ContextUsageSnapshot | null): ContextUsage | null {
+  if (!base && !snapshot) return null;
+  if (!base) {
+    return {
+      used: snapshot!.estimate,
+      window: snapshot!.window,
+      ratio: snapshot!.window ? snapshot!.estimate / snapshot!.window : null,
+      estimated: true,
+      breakdown: snapshot!.breakdown,
+    };
+  }
+  const window = base.window ?? snapshot?.window ?? null;
+  return {
+    ...base,
+    window,
+    ratio: base.ratio ?? (window ? base.used / window : null),
+    breakdown: snapshot?.breakdown ?? base.breakdown,
+  };
+}
+
+function readBreakdown(value: unknown): ContextBreakdown | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  if (!BREAKDOWN_PARTS.every(part => typeof record[part.key] === 'number')) return undefined;
+  return Object.fromEntries(BREAKDOWN_PARTS.map(part => [part.key, record[part.key] as number])) as unknown as ContextBreakdown;
+}
+
+function trimZero(text: string): string {
+  return text.replace(/\.0$/, '');
+}
+
+/** `~` means roughly, rounded to one decimal of k: 2940 -> `~2.9k`, 20 -> `~20`. */
+function approxTokens(value: number): string {
+  if (value < 1000) return `~${Math.round(value)}`;
+  if (value < 1_000_000) return `~${trimZero((value / 1000).toFixed(1))}k`;
+  return `~${trimZero((value / 1_000_000).toFixed(1))}M`;
+}
+
+function compactTokens(value: number): string {
+  if (value >= 1_000_000) return `${trimZero((value / 1_000_000).toFixed(1))}M`;
+  if (value >= 1000) return `${trimZero((value / 1000).toFixed(1))}k`;
+  return String(Math.round(value));
+}
+
+function sharePercent(part: number, total: number | null): string {
+  if (total === null || total <= 0) return '—';
+  const percent = (part / total) * 100;
+  if (percent <= 0) return '0%';
+  if (percent < 0.1) return '<0.1%';
+  return `${trimZero(percent.toFixed(1))}%`;
+}
+
+function ContextUsage({ usage, sessionId, running, onError }: {
+  usage: ContextUsage;
+  sessionId: string | null;
+  running: boolean;
+  onError: (text: string) => void;
+}) {
+  const { client, openContextPanel } = useCore();
+  const [open, setOpen] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const wrap = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (wrap.current && !wrap.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const ratio = usage.ratio ?? (usage.window ? usage.used / usage.window : null);
+  const level = ratio === null ? '' : ratio >= 0.95 ? ' danger' : ratio >= 0.8 ? ' warning' : '';
+  const label = ratio === null
+    ? `${compactTokens(usage.used)} tokens`
+    : `上下文 ${ratio > 0 && ratio < 0.005 ? '<1' : Math.round(ratio * 100)}%`;
   const title = `${usage.estimated ? '估算' : '服务商报告'}：已用 ${usage.used.toLocaleString()} tokens`
     + (usage.window ? `，窗口 ${usage.window.toLocaleString()}` : '，窗口未知');
-  return <span className={`context-usage${level}`} title={title}>{label}</span>;
+  const usedText = ratio === null
+    ? '已用'
+    : `${ratio > 0 && ratio < 0.01 ? (ratio * 100).toFixed(1) : Math.round(ratio * 100)}% 已用`;
+  const breakdown = usage.breakdown;
+  // The bar's track is the whole window; without a known window it is the sum of the parts.
+  const partSum = breakdown ? BREAKDOWN_PARTS.reduce((sum, part) => sum + breakdown[part.key], 0) : 0;
+  const barBase = usage.window && usage.window > 0 ? usage.window : partSum || 1;
+
+  const compactContext = async () => {
+    if (!sessionId || running || compacting) return;
+    setCompacting(true);
+    const prompt = '请现在整理并压缩当前会话的上下文：用 write 或 edit 工具改写系统提示里给出的上下文文件，把过时的历史、重复的输出和不再需要的工具结果压缩成一段简短的事实摘要，保留最新的请求、已确认的决定、路径、进展和下一步；保持工具调用与结果成对。完成后简要说明整理结果。';
+    try {
+      await client.sendMessage(sessionId, prompt);
+      setOpen(false);
+      setCompacting(false);
+    } catch (reason) {
+      setCompacting(false);
+      onError(message(reason));
+    }
+  };
+
+  return <span className="context-usage-wrap" ref={wrap}>
+    <button type="button" className={`context-usage${level}`} title={title} aria-expanded={open} onClick={() => setOpen(value => !value)}>
+      {label}
+    </button>
+    {open && <div className="context-popover" role="dialog" aria-label="上下文统计">
+      <div className="context-popover-head">
+        <span>上下文</span>
+        <button type="button" className="btn-icon small" aria-label="收起上下文统计" title="收起" onClick={() => setOpen(false)}><ChevronDown size={15}/></button>
+      </div>
+      <div className="context-popover-summary">
+        <strong>{usedText}</strong>
+        <span>{compactTokens(usage.used)}{usage.window ? ` / ${compactTokens(usage.window)}` : ''}</span>
+      </div>
+      {breakdown ? <>
+        <div className="context-bar" aria-hidden="true">
+          {BREAKDOWN_PARTS.map(part => {
+            const value = breakdown[part.key];
+            return value > 0 ? <span key={part.key} style={{ width: `${(value / barBase) * 100}%`, background: part.color }}/> : null;
+          })}
+        </div>
+        <div className="context-legend">
+          {BREAKDOWN_PARTS.map(part => <div className="context-legend-row" key={part.key}>
+            <i style={{ background: part.color }}/>
+            <span>{part.label}</span>
+            <span className="context-legend-nums"><span>{approxTokens(breakdown[part.key])}</span><span>{sharePercent(breakdown[part.key], usage.window)}</span></span>
+          </div>)}
+        </div>
+      </> : <p className="context-popover-empty">分类明细暂不可用</p>}
+      <div className="context-popover-actions">
+        <button type="button" disabled={!sessionId || running || compacting} onClick={() => void compactContext()}>{running ? '运行中…' : compacting ? '已发送…' : '压缩上下文'}</button>
+        <button type="button" onClick={() => { setOpen(false); openContextPanel(); }}>查看详情</button>
+      </div>
+    </div>}
+  </span>;
+}
+
+function updateTurnBlocks(current: Record<number, LiveBlock[]>, turn: number, update: (list: LiveBlock[]) => LiveBlock[]): Record<number, LiveBlock[]> {
+  const list = current[turn] ?? [];
+  const next = update(list);
+  return next === current[turn] && turn in current ? current : { ...current, [turn]: next };
+}
+
+/** Context items after one user message, before the next one. */
+function itemsOfTurn(items: ContextItem[], turnIndex: number): ContextItem[] {
+  let turn = -1;
+  let start = -1;
+  for (let index = 0; index < items.length; index += 1) {
+    if (!isUserMessage(items[index])) continue;
+    turn += 1;
+    if (turn === turnIndex) start = index + 1;
+    else if (turn === turnIndex + 1 && start >= 0) return items.slice(start, index);
+  }
+  return start < 0 ? [] : items.slice(start);
+}
+
+/**
+ * Whether the streamed blocks hold exactly what the context file saved for the turn. Items the
+ * stream never draws (injections, notes, context edits) mean the context version should be shown.
+ */
+function blocksMatchTurnItems(blocks: LiveBlock[], turnItems: ContextItem[]): boolean {
+  const results = new Map<string, ContextItem>();
+  const callIds = new Set<string>();
+  for (const item of turnItems) {
+    if (item.role === 'tool' && item.tool_call_id) results.set(item.tool_call_id, item);
+    for (const call of item.tool_calls ?? []) callIds.add(call.id);
+  }
+  const expected: LiveBlock[] = [];
+  for (const item of turnItems) {
+    if (isUserMessage(item)) continue;
+    if (item.role === 'assistant') {
+      const reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
+      if (reasoning) expected.push({ kind: 'reasoning', text: reasoning });
+      if (item.content) expected.push({ kind: 'text', text: item.content });
+      for (const call of item.tool_calls ?? []) {
+        const found = results.get(call.id);
+        expected.push({
+          kind: 'tool',
+          call,
+          output: '',
+          result: found ? { content: found.content, is_error: Boolean(found.is_error), context_reason: typeof found.context_reason === 'string' ? found.context_reason : undefined } : null,
+        });
+      }
+    } else if (item.role !== 'tool' || !item.tool_call_id || !callIds.has(item.tool_call_id)) {
+      return false;
+    }
+  }
+  if (expected.length !== blocks.length) return false;
+  return blocks.every((block, index) => {
+    const other = expected[index];
+    if (block.kind === 'text') return other.kind === 'text' && block.text === other.text;
+    if (block.kind === 'reasoning') return other.kind === 'reasoning' && block.text === other.text;
+    if (other.kind !== 'tool') return false;
+    const a = block.result, b = other.result;
+    const sameResult = a === b || Boolean(a && b
+      && a.content === b.content && Boolean(a.is_error) === Boolean(b.is_error)
+      && (a.context_reason ?? undefined) === (b.context_reason ?? undefined));
+    return block.call.id === other.call.id
+      && block.call.name === other.call.name
+      && JSON.stringify(block.call.arguments) === JSON.stringify(other.call.arguments)
+      && sameResult;
+  });
+}
+
+/** Drops settled turns whose streamed blocks no longer match the context file; keeps `current` if none did. */
+function reconcileStreamedTurns(current: Record<number, LiveBlock[]>, items: ContextItem[], runningTurn: number): Record<number, LiveBlock[]> {
+  const keys = Object.keys(current);
+  if (!keys.length) return current;
+  let next: Record<number, LiveBlock[]> | null = null;
+  for (const key of keys) {
+    const turn = Number(key);
+    if (turn === runningTurn) continue;
+    const list = current[turn];
+    if (list.length && blocksMatchTurnItems(list, itemsOfTurn(items, turn))) continue;
+    next ??= { ...current };
+    delete next[turn];
+  }
+  return next ?? current;
 }
 
 function isUserMessage(item: ContextItem): boolean {
@@ -574,25 +900,101 @@ function countUserMessages(items: ContextItem[]): number {
   return items.filter(isUserMessage).length;
 }
 
-/** When the last user message was sent, in ms; `null` when the journal has none. */
+/** When the last turn started, in ms; `null` when the journal has no turn. */
 function lastUserAt(journal: JournalEntry[]): number | null {
   for (let index = journal.length - 1; index >= 0; index -= 1) {
     const entry = journal[index];
-    if (entry.kind === 'user' && typeof entry.at_ms === 'number') return entry.at_ms;
+    if (entry.kind === 'user' && typeof entry.at_ms === 'number') {
+      return typeof entry.started_at_ms === 'number' ? entry.started_at_ms : entry.at_ms;
+    }
   }
   return null;
 }
 
-/** How long each turn took, in the order the turns were started. A turn that has not finished has none. */
-function turnDurations(journal: JournalEntry[]): (number | null)[] {
-  const durations: (number | null)[] = [];
+interface JournalTurn {
+  startMs: number;
+  text: string;
+  duration: number | null;
+}
+
+/** Journal turns paired with the user entry that started them; orphan finishes and unfinished turns keep null. */
+function readJournalTurns(journal: JournalEntry[]): JournalTurn[] {
+  const turns: JournalTurn[] = [];
+  let open: number | null = null;
   for (const entry of journal) {
-    if (entry.kind === 'user') durations.push(null);
-    if (entry.kind === 'turn_finished' && durations.length > 0 && typeof entry.duration_ms === 'number') {
-      durations[durations.length - 1] = entry.duration_ms;
+    if (entry.kind === 'user' && typeof entry.at_ms === 'number') {
+      turns.push({
+        startMs: typeof entry.started_at_ms === 'number' ? entry.started_at_ms : entry.at_ms,
+        text: typeof entry.text === 'string' ? entry.text : '',
+        duration: null,
+      });
+      open = turns.length - 1;
+      continue;
+    }
+    if (entry.kind !== 'turn_finished') continue;
+    let target = open;
+    if (typeof entry.started_at_ms === 'number') {
+      target = null;
+      for (let index = turns.length - 1; index >= 0; index -= 1) {
+        if (turns[index].duration === null && turns[index].startMs === entry.started_at_ms) {
+          target = index;
+          break;
+        }
+      }
+    }
+    if (target === null) continue;
+    turns[target].duration = typeof entry.duration_ms === 'number' ? entry.duration_ms : null;
+    if (target === open) open = null;
+  }
+  return turns;
+}
+
+/**
+ * Duration of each user message in the context, in context order. Compaction and edits remove old
+ * user messages from the context file, so align surviving user texts to journal user texts (LCS).
+ */
+function alignedTurnDurations(items: ContextItem[], journal: JournalEntry[]): (number | null)[] {
+  const texts = items.filter(isUserMessage).map(item => item.content);
+  const turns = readJournalTurns(journal);
+  const n = texts.length;
+  const m = turns.length;
+  if (!n) return [];
+  if (n * m > 250_000) {
+    const result: (number | null)[] = [];
+    let cursor = 0;
+    for (let i = 0; i < n; i += 1) {
+      let found = -1;
+      for (let j = cursor; j < m && j < cursor + 64; j += 1) {
+        if (turns[j].text === texts[i]) { found = j; break; }
+      }
+      result.push(found >= 0 ? turns[found].duration : null);
+      if (found >= 0) cursor = found + 1;
+    }
+    return result;
+  }
+  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[i][j] = texts[i] === turns[j].text
+        ? dp[i + 1][j + 1] + 1
+        : Math.max(dp[i + 1][j], dp[i][j + 1]);
     }
   }
-  return durations;
+  const result: (number | null)[] = [];
+  let i = 0, j = 0;
+  while (i < n) {
+    if (j < m && texts[i] === turns[j].text && dp[i][j] === dp[i + 1][j + 1] + 1) {
+      result.push(turns[j].duration);
+      i += 1;
+      j += 1;
+    } else if (j < m && dp[i][j + 1] >= dp[i + 1][j]) {
+      j += 1;
+    } else {
+      result.push(null);
+      i += 1;
+    }
+  }
+  return result;
 }
 
 function appendText(blocks: LiveBlock[], kind: 'text' | 'reasoning', text: string): LiveBlock[] {

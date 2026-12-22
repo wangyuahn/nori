@@ -99,6 +99,7 @@ impl Plugin for EchoPlugin {
             display_name: "Echo".into(),
             description: "Echo test tool".into(),
             priority: 0,
+            hooks_global: false,
         }
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -786,6 +787,7 @@ impl Plugin for ExtraPlugin {
             display_name: "Extra".into(),
             description: "One tool".into(),
             priority: 0,
+            hooks_global: false,
         }
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -1295,6 +1297,7 @@ impl Plugin for PromptPlugin {
             display_name: "Prompt".into(),
             description: "Adds a prompt section".into(),
             priority: 0,
+            hooks_global: false,
         }
     }
     fn prompts(&self) -> Vec<PromptSection> {
@@ -1390,4 +1393,34 @@ async fn context_usage_follows_every_model_call() {
     assert_eq!(usage[0], (1200, 30, false));
     assert_eq!(usage[1].1, 0);
     assert!(usage[1].2 && usage[1].0 > 0, "{usage:?}");
+}
+
+#[tokio::test]
+async fn journal_turn_entries_share_their_start_timestamp() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([ModelEvent::TextDelta("One.".into()), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("Two.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = agent_with(model, dir.path());
+    let session = agent.create_session("timing", dir.path()).await.unwrap();
+    for text in ["first", "second"] {
+        agent
+            .send_user_message(&session.id, text, CancellationToken::new(), mpsc::unbounded_channel().0)
+            .await
+            .unwrap();
+    }
+    let context_path = agent.context_path(&session.id);
+    let journal_path = context_path.parent().unwrap().join("log/journal.jsonl");
+    let raw = tokio::fs::read_to_string(journal_path).await.unwrap();
+    let entries: Vec<Value> = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let users: Vec<&Value> = entries.iter().filter(|entry| entry["kind"] == "user").collect();
+    let finishes: Vec<&Value> = entries.iter().filter(|entry| entry["kind"] == "turn_finished").collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(finishes.len(), 2);
+    for (user, finish) in users.iter().zip(&finishes) {
+        assert!(user["started_at_ms"].is_number());
+        assert_eq!(user["started_at_ms"], finish["started_at_ms"]);
+        assert!(finish["duration_ms"].is_number());
+    }
 }

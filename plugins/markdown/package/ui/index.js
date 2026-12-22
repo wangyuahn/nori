@@ -39868,8 +39868,49 @@ var katex_css_default = '@font-face{font-display:block;font-family:KaTeX_AMS;fon
 
 // src/index.jsx
 var md = createMarkdown();
+function syncAttrs(target, fresh) {
+  const existing = target.attributes;
+  for (let i2 = existing.length - 1; i2 >= 0; i2 -= 1) {
+    const attr = existing[i2];
+    if (!fresh.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+  }
+  for (let i2 = 0; i2 < fresh.attributes.length; i2 += 1) {
+    const attr = fresh.attributes[i2];
+    if (target.getAttribute(attr.name) !== attr.value) target.setAttribute(attr.name, attr.value);
+  }
+}
+function patchNode(target, fresh) {
+  if (target.nodeType === 3 && fresh.nodeType === 3) {
+    if (target.nodeValue !== fresh.nodeValue) target.nodeValue = fresh.nodeValue;
+    return;
+  }
+  if (target.nodeType !== fresh.nodeType || target.tagName !== fresh.tagName) {
+    target.parentNode.replaceChild(fresh.cloneNode(true), target);
+    return;
+  }
+  if (target.nodeType !== 1) return;
+  syncAttrs(target, fresh);
+  patchChildren(target, Array.from(fresh.childNodes));
+}
+function patchChildren(target, newNodes) {
+  let i2 = 0;
+  for (; i2 < newNodes.length && i2 < target.childNodes.length; i2 += 1) {
+    patchNode(target.childNodes[i2], newNodes[i2]);
+  }
+  while (target.childNodes.length > newNodes.length) target.removeChild(target.lastChild);
+  while (target.childNodes.length < newNodes.length) target.appendChild(newNodes[target.childNodes.length].cloneNode(true));
+}
 var Reply = react_default.memo(function Reply2({ text: text3, live }) {
-  return /* @__PURE__ */ react_default.createElement("article", { className: "message message-agent" }, /* @__PURE__ */ react_default.createElement("div", { className: `capsule nori-markdown${live ? " streaming" : ""}`, dangerouslySetInnerHTML: { __html: md.render(text3) } }));
+  const html = useMemo(() => md.render(text3), [text3]);
+  const ref = useRef(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    patchChildren(el, Array.from(tpl.content.childNodes));
+  }, [html]);
+  return /* @__PURE__ */ react_default.createElement("article", { className: "message message-agent" }, /* @__PURE__ */ react_default.createElement("div", { ref, className: `capsule nori-markdown${live ? " streaming" : ""}` }));
 });
 var index_default = {
   manifest: { id: "markdown", name: "Markdown", version: "0.2.0", description: "\u4EE5 Markdown \u663E\u793A Nori \u7684\u56DE\u590D\uFF1A\u516C\u5F0F\u3001\u4EE3\u7801\u9AD8\u4EAE\u3001\u8868\u683C\u3001\u4EFB\u52A1\u5217\u8868\u3001\u811A\u6CE8" },

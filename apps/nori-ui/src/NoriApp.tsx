@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Blocks, CircleAlert, FileJson, Folder, MessageSquare, Settings, SquarePen, X } from 'lucide-react';
+import { SettingsTabContext, type SettingsTab } from './components/SettingsPage';
 import { FloatingWindow } from './components/FloatingWindow';
 import { BridgeClient, type Health, type Runtime, type ModelOption } from './api';
 import { CoreContext, useCore, type CoreState } from './core';
@@ -21,6 +22,7 @@ const ROUTE_KEY = 'nori.core.route';
 const SESSION_KEY = 'nori.core.session';
 const WORKSPACE_KEY = 'nori.core.workspace';
 const HOME_ROUTE = 'conversation';
+const PANEL_MS = 160;
 const overlays = ['plugins', 'settings', 'activity'];
 const compact = window.matchMedia('(max-width: 1100px)');
 const panelWidth = (kind: 'activity' | 'context') => {
@@ -57,10 +59,11 @@ export function NoriApp() {
   const [sessionId, setSessionId] = useState<string | null>(() => localStorage.getItem(SESSION_KEY));
   const [pendingWorkspace, setPendingWorkspace] = useState<string | undefined>(() => localStorage.getItem(WORKSPACE_KEY) || undefined);
   const [working, setWorking] = useState(false);
-  const [panel, setPanel] = useState<'activity' | 'context' | null>(null);
-  const [widths,setWidths]=useState({activity:panelWidth('activity'),context:panelWidth('context')});
+  const [panel, setPanel] = useState<string | null>(null);
+  const [widths,setWidths]=useState<Record<string, number>>({activity:panelWidth('activity'),context:panelWidth('context')});
   const [resizing,setResizing]=useState(false);
   const [modal, setModal] = useState<string | null>(null);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('model');
   const [runtime,setRuntime]=useState<Runtime|null>(null);
   const [models,setModels]=useState<ModelOption[]>([]);
   const contextDirty = useRef(false);
@@ -69,6 +72,38 @@ export function NoriApp() {
     if (!canLeaveContext()) return;
     setPanel(previous => previous === next ? null : next);
   }, [canLeaveContext]);
+  const [panelMount, setPanelMount] = useState<{ kind: string; open: boolean } | null>(null);
+  const panelRaf = useRef(0);
+  const panelTimer = useRef(0);
+  useEffect(() => {
+    if (panel) {
+      setPanelMount(previous => previous ? { kind: panel, open: true } : { kind: panel, open: false });
+    } else {
+      setPanelMount(previous => previous ? { ...previous, open: false } : null);
+    }
+  }, [panel]);
+  useEffect(() => {
+    if (!panelMount || panelMount.open) return;
+    if (panel) {
+      panelRaf.current = requestAnimationFrame(() => {
+        panelRaf.current = requestAnimationFrame(() => {
+          setPanelMount(current => current && panel ? { ...current, open: true } : current);
+        });
+      });
+    } else {
+      panelTimer.current = window.setTimeout(() => {
+        setPanelMount(current => current && !current.open ? null : current);
+      }, PANEL_MS);
+    }
+    return () => {
+      cancelAnimationFrame(panelRaf.current);
+      window.clearTimeout(panelTimer.current);
+    };
+  }, [panelMount, panel]);
+  useEffect(() => {
+    host.setPanelOpener(id => { if (canLeaveContext()) setPanel(id); });
+    return () => host.setPanelOpener(null);
+  }, [host, canLeaveContext]);
   useEffect(()=>{
     if (!resizing || compact.matches || !panel) return;
     const move=(event:PointerEvent)=>{
@@ -96,7 +131,7 @@ export function NoriApp() {
 
   // The theme and the renderers' colors follow the settings and whatever plugins have registered.
   useEffect(() => {
-    const apply = () => applyAppearance(loadAppearance(), host.renderers);
+    const apply = () => applyAppearance(loadAppearance(), host.renderers, host.bubbleColors);
     apply();
     return watchSystemTheme(apply);
   }, [host, revision]);
@@ -206,8 +241,13 @@ export function NoriApp() {
   }, [client, loadPlugins]);
 
   const navigate = useCallback((id: string) => {
+    if (id === 'plugins' && host.ownerOf('plugins') !== 'core') {
+      setModal('plugins');
+      return;
+    }
     if (id === 'settings' || id === 'plugins') {
-      setModal(id);
+      if (id === 'plugins') setSettingsTab('plugins');
+      setModal('settings');
       return;
     }
     setModal(null);
@@ -219,7 +259,7 @@ export function NoriApp() {
     if (id !== HOME_ROUTE || compact.matches) setPanel(null);
     setRoute(id);
     localStorage.setItem(ROUTE_KEY, id);
-  }, [canLeaveContext]);
+  }, [canLeaveContext, host]);
 
   useEffect(() => {
     if (!localStorage.getItem(ROUTE_KEY) && host.defaultRoute) navigate(host.defaultRoute);
@@ -255,7 +295,7 @@ export function NoriApp() {
       if(!active || token!==revision)return;
       setRuntime(data);
       const home=Object.entries(data.profiles).find(([,p])=>p.default);
-      if(initial && home) void openProfile(home[0],home[1].label);
+      if(initial && home && !localStorage.getItem(SESSION_KEY)) void openProfile(home[0],home[1].label);
       initial=false;
       const catalogs=await Promise.all((data.providers??[]).map(id=>client.catalog(id).catch(()=>[])));
       const builtin=(await defaults).map(id=>({id,label:id}));
@@ -282,15 +322,19 @@ export function NoriApp() {
     setPluginErrors(current => ({ ...current, [label]: `界面出错：${error.message}` }));
   }, []);
 
-  const renderSlot = useCallback((name: string) => host.contributions(name).map(entry =>
-    <PluginBoundary key={entry.id} label={entry.pluginId} onError={reportPluginError}>
-      <entry.component host={hostForComponents}/>
-    </PluginBoundary>), [host, hostForComponents, revision, reportPluginError]);
+  const renderSlot = useCallback((name: string) => {
+    const currentRoute = host.componentFor(route) ? route : HOME_ROUTE;
+    return host.contributions(name).map(entry =>
+      <PluginBoundary key={entry.id} label={entry.pluginId} onError={reportPluginError}>
+        <entry.component host={hostForComponents} sessionId={sessionId} activeRoute={currentRoute}/>
+      </PluginBoundary>);
+  }, [host, hostForComponents, revision, reportPluginError, route, sessionId]);
 
   const core: CoreState = {
     runtime,models,
     sessionModels:Object.fromEntries(sessions.map(session=>[session.id,models.find(option=>option.id===(session.model_override?.model??runtime?.settings.model))])),
     newActivity:()=>openSession(null),
+    openContextPanel:()=>{if(canLeaveContext())setPanel('context');},
     updateSettings:async patch=>{
       try {
         const settings=await client.updateSettings(patch);
@@ -336,10 +380,15 @@ export function NoriApp() {
   };
   const nav = (id: string) => {
     const item = host.routes.find(entry => entry.id === id)!;
-    return <button key={id} title={item.label} aria-label={item.label} aria-current={id === activeRoute} onClick={() => navigate(id)}>
+    const pressed = modal ? modal === id || (id === 'settings' && modal === 'plugins') : id === activeRoute;
+    return <button key={id} title={item.label} aria-label={item.label} aria-pressed={pressed} aria-current={!modal && id === activeRoute ? 'page' : undefined} onClick={() => navigate(id)}>
       <item.icon size={17}/>
     </button>;
   };
+
+  const mountedPluginPanel = panelMount && panelMount.kind !== 'activity' && panelMount.kind !== 'context' ? host.panelFor(panelMount.kind) : undefined;
+  const MountedPanelIcon = mountedPluginPanel?.icon;
+  const mountedPanelWidth = panelMount ? (widths[panelMount.kind] ?? 420) : 420;
 
   const content = <main className="app-frame">
     {notice && <div className="banner error global-banner" role="alert">
@@ -365,31 +414,36 @@ export function NoriApp() {
           <button title="新建活动" aria-label="新建活动" onClick={() => openSession(null)}><SquarePen size={17}/></button>
           {home && <button title="上下文文件" aria-label="上下文文件" aria-pressed={panel === 'context'} onClick={() => togglePanel('context')}><FileJson size={17}/><span>上下文</span></button>}
           <button title="活动" aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span></button>
-          {nav('plugins')}{nav('settings')}
+          {nav('settings')}
         </div>
         <WindowControls/>
       </header>
       <div className="content-area">{renderRoute(activeRoute)}{renderSlot('workspace')}</div>
     </div>
-    {panel && <>
-      <button className="scrim right" onClick={() => togglePanel(null)} aria-label="关闭侧栏"/>
-      <aside className={`inspector ${panel}${resizing?' resizing':''}`} aria-label={panel === 'activity' ? '活动' : '上下文文件'} style={{'--panel-width':`${widths[panel]}px`} as React.CSSProperties}>
-        <button className="panel-resize" type="button" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"
-          aria-valuemin={300} aria-valuemax={panel==='activity'?680:860} aria-valuenow={widths[panel]}
-          title="拖动调整宽度" onPointerDown={event=>{if(compact.matches)return;event.preventDefault();setResizing(true);}} onPointerUp={()=>setResizing(false)}
-          onKeyDown={event=>{const delta=event.shiftKey?40:16;if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();const amount=event.key==='ArrowLeft'?delta:-delta;setWidths(value=>({...value,[panel]:Math.max(300,Math.min(panel==='activity'?680:860,value[panel]+amount))}));}}}>
-          <i/>
-        </button>
-        <header className="panel-header">
-          <h1>{panel === 'activity' ? <><Activity size={18}/>活动</> : <><FileJson size={18}/>上下文文件</>}</h1>
-          <button className="btn-icon" aria-label="关闭" title="关闭" onClick={() => togglePanel(null)}><X size={18}/></button>
-        </header>
-        {panel === 'activity' ? renderRoute('activity') : <ContextPanel key={sessionId} agent={host.agent} sessionId={sessionId} dirtyRef={contextDirty}/>}
+    {panelMount && <>
+      <button className={`scrim right${panelMount.open ? '' : ' closed'}`} onClick={() => togglePanel(null)} aria-label="关闭侧栏"/>
+      <aside className={`inspector ${panelMount.kind}${panelMount.open ? ' open' : ' closed'}${resizing?' resizing':''}`} aria-label={panelMount.kind === 'activity' ? '活动' : panelMount.kind === 'context' ? '上下文文件' : mountedPluginPanel?.label ?? '面板'} style={{'--panel-width':`${mountedPanelWidth}px`} as React.CSSProperties}>
+        <div className="inspector-inner" key={panelMount.kind}>
+          <button className="panel-resize" type="button" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"
+            aria-valuemin={300} aria-valuemax={panelMount.kind==='activity'?680:860} aria-valuenow={mountedPanelWidth}
+            title="拖动调整宽度" onPointerDown={event=>{if(compact.matches)return;event.preventDefault();setResizing(true);}} onPointerUp={()=>setResizing(false)}
+            onKeyDown={event=>{const delta=event.shiftKey?40:16;if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();const amount=event.key==='ArrowLeft'?delta:-delta;setWidths(value=>({...value,[panelMount.kind]:Math.max(300,Math.min(panelMount.kind==='activity'?680:860,(value[panelMount.kind]??420)+amount))}));}}}>
+            <i/>
+          </button>
+          <header className="panel-header">
+            <h1>{panelMount.kind === 'activity' ? <><Activity size={18}/>活动</> : panelMount.kind === 'context' ? <><FileJson size={18}/>上下文文件</> : mountedPluginPanel && MountedPanelIcon ? <><MountedPanelIcon size={18}/>{mountedPluginPanel.label}</> : null}</h1>
+            <button className="btn-icon" aria-label="关闭" title="关闭" onClick={() => togglePanel(null)}><X size={18}/></button>
+          </header>
+          {panelMount.kind === 'activity' ? renderRoute('activity') : panelMount.kind === 'context'
+            ? <ContextPanel key={sessionId} agent={host.agent} sessionId={sessionId} dirtyRef={contextDirty}/>
+            : mountedPluginPanel ? <div className="panel-plugin-body"><PluginBoundary key={panelMount.kind} label={mountedPluginPanel.label} onError={reportPluginError}><mountedPluginPanel.component host={hostForComponents} sessionId={sessionId}/></PluginBoundary></div> : null}
+        </div>
       </aside>
     </>}
-    {modal && <FloatingWindow title={modal === 'settings' ? '设置' : '插件'} onClose={() => setModal(null)}>
-      {renderRoute(modal)}
-      {modal === 'settings' && renderSlot('settings')}
+    {modal && <FloatingWindow title={modal === 'settings' ? '设置' : '插件'} className={modal === 'settings' ? 'settings-dialog' : undefined} onClose={() => setModal(null)}>
+      {modal === 'settings'
+        ? <SettingsTabContext.Provider value={{ tab: settingsTab, select: setSettingsTab }}>{renderRoute('settings')}</SettingsTabContext.Provider>
+        : renderRoute(modal)}
     </FloatingWindow>}
   </main>;
 
@@ -410,6 +464,7 @@ function ConversationRoute({ host, sessionId, onSessionChange }: RouteProps) {
     onSessionChange={onSessionChange}
     workspace={core.pendingWorkspace}
     composerExtras={replaced ? null : core.renderSlot('composer')}
+    aboveComposer={core.renderSlot('aboveComposer')}
     composerReplacement={replaced ? core.renderSlot('composer') : null}
   />;
 }

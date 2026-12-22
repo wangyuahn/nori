@@ -33,7 +33,8 @@ pub use context::{
 pub use error::{CoreError, CoreResult};
 pub use hooks::{Event, EventContext, Hook};
 pub use model::{
-    Model, ModelEvent, ModelEventStream, ModelRequest, ModelTool, RuntimeSettings, UnavailableModel,
+    ContextBreakdown, Model, ModelEvent, ModelEventStream, ModelRequest, ModelTool, RuntimeSettings,
+    UnavailableModel,
 };
 pub use model::{ModelProvider, ModelSelection};
 pub use openai::OpenAiCompatible;

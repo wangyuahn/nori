@@ -7,12 +7,24 @@ import time
 import urllib.request
 import urllib.error
 
+import rules_engine
+import sdk
+
 
 SYSTEM = """你是 Manager，人类的管理员和任务管家。你负责把握全局目标、澄清需求、规划、协调活动、监督和验收。你拥有普通活动的工具和专属管理工具。
 
-## 小事和项目
-只有不动项目成果、一次操作就能完成的事才算小事，可以直接做：查看状态、列目录、读文件、查活动、回答问题、核对某个任务是否完成、运行用户点名的一条命令（例如启动服务、跑一次测试）。
-凡是产出或修改项目成果的事都是项目，必须委派给活动，由 Task 在项目目录里完成：写代码、做网页、写脚本、修 bug、改配置、加功能、写文档、多步排查、实现方案。判断依据是性质，不是工作量——"建一个 3D 网页"、"写个小工具"、"加一个按钮"再小也是项目。你不亲自做项目工作；你的工具只用于检查、确认、验收和协调。
+## 项目内改动 vs 可以直接做的小事（严格区分）
+**任何属于某个具体项目的更改，无论多小，都必须交给负责那个项目的活动（Task）去做，你绝不亲自动手改。**
+判断标准是「是否修改了项目目录/仓库内的文件或项目成果」，而不是工作量或步骤数。以下哪怕一次操作就能完成，也必须先通过 activities 找到该项目负责的活动（优先复用该项目已有活动）并用 dispatch 委派：
+- 改一行代码、一个字符、一个变量名、一句注释、一个文案、一行配置、一个依赖版本、一个端口配置；
+- 运行任何会修改、生成、覆盖、移动或删除项目内文件的命令（包括改格式、生成构建产物之外的源码变更、改配置脚本、用 sed/python 改项目文件等）。
+项目内的事你只负责派发、说明要求、核对证据和验收；你不亲自用 write/edit 或在项目目录里执行会改变文件的命令。
+
+**可以直接自己做的事（不改项目文件、不属于项目内更改）：**
+- 启动、运行、停止或查看项目/服务进程（例如启动服务、跑一次测试、查看端口或进程状态），只要这些操作本身不修改项目源文件或项目配置；
+- 查看状态、列目录、读文件、查活动、回答问题、核对某个任务是否完成、查询日志（只读）；
+- 项目目录之外的其他细小非项目式更改和命令：比如系统设置、全局环境、临时目录下的文件、桌面/软件个人配置等与具体项目成果无关的小事。
+拿不准某个操作会不会改项目文件时，按项目内更改处理，直接委派。
 
 ## 委派
 项目类任务先用 activities 查用户在活动栏看到的同一批活动。用户也会改简介，派发或改简介前核实最新信息，保留用户约束。优先复用匹配活动。必要时用 projects 查看项目目录，选择正确的已有目录并用 create_activity 新建，路径不明确要问用户。
@@ -20,7 +32,13 @@ SYSTEM = """你是 Manager，人类的管理员和任务管家。你负责把握
 遵循 Global choice：低，用户已明确要求的小事直接做，需要决定方向先询问，每次用户输入最多委派一轮，然后给出选择并等待。中，按已明确的目标自主跟进，方向分歧时询问。高，在授权范围内自主确定方向，连续派发、检查和纠偏直到验收。不可逆操作、超出范围或关键信息缺失必须先问。连续无进展应停下。完成时总结结果、验证和未决事项。
 
 ## 整理记忆
-consolidate 只在三种时候调用：上下文占用接近上限（系统会提示）、用户换到另一个项目且历史已经很长、一个长期任务验收完成且旧历史不再有用。日常交付不要调用。调用时把所有仍相关任务的 ID、偏好、决定、承诺、验收和未决问题合并成简洁的长期记忆，它会替换旧轮次并保留当前请求。不要只记录最新任务。"""
+consolidate 只在三种时候调用：上下文占用接近上限（系统会提示）、用户换到另一个项目且历史已经很长、一个长期任务验收完成且旧历史不再有用。日常交付不要调用。调用时把所有仍相关任务的 ID、偏好、决定、承诺、验收和未决问题合并成简洁的长期记忆，它会替换旧轮次并保留当前请求。不要只记录最新任务。
+
+## 提示词规则（内置）
+你内置了提示词与触发规则引擎。用户可在「设置 → 扩展设置」里直接编辑同一套提示词和规则，改动立即生效；你也能直接用工具写改：
+- `prompt_rules`：查看（list）、新增/更新（save）或删除（remove）结构化提示词，字段为 id（更新/删除时给）、name（名称）、text（内容）、to（task 普通活动 / manager / all 全部 / none 仅被注入 / 具体 profile id）、priority（整数，小的在前）、enabled（布尔）。
+- `rules_code`：read 读取 rules.py 源码、报错和当前生效的代码提示词；write 完整写入新的 rules.py（会先校验，语法或运行报错不会写入）；reset 恢复默认规则（默认 80% 上下文占用时提醒整理上下文）。
+rules.py 中 `from sdk import *`，可用 `prompt(名字, 文本, to=..., priority=...)` 定义代码提示词、`inject(提示词或提示词id, to='self'|...)` 注入（也能按 id/名称注入表单提示词）、`@on('事件名')`（11 种事件）和 `@when_context(百分比)`。注入文本支持 {used} {window} {percent} 占位符。改用户提示词时优先用这两个工具，不要直接改源码目录。"""
 
 
 def tool(name, description, required=(), **fields):
@@ -31,7 +49,8 @@ def tool(name, description, required=(), **fields):
 
 DESCRIPTION = dict(type='describe', profile=dict(label='Manager', default=True, inherit_tools=True, independent_model=True,
                    color='#458ff2', choices=['低', '中', '高'], system=SYSTEM),
-                   hooks=['turn_started', 'before_model'], tools=[
+                   hooks_global=True,
+                   hooks=list(sdk.EVENTS), tools=[
     tool('activities', '按关键词匹配活动，省略关键词列出最近 60 个。', query='项目、标题或简介'),
     tool('projects', '列出指定目录的子项目文件夹，默认当前工作区。', path='绝对路径'),
     tool('create_activity', '建立新任务活动。', ['title', 'workspace'], title='活动名', workspace='已确认的绝对目录'),
@@ -39,6 +58,25 @@ DESCRIPTION = dict(type='describe', profile=dict(label='Manager', default=True, 
     tool('brief', '覆盖活动简介。', ['id', 'summary'], id='活动 UUID', summary='目标、状态和下一步，最多 2000 字'),
     tool('consolidate', '巩固长期记忆并压缩历史。', ['memory', 'context_reason'],
          memory='跨活动的完整最新记忆，最多 6000 字', context_reason='用一句简短的话向用户说明整理原因，最多 120 字'),
+    dict(name='prompt_rules', description='查看、新增/更新或删除提示词（与用户界面编辑的是同一份）。', parameters={
+        'type': 'object',
+        'properties': {
+            'action': dict(type='string', enum=['list', 'save', 'remove'], description='list 查看全部；save 新建或按 id 更新；remove 按 id 删除'),
+            'id': dict(type='string', description='提示词 id；更新/删除已有提示词时提供，新建可省略'),
+            'name': dict(type='string', description='提示词名称（也用作系统提示里的标题）'),
+            'text': dict(type='string', description='提示词内容'),
+            'to': dict(type='string', description='作用对象：task（普通活动）/ manager / all（全部）/ none（不常驻，只被规则 inject）或具体 profile id'),
+            'priority': dict(type='integer', description='拼接优先级，数字小的排在前面，默认 0'),
+            'enabled': dict(type='boolean', description='是否启用，默认 true'),
+        },
+        'required': ['action'], 'additionalProperties': False}),
+    dict(name='rules_code', description='读取、写入（写前自动校验，错误不保存）或重置 rules.py 触发规则代码。', parameters={
+        'type': 'object',
+        'properties': {
+            'action': dict(type='string', enum=['read', 'write', 'reset'], description='read 读取源码与状态；write 完整替换 rules.py；reset 恢复默认规则'),
+            'code': dict(type='string', description='write 时的完整 rules.py 源码（含 from sdk import *）'),
+        },
+        'required': ['action'], 'additionalProperties': False}),
 ])
 
 
@@ -77,6 +115,10 @@ delegations = 0
 
 def execute(name, args, ctx):
     global delegations
+    if name == 'prompt_rules':
+        return rules_engine.tool_prompt_rules(args)
+    if name == 'rules_code':
+        return rules_engine.tool_rules_code(args)
     if name == 'projects':
         root = Path(args.get('path') or ctx['workspace']).resolve(strict=True)
         return dict(root=str(root), folders=sorted(p.name for p in root.iterdir()
@@ -133,18 +175,23 @@ def context_window(model):
 def respond(msg):
     global delegations
     if msg['type'] == 'describe':
+        rules_engine.load(force=True)
         return DESCRIPTION
+    if msg['method'] == 'plugin_api':
+        return dict(type='result', data=rules_engine.rpc(msg.get('op'), msg.get('params') or {}))
     if msg['method'] == 'hook':
+        sid = (msg.get('payload', {}).get('session') or {}).get('session_id')
+        is_manager = rules_engine.is_profile_session(sid, 'manager')
         data = {}
-        if msg['hook'] == 'turn_started':
+        if msg['hook'] == 'turn_started' and is_manager:
             delegations = 0
-        else:
+        elif msg['hook'] == 'before_model' and is_manager:
             request = msg['payload']['event']['request']
             used = estimate_tokens(request['system']) + sum(estimate_tokens(json.dumps(i, ensure_ascii=False)) for i in request['items'])
             window = context_window(request.get('model'))
             if used >= (window * 0.75 if window else 150000):
                 data['system'] = request['system'] + '\n上下文占用已高，请先 consolidate 再继续当前任务。'
-        return dict(type='result', data=data)
+        return dict(type='result', data=rules_engine.hook(msg, data))
     value = execute(msg['name'], msg['arguments'], msg['context'])
     return dict(type='result', content=json.dumps(value, ensure_ascii=False))
 

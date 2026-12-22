@@ -288,6 +288,7 @@ pub fn router(state: Shared) -> Router {
             "/api/sessions/{id}/context",
             get(get_context).put(put_context),
         )
+        .route("/api/sessions/{id}/context/usage", get(get_context_usage))
         .route("/api/sessions/{id}/attachments", post(upload_attachment).layer(DefaultBodyLimit::max(66 * 1024 * 1024)))
         .route("/api/sessions/{id}/attachments/{file}",get(get_attachment))
         .route("/api/sessions/{id}/journal", get(get_journal))
@@ -314,6 +315,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/plugins/link", post(link_plugin))
         .route("/api/plugins/{id}", get(plugin_info).delete(remove_plugin))
         .route("/api/plugins/{id}/enable", post(enable_plugin))
+        .route("/api/plugins/{id}/call", post(call_plugin))
         // An unknown API path answers with the API's error shape, not with the app's page.
         .route("/api/{*rest}", any(api_not_found));
     for extension in &state.extensions {
@@ -390,6 +392,36 @@ async fn models(State(state): State<Shared>) -> Json<Vec<String>> {
         Some(provider) => provider.list_models().await,
         None => vec![],
     })
+}
+
+#[derive(Deserialize)]
+struct PluginCall {
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+/// Generic call into a running process plugin's `plugin_api` handler, for its own UI module.
+async fn call_plugin(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    ApiJson(call): ApiJson<PluginCall>,
+) -> Result<Json<Value>, ApiError> {
+    if call.method.trim().is_empty() {
+        return Err(bad("method is required"));
+    }
+    let plugin = state
+        .agent
+        .plugins()
+        .read()
+        .await
+        .plugin(&id)
+        .ok_or_else(|| ApiError::not_found("插件未启用或未运行"))?;
+    plugin
+        .call(&call.method, call.params)
+        .await
+        .map(Json)
+        .map_err(|error| bad(error.to_string()))
 }
 
 async fn provider_config(
@@ -634,6 +666,20 @@ async fn get_context(
         "path": path,
         "raw": raw.map(|raw| String::from_utf8_lossy(&raw).into_owned()),
         "items": items,
+    })))
+}
+
+async fn get_context_usage(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_id(&id)?;
+    let (breakdown, window) = state.agent.context_usage_snapshot(&id).await?;
+    let estimate = breakdown.total();
+    Ok(Json(json!({
+        "window": window,
+        "estimate": estimate,
+        "breakdown": breakdown,
     })))
 }
 

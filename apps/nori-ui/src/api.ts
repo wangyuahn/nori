@@ -1,5 +1,5 @@
 import type {
-  AgentApi, AgentEvent, AttachedFile, ContextFile, ContextItem, Installed, InstallReport, JournalEntry, PackageApi,
+  AgentApi, AgentEvent, AttachedFile, ContextFile, ContextItem, ContextUsageSnapshot, Installed, InstallReport, JournalEntry, PackageApi,
   PluginInfo, PromptSection, Registry, SearchHit, Session, ModelSelection,
 } from './plugin-api';
 
@@ -149,6 +149,9 @@ export class BridgeClient implements AgentApi, PackageApi {
 
   readContext(sessionId: string): Promise<ContextFile> {
     return this.#call(`/api/sessions/${sessionId}/context`);
+  }
+  readContextUsage(sessionId: string): Promise<ContextUsageSnapshot> {
+    return this.#call(`/api/sessions/${sessionId}/context/usage`);
   }
 
   readJournal(sessionId: string): Promise<JournalEntry[]> {

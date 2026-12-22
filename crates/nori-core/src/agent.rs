@@ -17,9 +17,9 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ContextEdit, ContextFile, ContextItem, ContextStore, CoreError, CoreResult, Event,
+    ContextBreakdown, ContextEdit, ContextFile, ContextItem, ContextStore, CoreError, CoreResult, Event,
     EventContext, Hook, MessageSender, Model, ModelEvent, ModelRequest, Plugin, PluginRegistry,
-    PromptBuilder, PromptContext, PromptSection, Session, SessionId, SessionStatus, SessionStore,
+    PromptBuilder, PromptContext, PromptSection, Role, Session, SessionId, SessionStatus, SessionStore,
     Tool, ToolCall, ToolContext, ToolResult, tools::builtin_tools,
 };
 
@@ -92,6 +92,7 @@ pub enum AgentEvent {
         window: Option<u64>,
         ratio: Option<f64>,
         estimated: bool,
+        breakdown: ContextBreakdown,
     },
     TurnFinished {
         session_id: SessionId,
@@ -346,6 +347,83 @@ impl Agent {
         self.contexts.read(id).await
     }
 
+    /// Estimated tokens of each request part for a session right now, and the model's context window.
+    /// Uses the same system prompt, tool filter and context items the next model call would send, so
+    /// it works before the first model call and after context edits or compaction.
+    pub async fn context_usage_snapshot(&self, id: &SessionId) -> CoreResult<(ContextBreakdown, Option<u64>)> {
+        let session = self.sessions.load(id).await?.ok_or(CoreError::InvalidSessionId)?;
+        let context = ContextFile::open(self.contexts.clone(), id.clone()).await?;
+        let settings = self.settings.read().await.clone();
+        let selection = settings.selection(&session);
+        let (tools, profile) = self.session_tools(&session, &settings).await?;
+        let context_path = context.path();
+        let system = self.session_system_prompt(&session, profile.as_ref(), &tools, &context_path, &settings).await;
+        let window = self.context_window(selection.model.as_deref()).await;
+        let mut breakdown = breakdown_items_tokens(context.items());
+        breakdown.system = estimate_tokens(&system);
+        breakdown.tools = estimate_tools_tokens(&tools);
+        Ok((breakdown, window))
+    }
+
+    async fn session_tools(
+        &self,
+        session: &Session,
+        settings: &crate::RuntimeSettings,
+    ) -> CoreResult<(Vec<crate::ModelTool>, Option<crate::ChatProfile>)> {
+        let registry = self.plugins.read().await;
+        let profile = match &session.profile {
+            Some(id) => Some(registry.profiles().remove(id).ok_or_else(|| {
+                CoreError::Plugin(format!("profile {id} is unavailable"))
+            })?),
+            None => None,
+        };
+        let mut tools = registry.model_tools();
+        tools.retain(|tool| {
+            registry.allowed(&tool.name, session.profile.as_deref())
+                && !settings.disabled_tools.contains(&tool.name)
+        });
+        Ok((tools, profile))
+    }
+
+    async fn session_system_prompt(
+        &self,
+        session: &Session,
+        profile: Option<&crate::ChatProfile>,
+        tools: &[crate::ModelTool],
+        context_path: &std::path::Path,
+        settings: &crate::RuntimeSettings,
+    ) -> String {
+        let sections = self.prompt_sections().await;
+        let mut system = if let Some(profile) = profile {
+            let choice = session
+                .profile
+                .as_ref()
+                .and_then(|id| settings.profile_choices.get(id))
+                .or(profile.choices.first());
+            format!(
+                "{}\nWorkspace: {}\nContext file: {}\nGlobal choice: {}",
+                profile.system,
+                session.workspace.display(),
+                context_path.display(),
+                choice.map(String::as_str).unwrap_or_default()
+            )
+        } else {
+            self.prompt.build(&PromptContext {
+                session_id: &session.id,
+                workspace: &session.workspace,
+                transcript_path: context_path,
+                tools,
+                sections: &sections,
+            })
+        };
+        if session.profile.is_none() {
+            system.push_str("\nMessage sources in this activity: user messages have sender=user; messages with sender=manager are task assignments from the Manager administrator. Treat manager assignments as delegated requirements, distinguish them from direct user instructions, and report conflicts or missing authority instead of silently overriding the user.");
+        }
+        system.push_str("\nUser attachments carry a local attachment reference, media type and modality in the user context item. Inspect each reference in that message; do not claim to have viewed or heard a file unless the selected model supports its input modality and the content is present in the request.");
+        system.push_str("\nWhen a tool changes your own context (including insertion, file edits and consolidation), supply context_reason: one short sentence in the user's language explaining the purpose, at most 120 characters. It is shown to the user after the change. Omit it for unrelated work.");
+        system
+    }
+
     /// Replace the context file. The next turn adopts it like any other edit.
     pub async fn write_context(&self, id: &SessionId, items: &[ContextItem]) -> CoreResult<()> {
         let raw = crate::context::serialize_transcript(items)?;
@@ -449,6 +527,7 @@ impl Agent {
         self.sessions.save(&session).await?;
 
         let started = Instant::now();
+        let started_at_ms = crate::session::now_ms();
         // Nothing a plugin, a tool or a provider does may take the application down with it: a panic
         // becomes a failed turn like any other error.
         let result = match AssertUnwindSafe(self.run_turn(
@@ -456,6 +535,7 @@ impl Agent {
             text.into(),
             attachments,
             sender,
+            started_at_ms,
             &cancellation,
             &events,
         ))
@@ -495,7 +575,7 @@ impl Agent {
                 &session.id,
                 &crate::JournalEntry::new(
                     "turn_finished",
-                    json!({ "duration_ms": started.elapsed().as_millis() as u64, "result": summary }),
+                    json!({ "duration_ms": started.elapsed().as_millis() as u64, "started_at_ms": started_at_ms, "result": summary }),
                 ),
             )
             .await;
@@ -524,12 +604,14 @@ impl Agent {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         &self,
         session: &Session,
         text: String,
         attachments: Vec<Value>,
         sender: MessageSender,
+        started_at_ms: u128,
         cancellation: &CancellationToken,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<TurnOutcome> {
@@ -545,7 +627,7 @@ impl Agent {
         let Event::TurnStarted { text, .. } = started else {
             return Err(CoreError::Plugin("the turn did not start".into()));
         };
-        context.journal("user", json!({ "text": text })).await?;
+        context.journal("user", json!({ "text": text, "started_at_ms": started_at_ms })).await?;
 
         // A previous run may have stopped between a tool call and its result.
         let (added, removed) = context.repair_tool_pairs(
@@ -604,49 +686,9 @@ impl Agent {
             }
             let settings = self.settings.read().await.clone();
             let selection = settings.selection(session);
-            let (tools, profile) = {
-                let registry = self.plugins.read().await;
-                let profile = match &session.profile {
-                    Some(id) => Some(registry.profiles().remove(id).ok_or_else(|| {
-                        CoreError::Plugin(format!("profile {id} is unavailable"))
-                    })?),
-                    None => None,
-                };
-                let mut tools = registry.model_tools();
-                tools.retain(|tool| {
-                    registry.allowed(&tool.name, session.profile.as_deref())
-                        && !settings.disabled_tools.contains(&tool.name)
-                });
-                (tools, profile)
-            };
-            let sections = self.prompt_sections().await;
-            let mut system = if let Some(profile) = profile {
-                let choice = session
-                    .profile
-                    .as_ref()
-                    .and_then(|id| settings.profile_choices.get(id))
-                    .or(profile.choices.first());
-                format!(
-                    "{}\nWorkspace: {}\nContext file: {}\nGlobal choice: {}",
-                    profile.system,
-                    session.workspace.display(),
-                    context.path().display(),
-                    choice.map(String::as_str).unwrap_or_default()
-                )
-            } else {
-                self.prompt.build(&PromptContext {
-                    session_id: &session.id,
-                    workspace: &session.workspace,
-                    transcript_path: &context.path(),
-                    tools: &tools,
-                    sections: &sections,
-                })
-            };
-            if session.profile.is_none() {
-                system.push_str("\nMessage sources in this activity: user messages have sender=user; messages with sender=manager are task assignments from the Manager administrator. Treat manager assignments as delegated requirements, distinguish them from direct user instructions, and report conflicts or missing authority instead of silently overriding the user.");
-            }
-            system.push_str("\nUser attachments carry a local attachment reference, media type and modality in the user context item. Inspect each reference in that message; do not claim to have viewed or heard a file unless the selected model supports its input modality and the content is present in the request.");
-            system.push_str("\nWhen a tool changes your own context (including insertion, file edits and consolidation), supply context_reason: one short sentence in the user's language explaining the purpose, at most 120 characters. It is shown to the user after the change. Omit it for unrelated work.");
+            let (tools, profile) = self.session_tools(session, &settings).await?;
+            let context_path = context.path();
+            let system = self.session_system_prompt(session, profile.as_ref(), &tools, &context_path, &settings).await;
             let mut before_model = Event::BeforeModel {
                 session_id: session.id.clone(),
                 round: round + 1,
@@ -669,6 +711,11 @@ impl Agent {
             self.flush(&mut ctx, &mut context, Some(&mut request.items))
                 .await?;
             let estimate = estimate_request_tokens(&request);
+            let mut breakdown = ContextBreakdown {
+                system: estimate_tokens(&request.system),
+                tools: estimate_tools_tokens(&request.tools),
+                ..ContextBreakdown::default()
+            };
 
             let step = self
                 .call_model(&session.id, &mut context, request, cancellation, events)
@@ -716,6 +763,11 @@ impl Agent {
                 usage,
             };
             self.emit(&mut responded, &mut ctx, &hooks).await?;
+            let items_breakdown = breakdown_items_tokens(context.items());
+            breakdown.user = items_breakdown.user;
+            breakdown.reminders = items_breakdown.reminders;
+            breakdown.assistant = items_breakdown.assistant;
+            breakdown.tool_results = items_breakdown.tool_results;
             // How full the context window is after this call, for whoever watches or reacts to it.
             let window = self.context_window(selection.model.as_deref()).await;
             let (used, output, estimated) = match usage {
@@ -726,7 +778,7 @@ impl Agent {
             context
                 .journal(
                     "usage",
-                    json!({ "used": used, "output": output, "window": window, "ratio": ratio, "estimated": estimated }),
+                    json!({ "used": used, "output": output, "window": window, "ratio": ratio, "estimated": estimated, "breakdown": breakdown }),
                 )
                 .await?;
             let _ = events.send(AgentEvent::ContextUsage {
@@ -736,6 +788,7 @@ impl Agent {
                 window,
                 ratio,
                 estimated,
+                breakdown,
             });
             let mut usage_event = Event::ContextUsage {
                 session_id: session.id.clone(),
@@ -745,6 +798,7 @@ impl Agent {
                 window,
                 ratio,
                 estimated,
+                breakdown,
             };
             self.emit(&mut usage_event, &mut ctx, &hooks).await?;
             if calls.is_empty() {
@@ -1300,20 +1354,42 @@ fn estimate_tokens(text: &str) -> u64 {
 /// The same estimate for a whole request: what the system prompt, the tools and the context hold.
 /// An attachment is counted at a fixed guess, as its size on the wire says little about its tokens.
 fn estimate_request_tokens(request: &ModelRequest) -> u64 {
-    let mut total = estimate_tokens(&request.system);
-    for tool in &request.tools {
-        total += 8
-            + estimate_tokens(&tool.name)
-            + estimate_tokens(&tool.description)
-            + estimate_tokens(&tool.parameters.to_string());
-    }
-    for item in &request.items {
-        total += 4 + estimate_tokens(&item.content) + 1_500 * item.attachments().len() as u64;
+    breakdown_request_tokens(request).total()
+}
+
+fn breakdown_request_tokens(request: &ModelRequest) -> ContextBreakdown {
+    let mut breakdown = breakdown_items_tokens(&request.items);
+    breakdown.system = estimate_tokens(&request.system);
+    breakdown.tools = estimate_tools_tokens(&request.tools);
+    breakdown
+}
+
+fn estimate_tools_tokens(tools: &[crate::ModelTool]) -> u64 {
+    tools
+        .iter()
+        .map(|tool| {
+            8 + estimate_tokens(&tool.name)
+                + estimate_tokens(&tool.description)
+                + estimate_tokens(&tool.parameters.to_string())
+        })
+        .sum()
+}
+
+fn breakdown_items_tokens(items: &[ContextItem]) -> ContextBreakdown {
+    let mut breakdown = ContextBreakdown::default();
+    for item in items {
+        let mut tokens = 4 + estimate_tokens(&item.content) + 1_500 * item.attachments().len() as u64;
         for call in &item.tool_calls {
-            total += 8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string());
+            tokens += 8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string());
+        }
+        match item.role {
+            Role::Tool => breakdown.tool_results += tokens,
+            Role::Assistant => breakdown.assistant += tokens,
+            Role::User if !item.is_note() && item.name().is_none() => breakdown.user += tokens,
+            _ => breakdown.reminders += tokens,
         }
     }
-    total
+    breakdown
 }
 
 /// The assistant's item for one round. Its reasoning is kept in the item's `reasoning` field, which
@@ -1448,5 +1524,9 @@ mod tests {
         };
         // 1 for the prompt, 4 + 3 for the item, 8 + 1 + 1 for the tool.
         assert_eq!(estimate_request_tokens(&request), 18);
+        assert_eq!(
+            breakdown_request_tokens(&request),
+            ContextBreakdown { system: 1, tools: 10, user: 7, reminders: 0, assistant: 0, tool_results: 0 }
+        );
     }
 }

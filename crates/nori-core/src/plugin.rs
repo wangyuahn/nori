@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{CoreError, CoreResult, Hook, ModelTool, PromptSection, Tool};
 
@@ -34,6 +35,9 @@ pub struct PluginManifest {
     /// Higher wins when two tools share a name. Defaults to 0, above the built-in tools.
     #[serde(default)]
     pub priority: i32,
+    /// Deliver this plugin's hooks to every profile's sessions, not just its own profile.
+    #[serde(default)]
+    pub hooks_global: bool,
 }
 
 /// A bundle of tools and hooks. Plugins do not own the loop; they extend and override parts of it.
@@ -55,6 +59,10 @@ pub trait Plugin: Send + Sync {
     /// Named pieces this plugin adds to the system prompt.
     fn prompts(&self) -> Vec<PromptSection> {
         Vec::new()
+    }
+    /// Custom request from the bridge or UI (`method: "plugin_api"` in the process protocol).
+    async fn call(&self, _method: &str, _params: Value) -> CoreResult<Value> {
+        Err(CoreError::Plugin("plugin does not handle custom calls".into()))
     }
     /// The plugin is being removed from the registry: release what it holds.
     fn on_unload(&self) {}
@@ -80,6 +88,14 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
+    /// Enabled plugin instance by id.
+    pub fn plugin(&self, id: &str) -> Option<Arc<dyn Plugin>> {
+        self.entries
+            .get(id)
+            .filter(|entry| entry.enabled)
+            .map(|entry| entry.plugin.clone())
+    }
+
     pub fn model_providers(&self) -> BTreeMap<String, Arc<dyn crate::ModelProvider>> {
         self.entries
             .iter()
@@ -118,7 +134,7 @@ impl PluginRegistry {
         self.entries
             .iter()
             .filter(|(id, e)| {
-                e.enabled && (e.plugin.profile().is_none() || Some(id.as_str()) == profile)
+                e.enabled && (e.manifest.hooks_global || e.plugin.profile().is_none() || Some(id.as_str()) == profile)
             })
             .flat_map(|(_, e)| e.hooks.iter().cloned())
             .collect()
@@ -340,5 +356,55 @@ mod tests {
                 .register_tool("low", -5, Arc::new(Named("read")))
                 .is_err()
         );
+    }
+
+    struct NoopHook;
+    #[async_trait]
+    impl crate::Hook for NoopHook {}
+
+    struct HookPlugin {
+        id: &'static str,
+        profile: bool,
+        hooks_global: bool,
+    }
+
+    #[async_trait]
+    impl Plugin for HookPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest {
+                id: self.id.into(),
+                version: "1".into(),
+                display_name: self.id.into(),
+                description: String::new(),
+                priority: 0,
+                hooks_global: self.hooks_global,
+            }
+        }
+        fn profile(&self) -> Option<ChatProfile> {
+            self.profile.then(|| ChatProfile {
+                independent_model: false,
+                inherit_tools: false,
+                label: self.id.into(),
+                system: String::new(),
+                default: false,
+                color: None,
+                choices: Vec::new(),
+            })
+        }
+        fn hooks(&self) -> Vec<Arc<dyn Hook>> {
+            vec![Arc::new(NoopHook)]
+        }
+    }
+
+    #[test]
+    fn hooks_global_routes_profile_plugin_hooks_to_every_profile() {
+        let mut registry = PluginRegistry::default();
+        registry.register(Arc::new(HookPlugin { id: "scoped", profile: true, hooks_global: false })).unwrap();
+        registry.register(Arc::new(HookPlugin { id: "global-profile", profile: true, hooks_global: true })).unwrap();
+        registry.register(Arc::new(HookPlugin { id: "plain", profile: false, hooks_global: false })).unwrap();
+
+        assert_eq!(registry.hooks_for(None).len(), 2);
+        assert_eq!(registry.hooks_for(Some("manager")).len(), 2);
+        assert_eq!(registry.hooks_for(Some("other")).len(), 2);
     }
 }

@@ -34,7 +34,10 @@ module = "ui/index.js"
 {"type":"describe"}
 {"type":"call","id":"1","method":"tool","name":"count_words","arguments":{},"context":{"session_id":"…","workspace":"…","session_dir":"…","call_id":"…"}}
 {"type":"call","id":"2","method":"hook","hook":"before_tool","payload":{"event":{"type":"before_tool","session_id":"…","call":{"id":"…","name":"bash","arguments":{}}},"session":{"session_id":"…","workspace":"…","session_dir":"…"}}}
+{"type":"call","id":"3","method":"plugin_api","op":"custom_op","params":{"key":"value"}}
 ```
+
+`plugin_api` 是给插件自己的 UI 模块用的自定义通道：外部请求 `POST /api/plugins/{id}/call`，请求体 `{"method":"op名","params":{...}}`，核心转成上面的 `plugin_api` 调用发给正在运行的进程插件，并把插件回答的 `result.data` 原样作为 HTTP JSON 返回。插件在 `respond` 里分支处理（`if msg['method'] == 'plugin_api': return {'type':'result', 'data': handle(msg['op'], msg.get('params') or {})}`），返回非 2xx 或抛异常时桥接层返回 400 和 `{"error": "…"}`。示例见 `plugins/manager/rules_engine.py` 的 `rpc` 与 `plugins/changes/main.py` 的 `respond`。
 
 插件回答：
 
@@ -46,7 +49,7 @@ module = "ui/index.js"
 {"type":"error","id":"1","message":"…"}
 ```
 
-`describe` 里的 `hooks` 是插件要处理的事件名（见 [事件系统](core-api.md#事件系统)）；`prompts` 是往系统提示词里加的片段。
+`describe` 里的 `hooks` 是插件要处理的事件名（见 [事件系统](core-api.md#事件系统)）；`prompts` 是往系统提示词里加的片段。没有声明 `profile` 的插件，钩子对所有身份的会话触发；声明了 `profile` 的插件，钩子默认只发给本身份的会话，若在 `describe` 里额外声明 `"hooks_global": true`，则对所有身份的会话触发（由插件自己按会话 profile 区分逻辑——Manager 内置提示词规则引擎就用它让 `rules.py` 和提示词同时作用于 Task 和 Manager）。
 
 事件调用的 `payload` 是 `{"event": {...}, "session": {...}}`，`event` 就是核心的事件，带 `type` 字段。处理器返回的 `data`：
 
@@ -56,7 +59,7 @@ module = "ui/index.js"
 | `before_model` | 新的 `system`、`items`、`tools` |
 | `before_tool` | `{"decision":"allow"}`、`{"decision":"block","reason":"…"}`、`{"decision":"rewrite","call":{…}}` |
 | `after_tool` | 新的 `content`、`is_error` |
-| `context_usage` | 只读：上下文用了多少、窗口多大、占比多少；可以插入上下文 |
+| `context_usage` | 只读：上下文用了多少、窗口多大、占比多少、分类估算 `breakdown`（`system`/`tools`/`user`/`reminders`/`assistant`/`tool_results`）；可以插入上下文 |
 | 任何事件 | `{"insert":{"source":"…","items":[{"role":"user","content":"…"}]}}`：往上下文里插入条目 |
 
 工具的 `result` 可以带 `insert`，和上面走同一条插入路径。
@@ -149,6 +152,10 @@ const sections = await host.agent.listPrompts();
 
 // 每一轮的事件；插入发生时收到 { type: 'context_inserted', session_id, source, items }。
 const stop = host.agent.subscribe(event => { /* … */ });
+
+// 当前会话上下文与系统提示、工具的实时 token 估算与分类明细（无需先跑模型）：
+// { window, estimate, breakdown: { system, tools, user, reminders, assistant, tool_results } }
+const snapshot = await host.agent.readContextUsage(sessionId);
 ```
 
 事件类型见 [核心 API 的事件表](core-api.md#事件)。
@@ -164,9 +171,11 @@ host.ui.setShell(MyShell, 200);                           // 换掉整个外框
 ```
 
 - 路由组件收到 `{ host, navigate, sessionId, onSessionChange }`。
-- 插槽有 `topbar`、`navigation`、`workspace`、`composer`、`settings`。插件路由和 `navigation`、`topbar` 组件在顶栏右侧，`settings` 在设置浮窗中。`activity` 路由显示在右侧栏，`plugins` 和 `settings` 路由显示在浮窗中。
+- 插槽有 `topbar`、`navigation`、`workspace`、`composer`、`aboveComposer`、`modelSettings`、`settings`。插件路由和 `navigation`、`topbar` 组件在顶栏右侧。`activity` 路由显示在右侧栏，`settings` 路由在设置浮窗中。`aboveComposer` 显示在输入框正上方。所有插槽组件统一收到 `{ host, sessionId, activeRoute }`。要在每个回合工作结束后、随消息流在该轮内容下方放组件（比如这一轮的文件改动卡片），用 `host.ui.registerTurnFooter(Component, priority?)`：组件收到 `{ host, sessionId, turn, userText, live }`（`turn` 是上下文里用户消息的下标，`userText` 是该轮用户消息，`live` 表示该回合是否仍在运行），停用插件时自动移除。示例见 `plugins/changes/src/index.jsx`。
+- 右侧边栏可以注册插件面板：`host.ui.registerPanel({ id, label, icon, component })`（`id` 不能与核心的 `activity`、`context` 或其他插件面板重复），组件收到 `{ host, sessionId }`，外层自动带标题栏、关闭按钮和与「活动」侧栏相同的宽度过渡。调 `host.ui.openPanel(id)`（`id` 为 `'activity'`、`'context'` 或插件面板 id）即可打开对应侧栏；停用插件会注销它的面板并移除 UI 模块。示例见 `plugins/changes/src/index.jsx`。
+- 插件管理在设置浮窗的「插件」分栏中，顶栏不再单独放插件按钮。`navigate('plugins')` 会打开设置并切到「插件」分栏；若插件用 `overrideRoute('plugins', ...)` 覆盖了 `plugins` 路由，仍会在独立浮窗里显示覆盖组件。
 - 进程插件的 `profile`、专属聊天、全局权限、跨活动等待与取消见[运行时 API](runtime.md)。
-- `modelSettings` 插槽显示在默认模型下方。更新目录后发出 `window.dispatchEvent(new Event('nori:models-changed'))` 即可刷新模型选项。
+- `modelSettings` 插槽显示在设置「模型」分栏的默认模型下方；`settings` 插槽显示在「扩展设置」分栏（没有插件提供内容时不显示该分栏）。更新目录后发出 `window.dispatchEvent(new Event('nori:models-changed'))` 即可刷新模型选项。
 
 进程插件声明 `"model_provider":true` 即可提供模型。宿主将 `POST /api/providers/{插件ID}` 转发成 `{"type":"call","method":"provider_config","id":"…","action":请求体}`，插件通过 `result.data` 回答。`action.op="catalog"` 返回公开目录，模型 ID 应为 `plugin://<插件ID>/<内部ID>`。配置通道不属于模型工具。每次流式请求以原命令加 `--model-stream` 启动独立工作进程，从 stdin 读取一个 JSON `ModelRequest`，stdout 每行一个外部标记事件，如 `{"text_delta":"你好"}`、`{"tool_call":{"id":"1","name":"read","arguments":{"path":"README.md"}}}`、`"finished"` 或 `{"error":"说明"}`。取消时宿主终止本次工作进程。Rust 原生插件可实现 `Plugin::model_provider()` 返回 `Arc<dyn ModelProvider>`。示例见 `plugins/providers`。
 - `placement: 'replace'` 会隐藏这个插槽里其他组件，包括核心自己的。
@@ -229,7 +238,7 @@ host.ui.registerRenderer({
 
 一个回合里连续的 `work` 块收进同一个工作过程容器：上面一行汇总（`3 段思考、4 次工具调用、3 次上下文注入`），里面每块一行，点开看细节。回合在跑时容器是展开的，结束后收成一行。
 
-`host.ui.registerWorkGroup(Component, priority)` 换掉这个容器，组件收到 `{ host, live, durationMs, rows, children }`：`rows` 是每一步的 `{ id, kind, label }`，`children` 是已经画好的各行。`host.ui.registerTurnHeader(Component, priority)` 换掉每轮开头那一行（`{ host, live, durationMs }`）。`host.ui.bubbleStyle(id)` 返回让 `.capsule` 使用某个渲染器颜色的 style；带 `color` 的渲染器会在设置里出现一个颜色选择器。
+`host.ui.registerWorkGroup(Component, priority)` 换掉这个容器，组件收到 `{ host, live, durationMs, rows, children }`：`rows` 是每一步的 `{ id, kind, label }`，`children` 是已经画好的各行。`host.ui.registerTurnHeader(Component, priority)` 换掉每轮开头那一行（`{ host, live, durationMs }`）。`host.ui.bubbleStyle(id)` 返回让 `.capsule` 使用某个渲染器颜色的 style；带 `color` 的渲染器会在设置里出现一个颜色选择器。不想占用条目渲染器的插件（例如改某个身份的回复颜色）可以调 `host.ui.registerBubbleColor({ id, label, dark, light })`：设置 → 外观 → 消息颜色里会出现一行 `label`，全局 CSS 变量 `--bubble-<id>` 会取用户选择的颜色（默认 `dark`/`light`），插件自己注入 CSS 引用这个变量即可；停用插件时颜色和 CSS 变量一起移除。会话根节点 `.chat-view` 带有 `data-profile`（普通活动没有该属性），插件 CSS 可据此只作用于某个身份的界面。
 
 加一种新的工作行不用改核心：
 

@@ -1,6 +1,6 @@
 # Nori（Rust 重写版）
 
-新 Nori 的核心：一个回合循环、一份可以直接编辑的上下文文件、七个基础工具、可热加载的插件，以及一个带依赖解析的插件包管理器。活动就是会话，在右侧统一搜索和切换。设置和插件管理在浮窗中打开。
+新 Nori 的核心：一个回合循环、一份可以直接编辑的上下文文件、七个基础工具、可热加载的插件，以及一个带依赖解析的插件包管理器。活动就是会话，在右侧统一搜索和切换。插件管理并入设置浮窗，按「模型 / 外观 / 插件 / 工具与运行」分栏切换。
 
 这个目录是独立工程，不依赖也不改动旧的 `nori-code`。
 
@@ -16,7 +16,7 @@
 | `nori-ui` | `apps/nori-ui` | 界面本体 |
 | 示例 | `examples/` | 两个示例插件和一个本地源 |
 
-`plugins/` 下的 Manager、MCP、搜索、模型服务商、提示词规则和 Markdown 可以独立链接和停用。除 Markdown 外需要 Python 3.11+。Manager 启用后默认进入管理员聊天，简单改动可直接完成，复杂工作可委派给右侧的活动。右键活动可查看或修改简介。
+`plugins/` 下的 Manager、MCP、搜索、模型服务商、变更预览和 Markdown 可以独立链接和停用。除 Markdown 外需要 Python 3.11+。Manager 启用后默认进入管理员聊天，并内置提示词与触发规则引擎。通过系统提示词约定分工：任何项目内的更改无论多小都委派给负责该项目的活动，Manager 自己只做启动项目/服务等不改项目文件的操作和项目之外的细小杂事。右键活动可查看或修改简介。
 
 ## 运行
 
@@ -72,24 +72,49 @@ nori pkg install hello-ui        # 会把依赖 guard 一起装上
 
 本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)：先在 `apps/nori-ui` 里运行 `npm ci && npm run build`，再在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
 
-## 提示词规则
+## 提示词规则（内置在 Manager）
 
-`plugins/prompts` 把自定义提示词和触发规则写成代码：提示词先进列表（唯一名字，id 为 `rules.<名字>`），规则是 `rules.py` 里的 `if` 和事件处理，触发时用 `inject(提示词, to=谁)` 注入上下文。默认规则是上下文占用达到 80% 时要求模型整理上下文。可用的函数见 `plugins/prompts/sdk.py`，改完 `rules.py` 后插件自动重载。
+提示词规则已并入 `manager` 插件，不再单独链接 `plugins/prompts`（仓库里保留该目录仅作历史参考）。规则数据存在用户数据目录 `~/.nori/plugin-data/manager/` 下（用 `NORI_HOME` 时随之移动），不跟插件源码走，重装/更新插件不会丢：
+
+- `prompts.json`：结构化提示词（名称、内容、作用对象 `task`/`manager`/`all`/`none`/profile id、优先级、启用开关）。
+- `rules.py`：Python 触发规则，默认是上下文占用达到 80% 时要求模型整理上下文。
+
+规则钩子对 Task 和 Manager 会话都会触发（Manager 在 `describe` 里声明了通用的 `hooks_global: true`）：提示词的 `to` 字段决定它进哪类会话的系统提示词（`task` 普通活动、`manager` Manager、`all` 全部、`none` 不常驻只被 `inject`），Manager 自身的委派计数和 consolidate 提醒仍只在 Manager 会话执行。
+
+三种方式改的是**同一份数据**，保存后立即热生效（按文件修改时间自动重载；外部直接编辑文件也会在下一次事件时生效）：
+
+1. 用户在「设置 → 扩展设置 → 提示词规则」里用表单增删改提示词，或在「规则代码」页直接编辑 `rules.py`（保存前校验，写错不会覆盖，代码加载失败时保留上一份有效规则并报错显示）。
+2. 让 Manager 用 `prompt_rules` 工具（`list`/`save`/`remove`）和 `rules_code` 工具（`read`/`write`/`reset`）直接读写。
+3. 用编辑器直接改 `~/.nori/plugin-data/manager/` 里的文件。
+
+`rules.py` 写法（SDK 在 `plugins/manager/sdk.py`）：
 
 ```python
 from sdk import *
 
-style = prompt('style', '回答用中文；代码里的注释用英文。')      # 所有普通活动的系统提示词都带上它
+style = prompt('style', '回答用中文；代码里的注释用英文。')      # 常驻提示词（也可直接在表单里加）
 
 testing = prompt('testing', '改完代码后运行相关测试，把结果贴出来。', to='none')
 
 @on('turn_started')
 def _(event, session):
     if '测试' in event.text:
-        inject(testing, to='self')                              # 只注入当前会话
+        inject(testing, to='self')                              # 只注入当前会话；也能传表单提示词的名称或 id
 ```
 
-输入框工具栏里显示当前会话的上下文占用；80% 变黄，95% 变红。
+事件有 `session_created`、`session_deleted`、`turn_started`、`before_model`、`model_responded`、`context_usage`、`before_tool`、`after_tool`、`context_edited`、`turn_finished`、`turn_failed` 11 种；另有 `@when_context(80)`。注入文本支持 `{used}`、`{window}`、`{percent}`、`{output}` 占位符。
+
+输入框工具栏显示当前会话的上下文占用；80% 变黄，95% 变红。点击弹出上下文明细面板（6 类 token 估算、占窗口比例、压缩上下文、查看详情），分类数据来自底层会话接口 `GET /api/sessions/{id}/context/usage`（`host.agent.readContextUsage`），新会话也能直接查看，对所有身份一视同仁。
+
+## 变更预览
+
+链接并启用 `changes` 插件后：
+
+```sh
+./target/debug/nori pkg link ./plugins/changes
+```
+
+每一轮 agent 工作结束后，**该轮内容下方**（消息流里、随对话滚动）会出现这一轮自己的「N 个文件已修改 +增 -删」卡片（超过 3 个文件可展开）。每张卡片统计的是**那一轮**以改动前内容为基线的文件变化（`write`/`edit` 改前快照 + git 脏文件快照，非 git 目录也支持 `write`/`edit`），并在回合结束时冻结——后面几轮再改同一个文件也不会改变历史卡片的数字。点击某一轮卡片里的文件，会在右侧边栏打开**那一轮**的逐行 diff（和活动侧边栏同一位置与过渡），侧边栏顶部可切换回合或文件。
 
 ## 验证
 

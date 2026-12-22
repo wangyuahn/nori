@@ -38,7 +38,7 @@
 
 `protocol` 支持 `chat`、`responses`、`anthropic`。`key` 省略时保留旧值，空串清除；修改根地址须重新提供密钥或明确清除。`context` 为上下文窗口（tokens），用于界面显示与上下文整理提示，不会自动截断会话。`efforts` 是可用档位，未返回时只提供默认思考，可手动勾选。`modalities` 接受 `{input:[text,image,audio,video],output:[text,image,audio,video]}`。目录返回相同字段或 `input_modalities`、`output_modalities`、OpenRouter 的 `architecture` 字段时标为“服务商报告”；没有返回时值为未知，用户勾选后标为“手动设置”。仅记录描述信息，界面不会因此自动发送媒体。重新拉取目录会保留手动设置。Chat 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`，Anthropic 将 `none` 转为禁用思考，其余按 1024、2048、4096、8192、16384 tokens 映射思考预算。接口是否支持取决于具体模型。
 
-修改 UI 插件后运行 `node apps/nori-ui/scripts/build-ui-plugin.mjs plugins/providers/src/index.jsx plugins/providers/ui/index.js`。
+修改 UI 插件后运行 `node apps/nori-ui/scripts/build-ui-plugin.mjs plugins/providers/src/index.jsx plugins/providers/ui/index.js`（Manager 的 UI 同理，输入输出换成 `plugins/manager/...`）。
 
 ## 专属身份
 

@@ -1,4 +1,4 @@
-import type { ItemRenderer } from './plugin-api';
+import type { BubbleColor, ItemRenderer } from './plugin-api';
 
 export type ThemeChoice = 'system' | 'dark' | 'light';
 export type Theme = 'dark' | 'light';
@@ -35,14 +35,26 @@ export function colorOf(appearance: Appearance, renderer: ItemRenderer, theme: T
   return appearance.colors[renderer.id]?.[theme] ?? renderer.color?.[theme] ?? '#888888';
 }
 
-/** Puts the theme and every renderer's color into the document. */
-export function applyAppearance(appearance: Appearance, renderers: ItemRenderer[]): void {
+/** Puts the theme and every renderer's and plugin color variable into the document. */
+export function applyAppearance(appearance: Appearance, renderers: ItemRenderer[], bubbleColors: BubbleColor[] = []): void {
   const theme = resolveTheme(appearance.theme);
   const root = document.documentElement;
   root.dataset.theme = theme;
   root.style.colorScheme = theme;
+  const active = new Set<string>();
   for (const renderer of renderers) {
-    if (renderer.color) root.style.setProperty(`--bubble-${renderer.id}`, colorOf(appearance, renderer, theme));
+    if (renderer.color) {
+      root.style.setProperty(`--bubble-${renderer.id}`, colorOf(appearance, renderer, theme));
+      active.add(`--bubble-${renderer.id}`);
+    }
+  }
+  for (const color of bubbleColors) {
+    const name = `--bubble-${color.id}`;
+    root.style.setProperty(name, appearance.colors[color.id]?.[theme] ?? color[theme]);
+    active.add(name);
+  }
+  for (const name of Array.from(root.style)) {
+    if (name.startsWith('--bubble-') && !active.has(name)) root.style.removeProperty(name);
   }
 }
 

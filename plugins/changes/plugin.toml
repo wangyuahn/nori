@@ -1,0 +1,10 @@
+id = "changes"
+name = "变更预览"
+version = "0.1.0"
+description = "汇总本会话修改过的文件与增删行数，点击文件在右侧边栏查看逐行 diff。"
+
+[entry]
+command = ["python3", "-B", "-u", "main.py"]
+
+[ui]
+module = "ui/index.js"

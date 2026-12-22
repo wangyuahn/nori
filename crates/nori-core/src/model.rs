@@ -52,6 +52,23 @@ pub struct ModelTool {
     pub parameters: serde_json::Value,
 }
 
+/// Estimated token counts of the six parts of a model request. Their sum is the request estimate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+    pub system: u64,
+    pub tools: u64,
+    pub user: u64,
+    pub reminders: u64,
+    pub assistant: u64,
+    pub tool_results: u64,
+}
+
+impl ContextBreakdown {
+    pub fn total(self) -> u64 {
+        self.system + self.tools + self.user + self.reminders + self.assistant + self.tool_results
+    }
+}
+
 /// Everything one model call is made of. `items` is the context file's content; `system` is not in the
 /// file, it is built for each call and can be replaced by a `PromptBuilder` or a hook.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

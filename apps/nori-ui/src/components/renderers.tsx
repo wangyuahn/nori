@@ -1,4 +1,4 @@
-import { Component, useState, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronRight, CircleAlert, Copy, FileText, ListTree, LoaderCircle, Sparkles, Terminal } from 'lucide-react';
 import type {
   ContextItem, ItemRenderer, ItemView, ToolCall, TurnHeaderProps, WorkGroupProps, WorkRow,
@@ -114,14 +114,43 @@ export function CoreTurnHeader({ durationMs, live, agentLabel }: TurnHeaderProps
 
 /** Everything the agent did in a turn, in one container that can be folded away. */
 /** Open while the turn is running; folded to its summary line once the turn is over. */
+const FOLD_MS = 180;
+
 export function CoreWorkGroup({ live, rows, children }: WorkGroupProps) {
-  return <details className="work-group" open={live}>
-    <summary className="work-summary">
+  const [open, setOpen] = useState(live);
+  const [folding, setFolding] = useState(false);
+  const prevLive = useRef(live);
+  const timer = useRef(0);
+
+  useEffect(() => {
+    if (prevLive.current === live) return;
+    prevLive.current = live;
+    window.clearTimeout(timer.current);
+    if (live) {
+      setFolding(false);
+      setOpen(true);
+    } else {
+      setFolding(true);
+      timer.current = window.setTimeout(() => { setOpen(false); setFolding(false); }, FOLD_MS);
+    }
+  }, [live]);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  return <details className={`work-group${folding ? ' folding' : ''}`} open={open || folding}>
+    <summary className="work-summary" onClick={event => {
+      event.preventDefault();
+      window.clearTimeout(timer.current);
+      setFolding(false);
+      setOpen(value => !value);
+    }}>
       <ListTree size={16}/>
       <span>{summarizeWork(rows)}</span>
       <ChevronDown size={13}/>
     </summary>
-    <div className="work-rows">{children}</div>
+    <div className={`work-clip${folding ? ' folding' : ''}`}>
+      <div className="work-clip-inner"><div className="work-rows">{children}</div></div>
+    </div>
   </details>;
 }
 
