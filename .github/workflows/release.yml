@@ -30,7 +30,7 @@ jobs:
             arch: arm64
             platform: --linux
           - label: macos-arm64
-            os: macos-15
+            os: macos-latest
             target: aarch64-apple-darwin
             arch: arm64
             platform: --mac
@@ -145,8 +145,10 @@ jobs:
         run: |
           mapfile -t files < <(find artifacts -type f)
           notes="docs/releases/$GITHUB_REF_NAME.md"
+          pre=""
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then pre="--prerelease"; fi
           if [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Nori $GITHUB_REF_NAME" --notes-file "$notes"
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Nori $GITHUB_REF_NAME" --notes-file "$notes" $pre
           else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Nori $GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Nori $GITHUB_REF_NAME" --generate-notes $pre
           fi
