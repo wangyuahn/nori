@@ -55,7 +55,14 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const fileInput=useRef<HTMLInputElement>(null);
   const [items, setItems] = useState<ContextItem[]>([]);
   const [journal, setJournal] = useState<JournalEntry[]>([]);
-  const [streamedTurns, setStreamedTurns] = useState<Record<number, LiveBlock[]>>({});
+  const [liveBlocks, setLiveBlocksState] = useState<LiveBlock[]>([]);
+  const liveBlocksRef = useRef<LiveBlock[]>([]);
+  const setLiveBlocks = (next: LiveBlock[]) => {
+    liveBlocksRef.current = next;
+    setLiveBlocksState(next);
+  };
+  const updateLiveBlocks = (update: (list: LiveBlock[]) => LiveBlock[]) => setLiveBlocks(update(liveBlocksRef.current));
+  const [settledTurns, setSettledTurns] = useState<Record<number, LiveBlock[]>>({});
   const [running, setRunning] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
@@ -73,7 +80,8 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const currentId = useRef(sessionId);
   const itemsRef = useRef(items);
   const runningRef = useRef(false);
-  const runningTurn = useRef(0);
+  const liveSeq = useRef(0);
+  const refreshSeq = useRef(0);
   const usageSeq = useRef(0);
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -93,17 +101,18 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     }
     try {
       const usageSeqAtStart = usageSeq.current;
+      const seq = ++refreshSeq.current;
       const [context, entries, snapshot] = await Promise.all([
         agent.readContext(sessionId),
         agent.readJournal(sessionId),
         agent.readContextUsage(sessionId).catch(() => null),
       ]);
-      if (sessionId !== currentId.current) return null;
+      if (sessionId !== currentId.current || refreshSeq.current !== seq) return null;
       itemsRef.current = context.items;
       setItems(context.items);
       setJournal(entries);
       if (usageSeq.current === usageSeqAtStart) setUsage(mergeUsage(lastUsage(entries), snapshot));
-      setStreamedTurns(prev => reconcileStreamedTurns(prev, context.items, runningRef.current ? runningTurn.current : -1));
+      setSettledTurns(prev => reconcileStreamedTurns(prev, context.items, -1));
       return { items: context.items, journal: entries };
     } catch (reason) {
       if (sessionId === currentId.current) setError(message(reason));
@@ -113,20 +122,22 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
 
   /** Rebuild what is on screen from the server after events were missed. */
   const resync = useCallback(async () => {
+    const seq = ++liveSeq.current;
     const loaded = await refresh();
-    if (!loaded || !sessionId) return;
+    if (!loaded || !sessionId || seq !== liveSeq.current) return;
     try {
       const session = await agent.getSession(sessionId);
-      if (sessionId !== currentId.current) return;
+      if (sessionId !== currentId.current || seq !== liveSeq.current) return;
       if (session.status === 'running') {
-        runningTurn.current = Math.max(0, countUserMessages(loaded.items) - 1);
+        const liveTurn = Math.max(0, countUserMessages(loaded.items) - 1);
+        updateLiveBlocks(list => buildTurnTokens(itemsOfTurn(loaded.items, liveTurn), list).flatMap(t => t.kind === 'block' ? [t.block] : []));
         runningRef.current = true;
         setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
         setNow(Date.now());
         setRunning(true);
       } else {
         runningRef.current = false;
-        setStreamedTurns({});
+        setLiveBlocks([]);
         setRunning(false);
         // A turn that died with the application leaves the session failed without an event to say so.
         if (session.status === 'failed' && session.last_error) setError(session.last_error);
@@ -146,7 +157,9 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setAttachments(attachmentDrafts.get(sessionId)??[]);
     setScrolled(false);
     runningRef.current = false;
-    setStreamedTurns({});
+    liveSeq.current += 1;
+    setLiveBlocks([]);
+    setSettledTurns({});
     setRunning(false);
     setError('');
     setUsage(null);
@@ -162,53 +175,38 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       if (event.session_id !== sessionId) return;
       switch (event.type) {
         case 'turn_started': {
-          // The turn is announced once its user message is in the context file, so its index is how
-          // many user messages were in context before this reload.
-          const turn = countUserMessages(itemsRef.current);
-          runningTurn.current = turn;
+          liveSeq.current += 1;
           runningRef.current = true;
-          setStreamedTurns(prev => prev[turn] ? prev : { ...prev, [turn]: [] });
-          // Reload first so the running turn's user message and clock are right, without dropping deltas.
+          setLiveBlocks([]);
           void refresh().then(loaded => {
             if (sessionId !== currentId.current || !loaded) return;
-            const loadedTurn = Math.max(0, countUserMessages(loaded.items) - 1);
-            if (loadedTurn !== runningTurn.current) {
-              const previousTurn = runningTurn.current;
-              runningTurn.current = loadedTurn;
-              setStreamedTurns(prev => {
-                if (!(previousTurn in prev)) return prev;
-                const next = { ...prev, [loadedTurn]: prev[previousTurn] };
-                delete next[previousTurn];
-                return next;
-              });
-            }
             setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
             setNow(Date.now());
+            runningRef.current = true;
             setRunning(true);
           });
           break;
         }
         case 'text_delta':
-          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => appendText(list, 'text', event.text)));
+          updateLiveBlocks(list => appendText(list, 'text', event.text));
           break;
         case 'reasoning_delta':
-          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => appendText(list, 'reasoning', event.text)));
+          updateLiveBlocks(list => appendText(list, 'reasoning', event.text));
           break;
         case 'tool_started':
-          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => [
-            ...list,
-            { kind: 'tool', call: event.call, output: '', result: null },
-          ]));
+          updateLiveBlocks(list => list.some(block => block.kind === 'tool' && block.call.id === event.call.id)
+            ? list
+            : [...list, { kind: 'tool', call: event.call, output: '', result: null }]);
           break;
         case 'tool_output':
-          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => list.map(block =>
+          updateLiveBlocks(list => list.map(block =>
             block.kind === 'tool' && block.call.id === event.call_id
               ? { ...block, output: block.output + event.chunk }
-              : block)));
+              : block));
           break;
         case 'tool_finished':
-          setStreamedTurns(current => updateTurnBlocks(current, runningTurn.current, list => list.map(block =>
-            block.kind === 'tool' && block.call.id === event.call.id ? { ...block, result: event.result } : block)));
+          updateLiveBlocks(list => list.map(block =>
+            block.kind === 'tool' && block.call.id === event.call.id ? { ...block, result: event.result } : block));
           break;
         case 'context_usage':
           usageSeq.current += 1;
@@ -223,22 +221,20 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
           if (event.type === 'turn_failed') setError(event.error);
           // Keep the turn drawn from what it streamed (same nodes, no remount) when it matches the
           // saved context; only overwrite when the context actually differs.
-          const finishedTurn = runningTurn.current;
+          liveSeq.current += 1;
+          runningRef.current = false;
+          setRunning(false);
+          const finishedBlocks = liveBlocksRef.current;
           void refresh().then(loaded => {
             if (sessionId !== currentId.current) return;
             runningRef.current = false;
             setRunning(false);
+            setLiveBlocks([]);
             if (!loaded) return;
-            setStreamedTurns(current => {
-              const list = current[finishedTurn];
-              if (!list) return current;
-              if (!list.length || !blocksMatchTurnItems(list, itemsOfTurn(loaded.items, finishedTurn))) {
-                const next = { ...current };
-                delete next[finishedTurn];
-                return next;
-              }
-              return current;
-            });
+            const finishedTurn = Math.max(0, countUserMessages(loaded.items) - 1);
+            setSettledTurns(finishedBlocks.length && blocksMatchTurnItems(finishedBlocks, itemsOfTurn(loaded.items, finishedTurn))
+              ? { [finishedTurn]: finishedBlocks }
+              : {});
           });
           break;
         }
@@ -266,7 +262,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   useLayoutEffect(() => {
     const element = scroll.current;
     if (element && stick.current) element.scrollTop = element.scrollHeight;
-  }, [items, streamedTurns, running]);
+  }, [items, liveBlocks, settledTurns, running]);
 
   const send = async () => {
     const text = draft.trim();
@@ -358,6 +354,10 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   // The running turn is the last one in the context; -1 when none is.
   const liveTurnIndex = running ? countUserMessages(items) - 1 : -1;
   const isLive = (index: number) => index === liveTurnIndex;
+  const liveTurnTokens = liveTurnIndex >= 0
+    ? buildTurnTokens(itemsOfTurn(items, liveTurnIndex), liveBlocks)
+    : [];
+  const hasLiveBlocks = liveTurnTokens.some(token => token.kind === 'block');
 
   const rows: React.ReactNode[] = [];
   let turn = -1;
@@ -433,8 +433,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     calls.forEach((call, index) => draw(`${key}-call-${index}`, { ...view, call }));
   };
 
-  /** Draws a turn's streamed blocks in place. Keys never change between streaming and settled. */
-  const drawStreamed = (t: number, list: LiveBlock[]) => {
+  const drawTokens = (t: number, tokens: TurnToken[]) => {
     const base = {
       sessionId,
       output: '',
@@ -442,10 +441,16 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       callOf: () => undefined,
       turnMs: isLive(t) ? liveMs : durations[t] ?? null,
     };
-    list.forEach((block, index) => {
-      // Only the newest block of a running turn is still being produced; the ones before it are done.
-      const viewBase = { ...base, live: isLive(t) && index === list.length - 1 };
-      const key = `turn-${t}-live-${index}`;
+    let lastBlockKey: string | undefined;
+    for (const token of tokens) if (token.kind === 'block') lastBlockKey = token.key;
+    for (const token of tokens) {
+      if (token.kind === 'item') {
+        draw(`turn-${t}-note-${token.key}`, { ...base, item: token.item, live: false, resultOf: callId => results.get(callId), callOf: callId => calls.get(callId) });
+        continue;
+      }
+      const { block } = token;
+      const viewBase = { ...base, live: isLive(t) && token.key === lastBlockKey };
+      const key = `turn-${t}-${token.key}`;
       if (block.kind === 'reasoning') {
         draw(key, { ...viewBase, item: { role: 'assistant', content: '' }, reasoning: block.text });
       } else if (block.kind === 'text') {
@@ -464,7 +469,11 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         });
         drawReason(key, result?.context_reason);
       }
-    });
+    }
+  };
+
+  const drawStreamed = (t: number, list: LiveBlock[]) => {
+    drawTokens(t, list.map((block, index) => ({ kind: 'block', block, key: `live-${index}` })));
   };
 
   const drawTurnFooter = (t: number, userText: string, live: boolean) => {
@@ -487,13 +496,13 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       headed = true;
       rows.push(<TurnHeader key={`turn-${turn}`} agentLabel={profile?.label} host={host} live={isLive(turn)} durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}/>);
     }
-    // A turn drawn from its streamed blocks keeps them until the saved context actually differs.
-    const list = streamedTurns[turn];
-    if (!isUserMessage(item) && (isLive(turn) || Boolean(list?.length))) {
-      if (list?.length && !drawnStreamed.has(turn)) {
+    // A live turn draws its ordered tokens once (saved items and notes in place, live tail merged in).
+    if (!isUserMessage(item) && (isLive(turn) || Boolean(settledTurns[turn]?.length))) {
+      if (!drawnStreamed.has(turn)) {
         drawnStreamed.add(turn);
         closeWork();
-        drawStreamed(turn, list);
+        if (isLive(turn)) drawTokens(turn, liveTurnTokens);
+        else drawStreamed(turn, settledTurns[turn]);
         closeWork();
       }
       return;
@@ -508,9 +517,19 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     });
     if (item.role === 'tool') drawReason(String(index), item.context_reason);
   });
-  for (const [key, list] of Object.entries(streamedTurns)) {
+  if (running && liveTurnIndex >= 0 && !drawnStreamed.has(liveTurnIndex) && liveTurnTokens.length) {
+    closeWork();
+    if (turn < liveTurnIndex) turn = liveTurnIndex;
+    if (!headed) {
+      headed = true;
+      rows.push(<TurnHeader key={`turn-${liveTurnIndex}`} agentLabel={profile?.label} host={host} live durationMs={liveMs}/>);
+    }
+    drawTokens(liveTurnIndex, liveTurnTokens);
+    closeWork();
+  }
+  for (const [key, list] of Object.entries(settledTurns)) {
     const t = Number(key);
-    if (drawnStreamed.has(t) || !list.length || t < turn) continue;
+    if (drawnStreamed.has(t) || !list.length || t < turn || (running && t >= liveTurnIndex)) continue;
     closeWork();
     turn = t;
     if (!headed) {
@@ -547,7 +566,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         <h1>{profile ? `交给 ${profile.label} 什么任务？` : '今天想做点什么？'}</h1>
       </div> : <div className="thread">
         {rows}
-        {running && !Object.values(streamedTurns).some(list => list.length > 0) && <div className="thinking-indicator"><LoaderCircle className="spin" size={16}/>正在处理…</div>}
+        {running && !hasLiveBlocks && <div className="thinking-indicator"><LoaderCircle className="spin" size={16}/>正在处理…</div>}
       </div>}
     </div>
     {composerReplacement ?? <div className="chat-composer-wrap">
@@ -809,10 +828,131 @@ function ContextUsage({ usage, sessionId, running, onError }: {
   </span>;
 }
 
-function updateTurnBlocks(current: Record<number, LiveBlock[]>, turn: number, update: (list: LiveBlock[]) => LiveBlock[]): Record<number, LiveBlock[]> {
-  const list = current[turn] ?? [];
-  const next = update(list);
-  return next === current[turn] && turn in current ? current : { ...current, [turn]: next };
+type TurnToken = { kind: 'block'; block: LiveBlock; key: string } | { kind: 'item'; item: ContextItem; key: string };
+
+function savedTurnParts(turnItems: ContextItem[]): { blocks: LiveBlock[]; tokens: TurnToken[]; tokenBlockIndex: (number | null)[] } {
+  const results = new Map<string, ContextItem>();
+  const callIds = new Set<string>();
+  for (const item of turnItems) {
+    if (item.role === 'tool' && item.tool_call_id) results.set(item.tool_call_id, item);
+    for (const call of item.tool_calls ?? []) callIds.add(call.id);
+  }
+  const blocks: LiveBlock[] = [];
+  const tokens: TurnToken[] = [];
+  const tokenBlockIndex: (number | null)[] = [];
+  const pushBlock = (block: LiveBlock, key: string) => {
+    tokenBlockIndex.push(blocks.length);
+    blocks.push(block);
+    tokens.push({ kind: 'block', block, key });
+  };
+  turnItems.forEach((item, index) => {
+    if (item.role === 'assistant') {
+      const reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
+      if (reasoning) pushBlock({ kind: 'reasoning', text: reasoning }, `b-${index}-r`);
+      if (item.content) pushBlock({ kind: 'text', text: item.content }, `b-${index}-t`);
+      (item.tool_calls ?? []).forEach((call, ci) => {
+        const found = results.get(call.id);
+        pushBlock({
+          kind: 'tool',
+          call,
+          output: '',
+          result: found ? { content: found.content, is_error: Boolean(found.is_error), context_reason: typeof found.context_reason === 'string' ? found.context_reason : undefined } : null,
+        }, `b-${index}-c-${ci}`);
+      });
+      return;
+    }
+    if (item.role === 'tool' && item.tool_call_id && callIds.has(item.tool_call_id)) return;
+    // Context notes and injections keep their original slot between the rounds' blocks.
+    tokenBlockIndex.push(null);
+    tokens.push({ kind: 'item', item, key: `i-${index}` });
+  });
+  return { blocks, tokens, tokenBlockIndex };
+}
+
+function blocksAlign(saved: LiveBlock, live: LiveBlock): boolean {
+  if (saved.kind !== live.kind) return false;
+  if (saved.kind === 'tool' && live.kind === 'tool') return saved.call.id === live.call.id;
+  if ((saved.kind === 'text' || saved.kind === 'reasoning') && (live.kind === 'text' || live.kind === 'reasoning')) {
+    return saved.text === live.text || saved.text.startsWith(live.text) || live.text.startsWith(saved.text);
+  }
+  return false;
+}
+
+function combineAligned(saved: LiveBlock, live: LiveBlock): LiveBlock {
+  if (saved.kind === 'tool' && live.kind === 'tool') {
+    return { kind: 'tool', call: live.call, output: live.output || saved.output, result: live.result ?? saved.result };
+  }
+  if ((saved.kind === 'text' || saved.kind === 'reasoning') && (live.kind === 'text' || live.kind === 'reasoning')) {
+    const text = live.text.length >= saved.text.length ? live.text : saved.text;
+    return { kind: live.kind, text } as LiveBlock;
+  }
+  return live;
+}
+
+/** LCS pairs (savedIndex, liveIndex) of blocks common to both lists, in order. */
+function alignBlockPairs(saved: LiveBlock[], live: LiveBlock[]): Array<[number, number]> {
+  const n = saved.length, m = live.length;
+  const width = m + 1;
+  const dp = new Int32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[i * width + j] = blocksAlign(saved[i], live[j])
+        ? dp[(i + 1) * width + (j + 1)] + 1
+        : Math.max(dp[(i + 1) * width + j], dp[i * width + (j + 1)]);
+    }
+  }
+  const pairs: Array<[number, number]> = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (blocksAlign(saved[i], live[j]) && dp[i * width + j] === dp[(i + 1) * width + (j + 1)] + 1) {
+      pairs.push([i, j]);
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * width + j] >= dp[i * width + (j + 1)]) {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+  return pairs;
+}
+
+/**
+ * One ordered list of blocks and notes for a running turn. Saved context items (including harness
+ * notes in place between rounds) stay in order; live-only blocks are inserted via LCS alignment so
+ * neither source hides or duplicates the other, and notes never bunch at the end.
+ */
+function buildTurnTokens(turnItems: ContextItem[], live: LiveBlock[]): TurnToken[] {
+  const { blocks: saved, tokens, tokenBlockIndex } = savedTurnParts(turnItems);
+  const pairs = new Map<number, number>();
+  for (const [si, li] of alignBlockPairs(saved, live)) pairs.set(si, li);
+  const out: TurnToken[] = [];
+  let cursor = 0;
+  let liveOrdinal = 0;
+  const pushLiveBlock = (block: LiveBlock) => {
+    out.push({ kind: 'block', block, key: `live-${liveOrdinal++}` });
+  };
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const bi = tokenBlockIndex[ti];
+    if (bi !== null && pairs.has(bi)) {
+      const li = pairs.get(bi)!;
+      while (cursor < li) {
+        pushLiveBlock(live[cursor]);
+        cursor += 1;
+      }
+      pushLiveBlock(combineAligned(saved[bi], live[li]));
+      cursor = li + 1;
+    } else {
+      const token = tokens[ti];
+      if (token.kind === 'item') out.push(token);
+      else pushLiveBlock(bi !== null ? saved[bi] : token.block);
+    }
+  }
+  while (cursor < live.length) {
+    pushLiveBlock(live[cursor]);
+    cursor += 1;
+  }
+  return out;
 }
 
 /** Context items after one user message, before the next one. */
