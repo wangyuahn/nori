@@ -22,12 +22,28 @@ MAX_START_SNAPSHOTS = 300
 state_cache = {}
 turns_cache = {}
 git_repo_cache = {}
+sessions_cache = {'at': 0.0, 'map': {}}
 
 
-def api(path):
-    req = urllib.request.Request(os.environ['NORI_BRIDGE_URL'] + '/api/' + path)
+def api(path, data=None, method=None):
+    req = urllib.request.Request(
+        os.environ['NORI_BRIDGE_URL'] + '/api/' + path,
+        None if data is None else json.dumps(data).encode(),
+        {'Content-Type': 'application/json'},
+        method=method,
+    )
     with urllib.request.urlopen(req, timeout=15) as response:
         return json.load(response)
+
+
+def session_map():
+    if time.time() - sessions_cache['at'] > 5 or not sessions_cache['map']:
+        try:
+            sessions_cache['map'] = {s['id']: s for s in api('sessions') if s.get('id')}
+            sessions_cache['at'] = time.time()
+        except Exception:
+            pass
+    return sessions_cache['map']
 
 
 def session_dir(sid):
@@ -81,8 +97,6 @@ def load_state(sid, workspace=''):
 
 
 def load_turns(sid):
-    if sid in turns_cache:
-        return turns_cache[sid]
     tf = turns_file(sid)
     turns = []
     if tf.exists():
@@ -107,6 +121,30 @@ def workspace_for(session_id):
     except Exception as exc:
         print(f'changes: lookup session {session_id} failed: {exc}', flush=True)
     return state.get('workspace') or None
+
+
+SKIP_DIRS = {'.git', 'node_modules', 'dist', 'build', '__pycache__', '.venv', 'venv', 'target',
+             '.next', '.cache', '.idea', '.vscode', 'coverage', '.nori', 'vendor'}
+MAX_SCAN_FILES = 4000
+
+
+def scan_workspace_texts(workspace):
+    out = {}
+    if not workspace or not os.path.isdir(workspace):
+        return out
+    excluded_data = str(DATA_DIR.resolve())
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS and not os.path.join(root, d).startswith(excluded_data)]
+        for fname in sorted(files):
+            if len(out) >= MAX_SCAN_FILES:
+                return out
+            abs_path = os.path.join(root, fname)
+            if os.path.islink(abs_path):
+                continue
+            data = read_bytes(abs_path)
+            if data is not None:
+                out[abs_path] = data
+    return out
 
 
 def is_git_repo(workspace):
@@ -255,14 +293,12 @@ def finalize_open(sid):
     if not open_turn:
         return
     state['open'] = None
+    end_ms = int(time.time() * 1000)
     save_state(state)
 
     workspace = state.get('workspace') or ''
     files_map = open_turn['files']
     candidates = set(files_map.keys())
-    if workspace and is_git_repo(workspace):
-        for rel in git_dirty_paths(workspace):
-            candidates.add(str(Path(workspace) / rel))
 
     files = []
     diff_map = {}
@@ -307,6 +343,9 @@ def finalize_open(sid):
     record = {
         'seq': open_turn['seq'],
         'user_text': open_turn.get('user_text', ''),
+        'start_ms': open_turn.get('start_ms') or 0,
+        'end_ms': end_ms,
+        'children': open_turn.get('children') or [],
         'files': files,
         'count': len(files),
         'total_added': total_added,
@@ -322,10 +361,173 @@ def finalize_open(sid):
 def ensure_open(sid, workspace, user_text=''):
     state = load_state(sid, workspace)
     if not state.get('open'):
-        state['open'] = {'seq': state['next_seq'], 'user_text': user_text, 'files': {}}
+        state['open'] = {'seq': state['next_seq'], 'user_text': user_text, 'files': {},
+                         'start_ms': int(time.time() * 1000), 'children': []}
         state['next_seq'] += 1
         save_state(state)
     return state['open']
+
+
+def baseline_entry(sid, data):
+    return {'existed': data is not None, 'blob': save_blob(sid, data) if data is not None else None}
+
+
+def git_file_bytes(workspace, rel):
+    return git_head_bytes(workspace, rel)
+
+
+journal_cache = {}
+
+
+def journal_turns(sid):
+    now = time.time()
+    cached = journal_cache.get(sid)
+    if cached and now - cached[0] < 3:
+        return cached[1]
+    turns = []
+    try:
+        entries = api(f'sessions/{sid}/journal')
+        cur = None
+        for entry in entries:
+            kind = entry.get('kind')
+            at = entry.get('at_ms') or 0
+            if kind == 'user':
+                if cur is not None:
+                    turns.append(cur)
+                cur = {'text': entry.get('text') or '', 'start_ms': at, 'end_ms': at}
+            elif kind == 'turn_finished' and cur is not None:
+                cur['end_ms'] = at
+                turns.append(cur)
+                cur = None
+        if cur is not None:
+            cur['end_ms'] = int(now * 1000)
+            turns.append(cur)
+    except Exception:
+        pass
+    journal_cache[sid] = (now, turns)
+    return turns
+
+
+def windows_for_records(records, jturns):
+    """Assign each record [start_ms, end_ms] from its record fields or matching journal turn."""
+    out = {}
+    j = 0
+    for r in records:
+        ts, te = r.get('start_ms') or 0, r.get('end_ms') or 0
+        if ts and te:
+            out[r.get('seq')] = (ts, te)
+            continue
+        text = r.get('user_text') or ''
+        found = None
+        for k in range(j, len(jturns)):
+            if jturns[k]['text'] == text:
+                found = jturns[k]
+                j = k + 1
+                break
+        if found is None:
+            # Fallback: search whole journal for exact text not yet consumed
+            used_starts = {v[0] for v in out.values()}
+            for cand in jturns:
+                if cand['text'] == text and cand['start_ms'] not in used_starts:
+                    found = cand
+                    break
+        if found is not None:
+            out[r.get('seq')] = (found['start_ms'], found['end_ms'])
+    return out
+
+
+def text_ordinal(sid, user_text, turn):
+    if not user_text or not isinstance(turn, int):
+        return 0
+    jmt = journal_turns(sid)
+    if 0 <= turn < len(jmt) and jmt[turn]['text'] == user_text:
+        return sum(1 for w in jmt[:turn] if w['text'] == user_text)
+    return 0
+
+
+def match_own_record(sid, own, own_seq=None, turn=None, user_text=None):
+    if own_seq is not None:
+        rec = next((r for r in own if r.get('seq') == own_seq), None)
+        if rec is not None:
+            return rec
+    if own and user_text:
+        matches = [r for r in own if (r.get('user_text') or '') == user_text]
+        if matches:
+            ordinal = text_ordinal(sid, user_text, turn)
+            return matches[min(ordinal, len(matches) - 1)]
+    return None
+
+
+def turn_cards(sid, own_seq=None, turn=None, user_text=None, meta=None):
+    own = load_turns(sid)
+    info = session_map().get(sid) or {}
+    own_rec = match_own_record(sid, own, own_seq, turn, user_text)
+    own_cards = [dict(own_rec, source_session_id=sid, source_title=None)] if own_rec and own_rec.get('count') else []
+
+    if not info.get('profile'):
+        return {'cards': own_cards}
+
+    m_start = (meta or {}).get('start_ms') or 0
+    m_end = (meta or {}).get('end_ms') or 0
+    if not (m_start and m_end):
+        jmt = journal_turns(sid)
+        chosen = None
+        if user_text:
+            same = [w for w in jmt if w['text'] == user_text]
+            if same:
+                ordinal = text_ordinal(sid, user_text, turn)
+                chosen = same[min(ordinal, len(same) - 1)]
+        if chosen is None and isinstance(turn, int) and 0 <= turn < len(jmt):
+            chosen = jmt[turn]
+        if chosen is not None:
+            m_start, m_end = chosen['start_ms'], chosen['end_ms']
+    if not m_start or not m_end:
+        return {'cards': own_cards}
+    merged = manager_overlap_cards(sid, m_start, m_end)['cards'] + own_cards
+    seen = set()
+    deduped = []
+    for c in merged:
+        key = (c.get('source_session_id'), c.get('seq'))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(c)
+    return {'cards': deduped}
+
+
+def manager_overlap_cards(sid, m_start, m_end):
+    candidates = set()
+    for other_sid, other_info in session_map().items():
+        if other_sid != sid and not other_info.get('profile'):
+            if (SESSIONS_DIR / other_sid / 'turns.json').exists():
+                candidates.add(other_sid)
+    root = SESSIONS_DIR
+    if root.exists():
+        for pdir in root.iterdir():
+            if pdir.is_dir() and (pdir / 'turns.json').exists() and not (session_map().get(pdir.name) or {}).get('profile'):
+                candidates.add(pdir.name)
+
+    out = []
+    for tid in sorted(candidates):
+        if tid == sid:
+            continue
+        tinfo = session_map().get(tid) or {}
+        if tinfo.get('profile'):
+            continue
+        tturns = [t for t in load_turns(tid) if t.get('count')]
+        if not tturns:
+            continue
+        wmap = windows_for_records(tturns, journal_turns(tid))
+        for tr in tturns:
+            win = wmap.get(tr.get('seq'))
+            if not win or not win[0]:
+                continue
+            ts, te = win
+            if ts < m_end and te > m_start:
+                title = tinfo.get('title') or (tr.get('user_text') or tid[:8])[:60]
+                out.append((ts, te, dict(tr, source_session_id=tid, source_title=title)))
+    out.sort(key=lambda item: (item[0], item[1]))
+    return {'cards': [item[2] for item in out]}
 
 
 def hook(msg):
@@ -340,25 +542,56 @@ def hook(msg):
     if etype == 'turn_started':
         finalize_open(sid)
         state = load_state(sid, workspace)
-        open_turn = {'seq': state['next_seq'], 'user_text': event.get('text') or '', 'files': {}}
+        open_turn = {'seq': state['next_seq'], 'user_text': event.get('text') or '', 'files': {},
+                     'start_ms': int(time.time() * 1000), 'children': [], 'pre_bash': {}}
         state['next_seq'] += 1
         state['open'] = open_turn
-        if workspace and is_git_repo(workspace):
-            for i, rel in enumerate(git_dirty_paths(workspace)):
-                if i >= MAX_START_SNAPSHOTS:
-                    break
-                snapshot_into(sid, open_turn['files'], str(Path(workspace) / rel))
         save_state(state)
     elif etype == 'before_tool':
         call = event.get('call') or {}
-        if call.get('name') in ('edit', 'write') and isinstance(call.get('arguments'), dict):
-            raw_path = call['arguments'].get('path') or call['arguments'].get('file_path')
+        args = call.get('arguments') if isinstance(call.get('arguments'), dict) else {}
+        name = call.get('name')
+        if name == 'dispatch' and isinstance(args.get('id'), str) and args['id']:
+            state = load_state(sid, workspace)
+            open_turn = ensure_open(sid, workspace)
+            children = open_turn.setdefault('children', [])
+            if args['id'] not in children:
+                children.append(args['id'])
+            save_state(state)
+        elif name in ('edit', 'write'):
+            raw_path = args.get('path') or args.get('file_path')
             if isinstance(raw_path, str) and raw_path and workspace:
                 state = load_state(sid, workspace)
                 open_turn = ensure_open(sid, workspace)
                 abs_path = os.path.abspath(raw_path if os.path.isabs(raw_path) else str(Path(workspace) / raw_path))
                 snapshot_into(sid, open_turn['files'], abs_path)
                 save_state(state)
+        elif name == 'bash' and workspace:
+            state = load_state(sid, workspace)
+            open_turn = ensure_open(sid, workspace)
+            pre_bash = open_turn.get('pre_bash') or {}
+            snapshot = scan_workspace_texts(workspace)
+            for abs_path, data in snapshot.items():
+                if abs_path not in pre_bash and abs_path not in open_turn['files']:
+                    pre_bash[abs_path] = baseline_entry(sid, data)
+            open_turn['pre_bash'] = pre_bash
+            save_state(state)
+    elif etype == 'after_tool':
+        call = event.get('call') or {}
+        if call.get('name') == 'bash' and workspace:
+            state = load_state(sid, workspace)
+            open_turn = ensure_open(sid, workspace)
+            pre_bash = open_turn.get('pre_bash') or {}
+            current = scan_workspace_texts(workspace)
+            all_paths = list(dict.fromkeys(list(pre_bash.keys()) + list(current.keys())))
+            for abs_path in all_paths:
+                entry = pre_bash.get(abs_path) or baseline_entry(sid, None)
+                old_bytes = blob_bytes(sid, entry['blob']) if entry.get('blob') else None
+                new_bytes = current.get(abs_path)
+                if old_bytes != new_bytes and abs_path not in open_turn['files']:
+                    open_turn['files'][abs_path] = entry
+            open_turn['pre_bash'] = {}
+            save_state(state)
     elif etype in ('turn_finished', 'turn_failed'):
         finalize_open(sid)
     return {}
@@ -366,7 +599,7 @@ def hook(msg):
 
 DESCRIPTION = dict(
     type='describe',
-    hooks=['turn_started', 'before_tool', 'turn_finished', 'turn_failed'],
+    hooks=['turn_started', 'before_tool', 'after_tool', 'turn_finished', 'turn_failed'],
 )
 
 
@@ -376,6 +609,14 @@ def respond(msg):
     if msg.get('method') == 'plugin_api':
         op = msg.get('op')
         params = msg.get('params') or {}
+        if op == 'turn_cards':
+            return dict(type='result', data=turn_cards(
+                str(params.get('session_id') or ''),
+                params.get('own_seq') if params.get('own_seq') is not None else None,
+                int(params['turn']) if params.get('turn') is not None else None,
+                params.get('user_text'),
+                params.get('meta') if isinstance(params.get('meta'), dict) else None,
+            ))
         if op == 'turns':
             sid = str(params.get('session_id') or '')
             return dict(type='result', data={'turns': list(load_turns(sid)) if sid else []})

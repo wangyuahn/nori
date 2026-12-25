@@ -274,6 +274,10 @@ export function NoriApp() {
     selectSession(session.id);
     setSessions(current => [session, ...current.filter(item => item.id !== session.id)]);
   }, [selectSession]);
+  useEffect(() => {
+    host.setSessionOpener(id => { if (canLeaveContext()) { selectSession(id); navigate(HOME_ROUTE); } });
+    return () => host.setSessionOpener(null);
+  }, [host, canLeaveContext, selectSession, navigate]);
 
   const openProfile=useCallback(async (profile:string,label:string)=>{
     if(!canLeaveContext()) return;

@@ -56,6 +56,7 @@ export class PluginHost {
   readonly #bubbleColors: { color: BubbleColor; pluginId: string }[] = [];
   readonly #panels = new Map<string, PanelContribution & { pluginId: string }>();
   #panelOpener?: ((id: string) => void) | null;
+  #sessionOpener?: ((id: string) => void) | null;
   readonly #coreRenderers: ItemRenderer[] = [];
   readonly #commands = new Map<string, { run: () => void | Promise<void>; pluginId: string; unbind?: () => void }>();
   readonly #middlewares: { run: AgentMiddleware; priority: number; pluginId: string }[] = [];
@@ -121,6 +122,10 @@ export class PluginHost {
       openPanel: id => {
         if (id !== 'activity' && id !== 'context' && !this.#panels.has(id)) throw new Error(`Unknown panel: ${id}`);
         this.#panelOpener?.(id);
+      },
+      openSession: id => {
+        if (typeof id !== 'string' || !id) return;
+        this.#sessionOpener?.(id);
       },
       overrideRoute: (routeId, component, priority = 100) => this.#overrideRoute(pluginId, routeId, component, priority),
       registerRenderer: renderer => this.#registerRenderer(pluginId, renderer),
@@ -274,6 +279,10 @@ export class PluginHost {
 
   setPanelOpener(opener: ((id: string) => void) | null): void {
     this.#panelOpener = opener;
+  }
+
+  setSessionOpener(opener: ((id: string) => void) | null): void {
+    this.#sessionOpener = opener;
   }
 
   #registerPanel(pluginId: string, panel: PanelContribution): void {

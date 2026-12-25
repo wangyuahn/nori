@@ -369,6 +369,8 @@ export interface UiApi {
   registerPanel(panel: PanelContribution): void;
   /** Open a right-sidebar panel by id (`activity`, `context`, or a registered panel id). */
   openPanel(id: string): void;
+  /** Switch to an existing session in the main conversation view. */
+  openSession(sessionId: string): void;
   /** Replace what a route shows. The highest priority wins; the core route stays when the plugin is disabled. */
   overrideRoute(routeId: string, component: ComponentType<RouteProps>, priority?: number): void;
   /** Add a way to draw context items, or replace a built-in one with a higher priority. */

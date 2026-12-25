@@ -175,6 +175,7 @@ host.ui.setShell(MyShell, 200);                           // 换掉整个外框
 - 路由组件收到 `{ host, navigate, sessionId, onSessionChange }`。
 - 插槽有 `topbar`、`navigation`、`workspace`、`composer`、`aboveComposer`、`modelSettings`、`settings`。插件路由和 `navigation`、`topbar` 组件在顶栏右侧。`activity` 路由显示在右侧栏，`settings` 路由在设置浮窗中。`aboveComposer` 显示在输入框正上方。所有插槽组件统一收到 `{ host, sessionId, activeRoute }`。要在每个回合工作结束后、随消息流在该轮内容下方放组件（比如这一轮的文件改动卡片），用 `host.ui.registerTurnFooter(Component, priority?)`：组件收到 `{ host, sessionId, turn, userText, live }`（`turn` 是上下文里用户消息的下标，`userText` 是该轮用户消息，`live` 表示该回合是否仍在运行），停用插件时自动移除。示例见 `plugins/changes/src/index.jsx`。
 - 右侧边栏可以注册插件面板：`host.ui.registerPanel({ id, label, icon, component })`（`id` 不能与核心的 `activity`、`context` 或其他插件面板重复），组件收到 `{ host, sessionId }`，外层自动带标题栏、关闭按钮和与「活动」侧栏相同的宽度过渡。调 `host.ui.openPanel(id)`（`id` 为 `'activity'`、`'context'` 或插件面板 id）即可打开对应侧栏；停用插件会注销它的面板并移除 UI 模块。示例见 `plugins/changes/src/index.jsx`。
+- `host.ui.openSession(sessionId)`：切换主视图到指定的已有会话。
 - 插件管理在设置浮窗的「插件」分栏中，顶栏不再单独放插件按钮。`navigate('plugins')` 会打开设置并切到「插件」分栏；若插件用 `overrideRoute('plugins', ...)` 覆盖了 `plugins` 路由，仍会在独立浮窗里显示覆盖组件。
 - 进程插件的 `profile`、专属聊天、全局权限、跨活动等待与取消见[运行时 API](runtime.md)。
 - `modelSettings` 插槽显示在设置「模型」分栏的默认模型下方；`settings` 插槽显示在「扩展设置」分栏（没有插件提供内容时不显示该分栏）。更新目录后发出 `window.dispatchEvent(new Event('nori:models-changed'))` 即可刷新模型选项。

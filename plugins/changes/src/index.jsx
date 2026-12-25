@@ -31,12 +31,21 @@ function useSelection() {
   return selection;
 }
 
+function userItemText(item) {
+  if (typeof item.content === 'string') return item.content;
+  if (Array.isArray(item.content)) {
+    return item.content.filter(p => p && p.type === 'text').map(p => p.text || '').join('\n');
+  }
+  return '';
+}
+
 function isUserItem(item) {
-  return item.role === 'user' && !item.name && typeof item.content === 'string' && !item.content.startsWith('[harness]');
+  const text = userItemText(item);
+  return item.role === 'user' && !item.name && Boolean(text) && !text.startsWith('[harness]');
 }
 
 function alignTurns(contextItems, records) {
-  const texts = contextItems.filter(isUserItem).map(item => item.content);
+  const texts = contextItems.filter(isUserItem).map(userItemText);
   const recTexts = records.map(r => r.user_text || '');
   const n = texts.length;
   const m = recTexts.length;
@@ -68,17 +77,40 @@ const sessionStores = new Map();
 function storeFor(host, sessionId) {
   let st = sessionStores.get(sessionId);
   if (!st) {
-    st = { aligned: [], listeners: new Set(), inFlight: null, timer: 0, off: null };
+    st = { aligned: [], jaligned: [], listeners: new Set(), inFlight: null, timer: 0, off: null };
     sessionStores.set(sessionId, st);
   }
   return st;
 }
 
+function journalWindows(entries) {
+  const out = [];
+  let cur = null;
+  for (const entry of entries || []) {
+    if (entry.kind === 'user') {
+      if (cur) out.push(cur);
+      cur = { user_text: entry.text || '', start_ms: entry.at_ms || 0, end_ms: entry.at_ms || 0 };
+    } else if (entry.kind === 'turn_finished' && cur) {
+      cur.end_ms = entry.at_ms || cur.end_ms;
+      out.push(cur);
+      cur = null;
+    }
+  }
+  if (cur) { cur.end_ms = Date.now(); out.push(cur); }
+  return out;
+}
+
 function refreshStore(host, sessionId, st) {
   if (st.inFlight) return st.inFlight;
-  st.inFlight = Promise.all([call('turns', { session_id: sessionId }), host.agent.readContext(sessionId)])
-    .then(([tres, ctx]) => {
-      st.aligned = alignTurns(ctx.items || [], tres.turns || []);
+  st.inFlight = Promise.all([
+    call('turns', { session_id: sessionId }),
+    host.agent.readContext(sessionId),
+    host.agent.readJournal(sessionId).catch(() => []),
+  ])
+    .then(([tres, ctx, journal]) => {
+      const items = ctx.items || [];
+      st.aligned = alignTurns(items, tres.turns || []);
+      st.jaligned = alignTurns(items, journalWindows(journal));
       st.listeners.forEach(fn => fn());
     })
     .catch(() => {})
@@ -86,7 +118,7 @@ function refreshStore(host, sessionId, st) {
   return st.inFlight;
 }
 
-function useTurnRecord(host, sessionId, turn, live) {
+function useTurnInfo(host, sessionId, turn, live) {
   const [, bump] = useState(0);
   useEffect(() => {
     if (!sessionId || live) return;
@@ -96,7 +128,7 @@ function useTurnRecord(host, sessionId, turn, live) {
     void refreshStore(host, sessionId, st);
     if (!st.off) {
       st.off = host.agent.subscribe(event => {
-        if (event.session_id !== sessionId) return;
+        if (event.type !== 'turn_finished' && event.type !== 'turn_failed' && event.session_id !== sessionId) return;
         if (event.type === 'turn_finished' || event.type === 'turn_failed' || event.type === 'context_edited' || event.type === 'stream_reset') {
           window.clearTimeout(st.timer);
           st.timer = window.setTimeout(() => void refreshStore(host, sessionId, st), 60);
@@ -105,8 +137,9 @@ function useTurnRecord(host, sessionId, turn, live) {
     }
     return () => { st.listeners.delete(notify); };
   }, [host, sessionId, live]);
-  if (live || !sessionId) return undefined;
-  return storeFor(host, sessionId).aligned[turn];
+  if (live || !sessionId) return { rec: undefined, meta: undefined };
+  const st = storeFor(host, sessionId);
+  return { rec: st.aligned[turn], meta: st.jaligned[turn] };
 }
 
 function DiffIcon({ size = 18 }) {
@@ -121,7 +154,13 @@ function PencilIcon() {
   </svg>;
 }
 
-function ChangesCard({ rec, onPick }) {
+function ArrowIcon() {
+  return <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+  </svg>;
+}
+
+function ChangesCard({ rec, onPick, sourceTitle, onJump }) {
   const [expanded, setExpanded] = useState(false);
   if (!rec || !rec.count) return null;
   const files = expanded ? rec.files : rec.files.slice(0, 3);
@@ -130,6 +169,12 @@ function ChangesCard({ rec, onPick }) {
   const addPct = totalLines ? (rec.total_added / totalLines) * 100 : 50;
 
   return <div className="chg-card">
+    {sourceTitle ? <div className="chg-source">
+      <span className="chg-source-name" title={sourceTitle}>来源活动：{sourceTitle}</span>
+      <button type="button" className="chg-jump" title={`跳转到活动：${sourceTitle}`} aria-label={`跳转到活动：${sourceTitle}`} onClick={() => onJump?.()}>
+        <ArrowIcon/>
+      </button>
+    </div> : null}
     <div className="chg-head">
       <span className="chg-title"><PencilIcon/>{rec.count} 个文件已修改</span>
       <span className="chg-stats">
@@ -155,46 +200,66 @@ function ChangesCard({ rec, onPick }) {
   </div>;
 }
 
-function ChangesTurnFooter({ host, sessionId, turn, live }) {
-  const rec = useTurnRecord(host, sessionId, turn, live);
-  if (!rec || !rec.count) return null;
-  return <ChangesCard rec={rec} onPick={filePath => { selectFile(sessionId, rec.seq, filePath); host.ui.openPanel('changes-diff'); }}/>;
+function ChangesTurnFooter({ host, sessionId, turn, userText, live }) {
+  const { rec, meta } = useTurnInfo(host, sessionId, turn, live);
+  const ownSeq = rec ? rec.seq : null;
+  const [cards, setCards] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    if (!sessionId || live) { setCards([]); return undefined; }
+    call('turn_cards', { session_id: sessionId, own_seq: ownSeq, turn, user_text: userText || '', meta: meta || null })
+      .then(res => { if (alive) setCards(res.cards || []); })
+      .catch(() => { if (alive) setCards([]); });
+    return () => { alive = false; };
+  }, [sessionId, ownSeq, meta, turn, userText, live]);
+
+  if (!cards.length) return null;
+  return <>
+    {cards.map(card => <ChangesCard
+      key={`${card.source_session_id}-${card.seq}`}
+      rec={card}
+      sourceTitle={card.source_title || null}
+      onJump={() => host.ui.openSession?.(card.source_session_id)}
+      onPick={filePath => { selectFile(card.source_session_id || sessionId, card.seq, filePath); host.ui.openPanel('changes-diff'); }}
+    />)}
+  </>;
 }
 
 function DiffPanel({ host, sessionId }) {
   const sel = useSelection();
+  const targetSid = (sel.sessionId && sel.seq !== null && sel.seq !== undefined) ? sel.sessionId : sessionId;
   const [turns, setTurns] = useState([]);
   const [seq, setSeq] = useState(null);
   const [path, setPath] = useState(null);
   const [diff, setDiff] = useState(null);
 
   const loadTurns = useCallback(async () => {
-    if (!sessionId) { setTurns([]); return; }
+    if (!targetSid) { setTurns([]); return; }
     try {
-      const res = await call('turns', { session_id: sessionId });
+      const res = await call('turns', { session_id: targetSid });
       setTurns((res.turns || []).filter(t => t.count > 0));
     } catch { /* keep list */ }
-  }, [sessionId]);
+  }, [targetSid]);
 
   useEffect(() => {
     setSeq(null);
     setPath(null);
     setDiff(null);
     void loadTurns();
-  }, [sessionId, loadTurns]);
+  }, [targetSid, loadTurns]);
 
   useEffect(() => {
-    if (!sessionId) return;
+    if (!targetSid) return;
     const off = host.agent.subscribe(event => {
-      if (event.session_id === sessionId && (event.type === 'turn_finished' || event.type === 'turn_failed')) void loadTurns();
+      if (event.session_id === targetSid && (event.type === 'turn_finished' || event.type === 'turn_failed')) void loadTurns();
     });
     return () => off();
-  }, [host, sessionId, loadTurns]);
+  }, [host, targetSid, loadTurns]);
 
   useEffect(() => {
-    if (sel.sessionId === sessionId && sel.seq !== null && sel.seq !== undefined) setSeq(sel.seq);
-    if (sel.sessionId === sessionId && sel.path) setPath(sel.path);
-  }, [sel.sessionId, sel.seq, sel.path, sessionId]);
+    if (sel.sessionId === targetSid && sel.seq !== null && sel.seq !== undefined) setSeq(sel.seq);
+    if (sel.sessionId === targetSid && sel.path) setPath(sel.path);
+  }, [sel.sessionId, sel.seq, sel.path, targetSid]);
 
   const curTurn = turns.find(t => t.seq === seq) || null;
 
@@ -207,13 +272,13 @@ function DiffPanel({ host, sessionId }) {
   }, [curTurn, path]);
 
   useEffect(() => {
-    if (!sessionId || seq === null || !path) { setDiff(null); return; }
+    if (!targetSid || seq === null || !path) { setDiff(null); return; }
     let alive = true;
-    call('diff', { session_id: sessionId, seq, path })
+    call('diff', { session_id: targetSid, seq, path })
       .then(d => { if (alive) setDiff(d); })
       .catch(() => { if (alive) setDiff(null); });
     return () => { alive = false; };
-  }, [sessionId, seq, path]);
+  }, [targetSid, seq, path]);
 
   return <div className="chg-diff-panel">
     <div className="chg-diff-toolbar">
@@ -278,6 +343,10 @@ const styles = `
 .chg-more:hover { background: var(--hover); color: var(--text); }
 .chg-chev { display: inline-block; transition: transform .14s ease; }
 .chg-chev.up { transform: rotate(180deg); }
+.chg-source { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 8px 5px 14px; border-bottom: 1px solid var(--border); background: var(--bg); font-size: 12px; color: var(--text-muted); }
+.chg-source-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; color: var(--text-secondary); }
+.chg-jump { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex: none; border: none; border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; }
+.chg-jump:hover { background: var(--hover); color: var(--accent, #458ff2); }
 
 .chg-diff-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }
 .chg-diff-toolbar { display: flex; align-items: center; gap: 6px; padding: 10px 12px 4px; }

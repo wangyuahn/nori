@@ -31,11 +31,19 @@ function useSelection() {
   }, []);
   return selection;
 }
+function userItemText(item) {
+  if (typeof item.content === "string") return item.content;
+  if (Array.isArray(item.content)) {
+    return item.content.filter((p) => p && p.type === "text").map((p) => p.text || "").join("\n");
+  }
+  return "";
+}
 function isUserItem(item) {
-  return item.role === "user" && !item.name && typeof item.content === "string" && !item.content.startsWith("[harness]");
+  const text = userItemText(item);
+  return item.role === "user" && !item.name && Boolean(text) && !text.startsWith("[harness]");
 }
 function alignTurns(contextItems, records) {
-  const texts = contextItems.filter(isUserItem).map((item) => item.content);
+  const texts = contextItems.filter(isUserItem).map(userItemText);
   const recTexts = records.map((r) => r.user_text || "");
   const n = texts.length;
   const m = recTexts.length;
@@ -65,15 +73,40 @@ var sessionStores = /* @__PURE__ */ new Map();
 function storeFor(host, sessionId) {
   let st = sessionStores.get(sessionId);
   if (!st) {
-    st = { aligned: [], listeners: /* @__PURE__ */ new Set(), inFlight: null, timer: 0, off: null };
+    st = { aligned: [], jaligned: [], listeners: /* @__PURE__ */ new Set(), inFlight: null, timer: 0, off: null };
     sessionStores.set(sessionId, st);
   }
   return st;
 }
+function journalWindows(entries) {
+  const out = [];
+  let cur = null;
+  for (const entry of entries || []) {
+    if (entry.kind === "user") {
+      if (cur) out.push(cur);
+      cur = { user_text: entry.text || "", start_ms: entry.at_ms || 0, end_ms: entry.at_ms || 0 };
+    } else if (entry.kind === "turn_finished" && cur) {
+      cur.end_ms = entry.at_ms || cur.end_ms;
+      out.push(cur);
+      cur = null;
+    }
+  }
+  if (cur) {
+    cur.end_ms = Date.now();
+    out.push(cur);
+  }
+  return out;
+}
 function refreshStore(host, sessionId, st) {
   if (st.inFlight) return st.inFlight;
-  st.inFlight = Promise.all([call("turns", { session_id: sessionId }), host.agent.readContext(sessionId)]).then(([tres, ctx]) => {
-    st.aligned = alignTurns(ctx.items || [], tres.turns || []);
+  st.inFlight = Promise.all([
+    call("turns", { session_id: sessionId }),
+    host.agent.readContext(sessionId),
+    host.agent.readJournal(sessionId).catch(() => [])
+  ]).then(([tres, ctx, journal]) => {
+    const items = ctx.items || [];
+    st.aligned = alignTurns(items, tres.turns || []);
+    st.jaligned = alignTurns(items, journalWindows(journal));
     st.listeners.forEach((fn) => fn());
   }).catch(() => {
   }).finally(() => {
@@ -81,29 +114,30 @@ function refreshStore(host, sessionId, st) {
   });
   return st.inFlight;
 }
-function useTurnRecord(host, sessionId, turn, live) {
+function useTurnInfo(host, sessionId, turn, live) {
   const [, bump] = useState(0);
   useEffect(() => {
     if (!sessionId || live) return;
-    const st = storeFor(host, sessionId);
+    const st2 = storeFor(host, sessionId);
     const notify = () => bump((v) => v + 1);
-    st.listeners.add(notify);
-    void refreshStore(host, sessionId, st);
-    if (!st.off) {
-      st.off = host.agent.subscribe((event) => {
-        if (event.session_id !== sessionId) return;
+    st2.listeners.add(notify);
+    void refreshStore(host, sessionId, st2);
+    if (!st2.off) {
+      st2.off = host.agent.subscribe((event) => {
+        if (event.type !== "turn_finished" && event.type !== "turn_failed" && event.session_id !== sessionId) return;
         if (event.type === "turn_finished" || event.type === "turn_failed" || event.type === "context_edited" || event.type === "stream_reset") {
-          window.clearTimeout(st.timer);
-          st.timer = window.setTimeout(() => void refreshStore(host, sessionId, st), 60);
+          window.clearTimeout(st2.timer);
+          st2.timer = window.setTimeout(() => void refreshStore(host, sessionId, st2), 60);
         }
       });
     }
     return () => {
-      st.listeners.delete(notify);
+      st2.listeners.delete(notify);
     };
   }, [host, sessionId, live]);
-  if (live || !sessionId) return void 0;
-  return storeFor(host, sessionId).aligned[turn];
+  if (live || !sessionId) return { rec: void 0, meta: void 0 };
+  const st = storeFor(host, sessionId);
+  return { rec: st.aligned[turn], meta: st.jaligned[turn] };
 }
 function DiffIcon({ size = 18 }) {
   return /* @__PURE__ */ react_default.createElement("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" }, /* @__PURE__ */ react_default.createElement("path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }), /* @__PURE__ */ react_default.createElement("path", { d: "M14 2v6h6" }), /* @__PURE__ */ react_default.createElement("path", { d: "M9 15h6" }), /* @__PURE__ */ react_default.createElement("path", { d: "M12 12v6" }));
@@ -111,57 +145,87 @@ function DiffIcon({ size = 18 }) {
 function PencilIcon() {
   return /* @__PURE__ */ react_default.createElement("svg", { width: "14", height: "14", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" }, /* @__PURE__ */ react_default.createElement("path", { d: "M12 20h9" }), /* @__PURE__ */ react_default.createElement("path", { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" }));
 }
-function ChangesCard({ rec, onPick }) {
+function ArrowIcon() {
+  return /* @__PURE__ */ react_default.createElement("svg", { width: "14", height: "14", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" }, /* @__PURE__ */ react_default.createElement("path", { d: "M5 12h14" }), /* @__PURE__ */ react_default.createElement("path", { d: "m12 5 7 7-7 7" }));
+}
+function ChangesCard({ rec, onPick, sourceTitle, onJump }) {
   const [expanded, setExpanded] = useState(false);
   if (!rec || !rec.count) return null;
   const files = expanded ? rec.files : rec.files.slice(0, 3);
   const rest = rec.count - 3;
   const totalLines = rec.total_added + rec.total_deleted;
   const addPct = totalLines ? rec.total_added / totalLines * 100 : 50;
-  return /* @__PURE__ */ react_default.createElement("div", { className: "chg-card" }, /* @__PURE__ */ react_default.createElement("div", { className: "chg-head" }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-title" }, /* @__PURE__ */ react_default.createElement(PencilIcon, null), rec.count, " \u4E2A\u6587\u4EF6\u5DF2\u4FEE\u6539"), /* @__PURE__ */ react_default.createElement("span", { className: "chg-stats" }, rec.total_added > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-add-num" }, "+", rec.total_added), rec.total_deleted > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-del-num" }, "-", rec.total_deleted), /* @__PURE__ */ react_default.createElement("span", { className: "chg-bar", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("i", { className: "add", style: { width: `${addPct}%` } }), /* @__PURE__ */ react_default.createElement("i", { className: "del", style: { width: `${100 - addPct}%` } })))), /* @__PURE__ */ react_default.createElement("div", { className: "chg-files" }, files.map((f) => /* @__PURE__ */ react_default.createElement("button", { type: "button", key: f.path, className: "chg-file", title: `\u67E5\u770B\u8FD9\u4E00\u8F6E ${f.path} \u7684 diff`, onClick: () => onPick(f.path) }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-label" }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-name" }, f.name), /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-dir" }, f.dir)), /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-nums" }, f.added > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-add-num" }, "+", f.added), f.deleted > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-del-num" }, "-", f.deleted))))), rest > 0 || expanded && rec.count > 3 ? /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "chg-more", onClick: () => setExpanded((v) => !v) }, expanded ? "\u6536\u8D77" : `\u8FD8\u6709 ${rest} \u4E2A\u6587\u4EF6`, " ", /* @__PURE__ */ react_default.createElement("span", { className: `chg-chev${expanded ? " up" : ""}` }, "\u2304")) : null);
+  return /* @__PURE__ */ react_default.createElement("div", { className: "chg-card" }, sourceTitle ? /* @__PURE__ */ react_default.createElement("div", { className: "chg-source" }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-source-name", title: sourceTitle }, "\u6765\u6E90\u6D3B\u52A8\uFF1A", sourceTitle), /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "chg-jump", title: `\u8DF3\u8F6C\u5230\u6D3B\u52A8\uFF1A${sourceTitle}`, "aria-label": `\u8DF3\u8F6C\u5230\u6D3B\u52A8\uFF1A${sourceTitle}`, onClick: () => onJump?.() }, /* @__PURE__ */ react_default.createElement(ArrowIcon, null))) : null, /* @__PURE__ */ react_default.createElement("div", { className: "chg-head" }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-title" }, /* @__PURE__ */ react_default.createElement(PencilIcon, null), rec.count, " \u4E2A\u6587\u4EF6\u5DF2\u4FEE\u6539"), /* @__PURE__ */ react_default.createElement("span", { className: "chg-stats" }, rec.total_added > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-add-num" }, "+", rec.total_added), rec.total_deleted > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-del-num" }, "-", rec.total_deleted), /* @__PURE__ */ react_default.createElement("span", { className: "chg-bar", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("i", { className: "add", style: { width: `${addPct}%` } }), /* @__PURE__ */ react_default.createElement("i", { className: "del", style: { width: `${100 - addPct}%` } })))), /* @__PURE__ */ react_default.createElement("div", { className: "chg-files" }, files.map((f) => /* @__PURE__ */ react_default.createElement("button", { type: "button", key: f.path, className: "chg-file", title: `\u67E5\u770B\u8FD9\u4E00\u8F6E ${f.path} \u7684 diff`, onClick: () => onPick(f.path) }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-label" }, /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-name" }, f.name), /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-dir" }, f.dir)), /* @__PURE__ */ react_default.createElement("span", { className: "chg-file-nums" }, f.added > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-add-num" }, "+", f.added), f.deleted > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "chg-del-num" }, "-", f.deleted))))), rest > 0 || expanded && rec.count > 3 ? /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "chg-more", onClick: () => setExpanded((v) => !v) }, expanded ? "\u6536\u8D77" : `\u8FD8\u6709 ${rest} \u4E2A\u6587\u4EF6`, " ", /* @__PURE__ */ react_default.createElement("span", { className: `chg-chev${expanded ? " up" : ""}` }, "\u2304")) : null);
 }
-function ChangesTurnFooter({ host, sessionId, turn, live }) {
-  const rec = useTurnRecord(host, sessionId, turn, live);
-  if (!rec || !rec.count) return null;
-  return /* @__PURE__ */ react_default.createElement(ChangesCard, { rec, onPick: (filePath) => {
-    selectFile(sessionId, rec.seq, filePath);
-    host.ui.openPanel("changes-diff");
-  } });
+function ChangesTurnFooter({ host, sessionId, turn, userText, live }) {
+  const { rec, meta } = useTurnInfo(host, sessionId, turn, live);
+  const ownSeq = rec ? rec.seq : null;
+  const [cards, setCards] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    if (!sessionId || live) {
+      setCards([]);
+      return void 0;
+    }
+    call("turn_cards", { session_id: sessionId, own_seq: ownSeq, turn, user_text: userText || "", meta: meta || null }).then((res) => {
+      if (alive) setCards(res.cards || []);
+    }).catch(() => {
+      if (alive) setCards([]);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, ownSeq, meta, turn, userText, live]);
+  if (!cards.length) return null;
+  return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, cards.map((card) => /* @__PURE__ */ react_default.createElement(
+    ChangesCard,
+    {
+      key: `${card.source_session_id}-${card.seq}`,
+      rec: card,
+      sourceTitle: card.source_title || null,
+      onJump: () => host.ui.openSession?.(card.source_session_id),
+      onPick: (filePath) => {
+        selectFile(card.source_session_id || sessionId, card.seq, filePath);
+        host.ui.openPanel("changes-diff");
+      }
+    }
+  )));
 }
 function DiffPanel({ host, sessionId }) {
   const sel = useSelection();
+  const targetSid = sel.sessionId && sel.seq !== null && sel.seq !== void 0 ? sel.sessionId : sessionId;
   const [turns, setTurns] = useState([]);
   const [seq, setSeq] = useState(null);
   const [path, setPath] = useState(null);
   const [diff, setDiff] = useState(null);
   const loadTurns = useCallback(async () => {
-    if (!sessionId) {
+    if (!targetSid) {
       setTurns([]);
       return;
     }
     try {
-      const res = await call("turns", { session_id: sessionId });
+      const res = await call("turns", { session_id: targetSid });
       setTurns((res.turns || []).filter((t) => t.count > 0));
     } catch {
     }
-  }, [sessionId]);
+  }, [targetSid]);
   useEffect(() => {
     setSeq(null);
     setPath(null);
     setDiff(null);
     void loadTurns();
-  }, [sessionId, loadTurns]);
+  }, [targetSid, loadTurns]);
   useEffect(() => {
-    if (!sessionId) return;
+    if (!targetSid) return;
     const off = host.agent.subscribe((event) => {
-      if (event.session_id === sessionId && (event.type === "turn_finished" || event.type === "turn_failed")) void loadTurns();
+      if (event.session_id === targetSid && (event.type === "turn_finished" || event.type === "turn_failed")) void loadTurns();
     });
     return () => off();
-  }, [host, sessionId, loadTurns]);
+  }, [host, targetSid, loadTurns]);
   useEffect(() => {
-    if (sel.sessionId === sessionId && sel.seq !== null && sel.seq !== void 0) setSeq(sel.seq);
-    if (sel.sessionId === sessionId && sel.path) setPath(sel.path);
-  }, [sel.sessionId, sel.seq, sel.path, sessionId]);
+    if (sel.sessionId === targetSid && sel.seq !== null && sel.seq !== void 0) setSeq(sel.seq);
+    if (sel.sessionId === targetSid && sel.path) setPath(sel.path);
+  }, [sel.sessionId, sel.seq, sel.path, targetSid]);
   const curTurn = turns.find((t) => t.seq === seq) || null;
   useEffect(() => {
     if (seq === null && turns.length > 0) setSeq(turns[0].seq);
@@ -170,12 +234,12 @@ function DiffPanel({ host, sessionId }) {
     if (curTurn && !curTurn.files.some((f) => f.path === path)) setPath(curTurn.files[0]?.path || null);
   }, [curTurn, path]);
   useEffect(() => {
-    if (!sessionId || seq === null || !path) {
+    if (!targetSid || seq === null || !path) {
       setDiff(null);
       return;
     }
     let alive = true;
-    call("diff", { session_id: sessionId, seq, path }).then((d) => {
+    call("diff", { session_id: targetSid, seq, path }).then((d) => {
       if (alive) setDiff(d);
     }).catch(() => {
       if (alive) setDiff(null);
@@ -183,7 +247,7 @@ function DiffPanel({ host, sessionId }) {
     return () => {
       alive = false;
     };
-  }, [sessionId, seq, path]);
+  }, [targetSid, seq, path]);
   return /* @__PURE__ */ react_default.createElement("div", { className: "chg-diff-panel" }, /* @__PURE__ */ react_default.createElement("div", { className: "chg-diff-toolbar" }, /* @__PURE__ */ react_default.createElement("select", { className: "chg-diff-select", value: seq ?? "", onChange: (e) => {
     setSeq(Number(e.target.value));
     setPath(null);
@@ -215,6 +279,10 @@ var styles = `
 .chg-more:hover { background: var(--hover); color: var(--text); }
 .chg-chev { display: inline-block; transition: transform .14s ease; }
 .chg-chev.up { transform: rotate(180deg); }
+.chg-source { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 8px 5px 14px; border-bottom: 1px solid var(--border); background: var(--bg); font-size: 12px; color: var(--text-muted); }
+.chg-source-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; color: var(--text-secondary); }
+.chg-jump { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex: none; border: none; border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; }
+.chg-jump:hover { background: var(--hover); color: var(--accent, #458ff2); }
 
 .chg-diff-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }
 .chg-diff-toolbar { display: flex; align-items: center; gap: 6px; padding: 10px 12px 4px; }
