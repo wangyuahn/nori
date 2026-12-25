@@ -1,34 +1,86 @@
-# Nori（Rust 重写版）
+# Nori
 
-新 Nori 的核心：一个回合循环、一份可以直接编辑的上下文文件、七个基础工具、可热加载的插件，以及一个带依赖解析的插件包管理器。活动就是会话，在右侧统一搜索和切换。插件管理并入设置浮窗，按「模型 / 外观 / 插件 / 工具与运行」分栏切换。
+插件优先（plugin-first）的编码 Agent 运行时。核心刻意保持很薄，真正的能力由插件提供；其中两个核心支柱是 **Manager 任务管家系统** 和 **可热加载、可依赖解析的插件系统**。
 
-这个目录是独立工程，不依赖也不改动旧的 `nori-code`。
+## Manager：管全局、派任务、盯交付的任务管家
 
-## 现在有什么
+`plugins/manager` 不只是另一个聊天身份，而是一层跑在普通 Task 活动之上的协调者。你只跟 Manager 说目标，它负责搞清楚要做什么、找到负责对应项目的活动、把活派下去、核对结果并维护跨任务的长期记忆。
 
-| 部分 | 位置 | 作用 |
+- **以活动为单位编排**：通过 `activities` 查找/列出已有活动、`projects` 查看目录、`create_activity` 新建活动、`dispatch` 把「目标 + 约束 + 验收条件」派给某个 Task 并等待它本轮的最终答复。优先复用负责该项目的已有活动，而不是每说一句话就重开一个新会话。
+- **严格的动手边界**：任何属于某个项目的更改，哪怕只改一个字符、一行配置，都必须委派给负责该项目的 Task 去做，Manager 绝不亲自改项目文件。Manager 自己动手只做：启动/运行/查看服务和进程（不改源文件）、只读查看与核对、项目目录之外的细小杂事（如临时目录、全局环境）。
+- **活动简介与跨任务记忆**：每次交付或状态变化后，Manager 用 `brief` 更新该活动的简介（目标、进展、阻塞、下一步），用户右键活动也能查看或修改。历史变长或长期任务完成时，`consolidate` 把多个仍在进行中的任务的 ID、偏好、决定和未决问题压缩成一份长期记忆替换旧轮次，而不是只记最新一件事。
+- **三档自主程度（低 / 中 / 高）**：低档位下用户明确要求的小事直接做、方向问题先问、每次输入最多委派一轮；中档位按明确目标自主跟进、方向分歧时询问；高档位在授权范围内连续派发、检查和纠偏直到验收。不可逆操作、超出授权或关键信息缺失时任何档位都会先问。Manager 可配置独立模型。
+- **内置提示词与触发规则引擎**：提示词规则直接内建在 Manager 里，并且**用户和 Manager 改的是同一份数据**：
+  - 数据存在用户目录 `~/.nori/plugin-data/manager/`（随 `NORI_HOME` 移动），不随插件源码更新而丢失：`prompts.json` 是结构化提示词（名称、内容、作用对象 `task`/`manager`/`all`/`none`/具体 profile id、优先级、开关），`rules.py` 是 Python 触发规则（默认规则：上下文占用达到 80% 时要求整理上下文）。
+  - 三种修改方式：「设置 → 扩展设置 → 提示词规则」的表单与代码编辑器、直接让 Manager 调 `prompt_rules` / `rules_code` 工具改、或用外部编辑器直接改文件。全部按文件修改时间热重载，立即生效；规则代码保存前先校验，写错不会覆盖正在生效的规则。
+  - Manager 声明了 `hooks_global: true`，规则钩子对 Task 和 Manager 会话都会触发（Manager 自己的委派计数只在 Manager 会话跑）。
+
+`rules.py` 写法（SDK 在 `plugins/manager/sdk.py`）：
+
+```python
+from sdk import *
+
+style = prompt('style', '回答用中文；代码里的注释用英文。')   # 常驻提示词，也可在表单里加
+testing = prompt('testing', '改完代码后运行相关测试，把结果贴出来。', to='none')
+
+@on('turn_started')
+def _(event, session):
+    if '测试' in event.text:
+        inject(testing, to='self')   # 也可按名称或 id 注入表单里的提示词
+```
+
+支持 `session_created`、`session_deleted`、`turn_started`、`before_model`、`model_responded`、`context_usage`、`before_tool`、`after_tool`、`context_edited`、`turn_finished`、`turn_failed` 共 11 种事件和 `@when_context(百分比)`；注入文本支持 `{used}`、`{window}`、`{percent}`、`{output}` 占位符。
+
+## 插件系统：能力都是插件给的，而且可以热插拔
+
+Nori 不把模型接入、MCP、搜索、渲染方式或管理策略写死在核心里，而是通过两层插件 API 开放出来：
+
+- **进程插件**（`stdio` JSON 协议，任何语言都能写，Rust 另有 `nori-plugin` crate 的 SDK）：可以注册工具、生命周期钩子、提示词片段、模型服务商（Provider）、聊天身份（Profile，如 Manager），也可以声明 `hooks_global` 把钩子挂到全部会话，或通过 `describe` 暴露自己的 `call(method, params)` 自定义接口。
+- **界面插件**（JS/React，`host.ui` / `host.agent`）：可以注册路由、设置页与输入框插槽、消息与工具渲染器、命令、中间件、右侧边栏面板（`registerPanel` / `openPanel`）、每回合底部的卡片（`registerTurnFooter`）、聊天气泡颜色（`registerBubbleColor`）等。插件 UI 可以直接通过 `POST /api/plugins/{id}/call` 调用同插件进程接口的自定义方法，前后端闭环都在插件内部完成。
+- **包管理与热加载**（`nori-pkg`）：支持远程 registry 和本地目录链接（`nori pkg link`）、依赖解析（装 `hello-ui` 会自动带上依赖的 `guard`）、安装/更新/移除、变更检测和单独启停。既能用命令行 `nori pkg ...`，也能在「设置 → 插件」里操作。核心默认纯文本输出，连 Markdown 渲染本身都是一个可随时停用换回纯文本的插件。
+
+### 仓库自带的插件
+
+| 插件 | 位置 | 作用 |
 | --- | --- | --- |
-| `nori-core` | `crates/nori-core` | 回合循环、上下文文件、工具、模型接口、插件与钩子、进程插件 |
-| `nori-plugin` | `crates/nori-plugin` | 用 Rust 写进程插件的 SDK |
-| `nori-pkg` | `crates/nori-pkg` | 插件包管理器：清单、源、依赖解析、安装/更新/移除、变更检测 |
-| `nori-bridge` | `crates/nori-bridge` | 本地 HTTP/SSE 接口，把 core 和包管理器接给 UI |
-| `nori-cli` | `crates/nori-cli` | `nori serve` 启动应用，`nori pkg` 在终端里管理插件 |
-| `nori-ui` | `apps/nori-ui` | 界面本体 |
-| 示例 | `examples/` | 两个示例插件和一个本地源 |
+| Manager | `plugins/manager` | 任务协调、委派边界、活动记忆、内置提示词与规则引擎（见上） |
+| 模型服务商 (`providers`) | `plugins/providers` | 多服务商与协议配置、拉取/手动添加模型、思考档位、按模型查询上下文窗口 |
+| MCP (`mcp`) | `plugins/mcp` | 连接本地 stdio MCP 服务，把每个工具独立注册到全局权限体系 |
+| Search (`search`) | `plugins/search` | 搜索公开资料，支持 Wikipedia 和自建 SearXNG |
+| 变更预览 (`changes`) | `plugins/changes` | 每轮工作结束后在该轮回复下方生成冻结的「N 个文件已修改 +增 -删」卡片，点文件在右侧边栏查看那一轮的逐行 diff；非 git 目录也支持基于改前快照的 `write`/`edit` 追踪 |
+| Markdown (`markdown`) | `plugins/markdown/package` | CommonMark、GFM 表格/任务列表/删除线/脚注、代码高亮、LaTeX 公式；禁原始 HTML，增量补丁 DOM 避免闪烁 |
 
-`plugins/` 下的 Manager、MCP、搜索、模型服务商、变更预览和 Markdown 可以独立链接和停用。除 Markdown 外需要 Python 3.11+。Manager 启用后默认进入管理员聊天，并内置提示词与触发规则引擎。通过系统提示词约定分工：任何项目内的更改无论多小都委派给负责该项目的活动，Manager 自己只做启动项目/服务等不改项目文件的操作和项目之外的细小杂事。右键活动可查看或修改简介。
+## 核心底座与其余能力
 
-## 运行
+这些都是运行 Agent 的基础设施，Nori 保持它们简单、可检查、可替换，不把它们当独门卖点：
+
+- **薄核心**（`nori-core`）：一个回合循环、一份可以直接读写的会话上下文文件（`transcript.json`，改完即生效）、七个基础工具（`docs/tools.md`）、OpenAI 兼容模型客户端。会话的工具默认在启动目录（`--workspace`）下运行。
+- **上下文用量透明**：底层会话提供 `context_usage` 事件、journal 记录和 `GET /api/sessions/{id}/context/usage`（`host.agent.readContextUsage`），按系统提示词、工具定义、用户消息、系统提醒、模型回复、工具结果六类给出约等于（四舍五入到 k）的 token 占用；输入框的 `上下文 X%` 按钮点开明细面板，可压缩上下文或查看上下文文件详情，Manager 和 Task 完全一致。
+- **工程结构与运行形态**：`nori-bridge` 提供本地 HTTP/SSE 接口；`nori-ui` 是 Web 界面（会话即右侧可搜索的活动，刷新页面保留当前会话，新建活动可选项目目录）；`nori-desktop` 用 Tauri 系统 WebView 打包同一套服务，不带系统标题栏，与 `nori serve` 共用 `~/.nori` 数据目录。另有 CLI `nori serve` 与 `nori pkg`。
+
+| 目录 | 作用 |
+| --- | --- |
+| `crates/nori-core` | 回合循环、上下文文件、工具、模型接口、插件与钩子、进程插件宿主 |
+| `crates/nori-plugin` | 用 Rust 编写进程插件的 SDK |
+| `crates/nori-pkg` | 插件包管理器：清单、源、依赖解析、安装/更新/移除、变更检测 |
+| `crates/nori-bridge` | 本地 HTTP/SSE 接口，把 core 和包管理器接给 UI 与外部插件 |
+| `crates/nori-cli` | `nori serve` 启动服务、`nori pkg` 在终端管理插件 |
+| `apps/nori-ui` / `apps/nori-desktop` | Web 界面 / Tauri 桌面版 |
+| `plugins/`、`examples/` | 自带插件与示例插件、本地 registry 示例 |
+
+## 运行（开发版）
 
 ```sh
 cargo build -p nori-cli
 cd apps/nori-ui && npm install && npm run build && cd ../..
 
-# 可选，按需链接。使用自定义 NORI_HOME 时，链接和启动须使用同一目录。
+# 按需链接插件。使用自定义 NORI_HOME 时，链接和启动须用同一个 NORI_HOME。
 ./target/debug/nori pkg link ./plugins/manager
 ./target/debug/nori pkg link ./plugins/providers
 ./target/debug/nori pkg link ./plugins/search
 ./target/debug/nori pkg link ./plugins/mcp
+./target/debug/nori pkg link ./plugins/changes
+./target/debug/nori pkg link ./plugins/markdown/package
 
 NORI_API_BASE=https://api.example.com/v1 \
 NORI_API_KEY=... \
@@ -36,29 +88,28 @@ NORI_MODEL=... \
 ./target/debug/nori serve --static apps/nori-ui/dist
 ```
 
-打开 http://127.0.0.1:8787 。数据放在 `~/.nori`（用 `NORI_HOME` 改），会话的工具在启动时的目录里运行（`--workspace`）。
+打开 http://127.0.0.1:8787 。数据默认放在 `~/.nori`（`NORI_HOME` 可改）。除纯前端的 Markdown 插件外，Python 进程插件需要系统有 Python 3.11+。
 
-启用 `providers` 后，也可以不设 `NORI_API_BASE`、`NORI_API_KEY`、`NORI_MODEL`，直接启动 `./target/debug/nori serve --static apps/nori-ui/dist`，在「设置 → 模型服务商」中添加服务商、拉取或手动添加模型。随后在「默认模型」选择 Task 和 Manager 模型。Manager 聊天框与设置双向同步，普通活动里的选择仅限该活动，工具权限和自主程度仍是全局的。详见[插件配置与全局 API](docs/runtime.md)。
+启用 `providers` 后可以不设 `NORI_API_BASE` / `NORI_API_KEY` / `NORI_MODEL` 环境变量，直接在「设置 → 模型服务商」里添加服务商并拉取模型，再到「默认模型」分别为 Task 和 Manager 选模型。详见 [插件配置与全局 API](docs/runtime.md)。
 
-核心默认以纯文本显示回复。可选的 Markdown 插件可在「插件 → 安装」里链接 `plugins/markdown/package` 的绝对路径，或在项目根目录运行。它支持 CommonMark、GitHub 的表格、任务列表、删除线、自动链接和脚注、代码高亮，以及 LaTeX 公式（`$…$`、`$$…$$`、`\[…\]`、`\(…\)`、`\begin{…}` 和单独成行的 `[…]`）。模型输出不可信，所以不开原始 HTML，图片显示为链接、点击后才加载：
+修改 Markdown 插件源码后重新打包：
 
 ```sh
-./target/debug/nori pkg link ./plugins/markdown/package
+npm --prefix plugins/markdown ci
+npm --prefix plugins/markdown run build
 ```
 
-修改插件源码后，先安装上面的 UI 构建依赖，再运行 `npm --prefix plugins/markdown ci` 和 `npm --prefix plugins/markdown run build`（后者会先把 KaTeX 的字体内联进样式）。停用插件即可切回纯文本。
-
-试示例插件：
+试示例插件与依赖解析：
 
 ```sh
 node examples/registry/build.mjs
 nori pkg registry add examples examples/registry
-nori pkg install hello-ui        # 会把依赖 guard 一起装上
+nori pkg install hello-ui
 ```
 
-## 桌面版
+## 桌面版与发布
 
-`apps/nori-desktop` 把同一个本地服务放进系统自带的 WebView（Tauri），不额外带一份浏览器内核，体积和内存占用都远小于 Electron。推送 `v*` 标签，或在 Actions 页面手动运行 `release` 工作流，会在 GitHub 的 x86_64 与 ARM64 runner 上各自构建：
+推送 `v*` 标签（或在 Actions 手动运行 `release` 工作流）会触发 `.github/workflows/release.yml` 在各平台原生 runner 上构建并汇总成一个 GitHub Release；发布说明取 `docs/releases/<标签>.md`（英文）。
 
 | 平台 | 产物 |
 | --- | --- |
@@ -66,55 +117,14 @@ nori pkg install hello-ui        # 会把依赖 guard 一起装上
 | macOS | dmg（Apple Silicon、Intel） |
 | Windows | NSIS 安装包 exe、MSI（x86_64、ARM64） |
 
-标签触发时，所有产物会汇总成一个发布。发布说明取自 `docs/releases/<标签>.md`，没有这个文件时由 GitHub 自动生成。安装包未签名：macOS 首次打开要右键「打开」，Windows 会弹出 SmartScreen 提示。
+安装包未签名：macOS 首次打开需右键「打开」，Windows 会有 SmartScreen 提示。Python 插件仍需系统 Python 3.11+。桌面窗口没有工作目录，工具默认在用户主目录运行，可用 `NORI_WORKSPACE` 指定。
 
-桌面窗口不带系统标题栏：最小化、最大化和关闭按钮在应用顶栏的右侧，拖动顶栏的空白处可以移动窗口。新建活动时点击顶栏的目录可以选择项目目录（桌面版打开系统的文件夹选择框，浏览器里弹出目录浏览窗口，路径栏里也可以直接输入绝对路径）。桌面版与 `nori serve` 共用数据目录（`~/.nori` 或 `NORI_HOME`）。窗口没有工作目录，所以会话的工具默认在用户主目录里运行，可用 `NORI_WORKSPACE` 指定。Python 插件仍需系统里有 Python 3.11+。
-
-本地构建需要 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)：先在 `apps/nori-ui` 里运行 `npm ci && npm run build`，再在 `apps/nori-desktop` 里运行 `npx @tauri-apps/cli@2 build`。
-
-## 提示词规则（内置在 Manager）
-
-提示词规则已并入 `manager` 插件，不再单独链接 `plugins/prompts`（仓库里保留该目录仅作历史参考）。规则数据存在用户数据目录 `~/.nori/plugin-data/manager/` 下（用 `NORI_HOME` 时随之移动），不跟插件源码走，重装/更新插件不会丢：
-
-- `prompts.json`：结构化提示词（名称、内容、作用对象 `task`/`manager`/`all`/`none`/profile id、优先级、启用开关）。
-- `rules.py`：Python 触发规则，默认是上下文占用达到 80% 时要求模型整理上下文。
-
-规则钩子对 Task 和 Manager 会话都会触发（Manager 在 `describe` 里声明了通用的 `hooks_global: true`）：提示词的 `to` 字段决定它进哪类会话的系统提示词（`task` 普通活动、`manager` Manager、`all` 全部、`none` 不常驻只被 `inject`），Manager 自身的委派计数和 consolidate 提醒仍只在 Manager 会话执行。
-
-三种方式改的是**同一份数据**，保存后立即热生效（按文件修改时间自动重载；外部直接编辑文件也会在下一次事件时生效）：
-
-1. 用户在「设置 → 扩展设置 → 提示词规则」里用表单增删改提示词，或在「规则代码」页直接编辑 `rules.py`（保存前校验，写错不会覆盖，代码加载失败时保留上一份有效规则并报错显示）。
-2. 让 Manager 用 `prompt_rules` 工具（`list`/`save`/`remove`）和 `rules_code` 工具（`read`/`write`/`reset`）直接读写。
-3. 用编辑器直接改 `~/.nori/plugin-data/manager/` 里的文件。
-
-`rules.py` 写法（SDK 在 `plugins/manager/sdk.py`）：
-
-```python
-from sdk import *
-
-style = prompt('style', '回答用中文；代码里的注释用英文。')      # 常驻提示词（也可直接在表单里加）
-
-testing = prompt('testing', '改完代码后运行相关测试，把结果贴出来。', to='none')
-
-@on('turn_started')
-def _(event, session):
-    if '测试' in event.text:
-        inject(testing, to='self')                              # 只注入当前会话；也能传表单提示词的名称或 id
-```
-
-事件有 `session_created`、`session_deleted`、`turn_started`、`before_model`、`model_responded`、`context_usage`、`before_tool`、`after_tool`、`context_edited`、`turn_finished`、`turn_failed` 11 种；另有 `@when_context(80)`。注入文本支持 `{used}`、`{window}`、`{percent}`、`{output}` 占位符。
-
-输入框工具栏显示当前会话的上下文占用；80% 变黄，95% 变红。点击弹出上下文明细面板（6 类 token 估算、占窗口比例、压缩上下文、查看详情），分类数据来自底层会话接口 `GET /api/sessions/{id}/context/usage`（`host.agent.readContextUsage`），新会话也能直接查看，对所有身份一视同仁。
-
-## 变更预览
-
-链接并启用 `changes` 插件后：
+本地构建桌面版需先安装 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)，再执行：
 
 ```sh
-./target/debug/nori pkg link ./plugins/changes
+cd apps/nori-ui && npm ci && npm run build && cd ../..
+cd apps/nori-desktop && npx @tauri-apps/cli@2 build
 ```
-
-每一轮 agent 工作结束后，**该轮内容下方**（消息流里、随对话滚动）会出现这一轮自己的「N 个文件已修改 +增 -删」卡片（超过 3 个文件可展开）。每张卡片统计的是**那一轮**以改动前内容为基线的文件变化（`write`/`edit` 改前快照 + git 脏文件快照，非 git 目录也支持 `write`/`edit`），并在回合结束时冻结——后面几轮再改同一个文件也不会改变历史卡片的数字。点击某一轮卡片里的文件，会在右侧边栏打开**那一轮**的逐行 diff（和活动侧边栏同一位置与过渡），侧边栏顶部可切换回合或文件。
 
 ## 验证
 
@@ -129,9 +139,9 @@ npm --prefix plugins/markdown test
 
 ## 文档
 
-- [核心 API](docs/core-api.md)：Rust 侧的接口和所有可以替换的地方
-- [上下文](docs/context.md)：上下文文件的格式、编辑何时生效、日志和恢复
-- [错误处理](docs/errors.md)：每一层的失败怎么恢复、怎么报告
+- [插件 API](docs/plugin-api.md)：界面插件、进程插件协议、自定义 RPC、插槽与 `plugin.toml`
+- [核心 API](docs/core-api.md)：Rust 侧接口与可替换点
+- [上下文](docs/context.md)：上下文文件格式、编辑生效时机、日志与恢复
+- [错误处理](docs/errors.md)：各层失败的恢复与报告
 - [工具](docs/tools.md)：七个内置工具
-- [插件 API](docs/plugin-api.md)：界面插件、进程插件协议、`plugin.toml`
-- [包管理器](docs/packages.md)：源、依赖、命令行、应用内接口、热加载
+- [包管理器](docs/packages.md)：源、依赖、命令行与应用内接口

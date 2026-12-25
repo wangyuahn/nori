@@ -1,6 +1,6 @@
 [package]
 name = "nori-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Nori as a desktop application: the local server in a window of the system's own web view."
 edition = "2021"
 license = "MIT"
