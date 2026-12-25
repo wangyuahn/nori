@@ -1,7 +1,5 @@
 [workspace]
 members = ["crates/nori-core", "crates/nori-bridge", "crates/nori-cli", "crates/nori-pkg", "crates/nori-plugin"]
-# The desktop app is its own workspace: it needs a system web view to build.
-exclude = ["apps/nori-desktop"]
 resolver = "3"
 
 [workspace.package]

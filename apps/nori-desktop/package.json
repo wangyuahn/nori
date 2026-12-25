@@ -1,0 +1,16 @@
+{
+  "name": "nori-desktop",
+  "version": "0.3.0",
+  "private": true,
+  "author": "Nori contributors <wangyuahn@users.noreply.github.com>",
+  "description": "Nori desktop app: Electron window around the bundled nori server.",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  }
+}

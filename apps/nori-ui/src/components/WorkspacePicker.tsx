@@ -1,10 +1,7 @@
 import { useState } from 'react';
 import { Folder } from 'lucide-react';
 import { DirectoryChooser } from './DirectoryChooser';
-
-interface DialogApi {
-  open(options: { directory: boolean; defaultPath?: string; title?: string }): Promise<string | null>;
-}
+import { getDesktopBridge } from '../desktop';
 
 /**
  * The directory a new activity starts in. In the desktop app the system's own folder chooser opens.
@@ -20,7 +17,7 @@ export function WorkspacePicker({ value, fallback, label, onChange }: {
   const current = value ?? fallback;
 
   const pick = async () => {
-    const dialog = (globalThis as { __TAURI__?: { dialog?: DialogApi } }).__TAURI__?.dialog;
+    const dialog = getDesktopBridge()?.dialog;
     if (dialog) {
       const chosen = await dialog.open({ directory: true, defaultPath: current, title: '选择项目目录' });
       if (chosen) onChange(chosen);

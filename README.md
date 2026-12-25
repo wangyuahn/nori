@@ -73,7 +73,7 @@ Nori 不把对话上下文藏在内存对象或数据库黑盒里。发给模型
 
 - **薄核心**（`nori-core`）：一个回合循环、上面说的上下文文件机制、七个基础工具（`docs/tools.md`）、OpenAI 兼容模型客户端。会话的工具默认在启动目录（`--workspace`）下运行。
 - **上下文用量透明**：底层会话提供 `context_usage` 事件、journal 记录和 `GET /api/sessions/{id}/context/usage`（`host.agent.readContextUsage`），按系统提示词、工具定义、用户消息、系统提醒、模型回复、工具结果六类给出约等于（四舍五入到 k）的 token 占用；输入框的 `上下文 X%` 按钮点开明细面板，可压缩上下文或查看上下文文件详情，Manager 和 Task 完全一致。
-- **工程结构与运行形态**：`nori-bridge` 提供本地 HTTP/SSE 接口；`nori-ui` 是 Web 界面（会话即右侧可搜索的活动，刷新页面保留当前会话，新建活动可选项目目录）；`nori-desktop` 用 Tauri 系统 WebView 打包同一套服务，不带系统标题栏，与 `nori serve` 共用 `~/.nori` 数据目录。另有 CLI `nori serve` 与 `nori pkg`。
+- **工程结构与运行形态**：`nori-bridge` 提供本地 HTTP/SSE 接口；`nori-ui` 是 Web 界面（会话即右侧可搜索的活动，刷新页面保留当前会话，新建活动可选项目目录）；`nori-desktop` 是 Electron 桌面版（自带 Chromium 内核，不依赖系统浏览器或 WebKitGTK），内嵌编译好的 `nori` 后端随包分发，窗口无边框自绘控制按钮，与 `nori serve` 共用 `~/.nori` 数据目录。另有 CLI `nori serve` 与 `nori pkg`。
 
 | 目录 | 作用 |
 | --- | --- |
@@ -82,7 +82,7 @@ Nori 不把对话上下文藏在内存对象或数据库黑盒里。发给模型
 | `crates/nori-pkg` | 插件包管理器：清单、源、依赖解析、安装/更新/移除、变更检测 |
 | `crates/nori-bridge` | 本地 HTTP/SSE 接口，把 core 和包管理器接给 UI 与外部插件 |
 | `crates/nori-cli` | `nori serve` 启动服务、`nori pkg` 在终端管理插件 |
-| `apps/nori-ui` / `apps/nori-desktop` | Web 界面 / Tauri 桌面版 |
+| `apps/nori-ui` / `apps/nori-desktop` | Web 界面 / Electron 桌面版 |
 | `plugins/`、`examples/` | 自带插件与示例插件、本地 registry 示例 |
 
 ## 运行（开发版）
@@ -136,12 +136,21 @@ nori pkg install hello-ui
 
 安装包未签名：macOS 首次打开需右键「打开」，Windows 会有 SmartScreen 提示。Python 插件仍需系统 Python 3.11+。桌面窗口没有工作目录，工具默认在用户主目录运行，可用 `NORI_WORKSPACE` 指定。
 
-本地构建桌面版需先安装 Tauri 的[系统依赖](https://v2.tauri.app/start/prerequisites/)，再执行：
+本地构建桌面版（不需要系统 WebKitGTK 开发库，只需要 Rust 工具链和 Node.js）：
 
 ```sh
 cd apps/nori-ui && npm ci && npm run build && cd ../..
-cd apps/nori-desktop && npx @tauri-apps/cli@2 build
+cargo build --release -p nori-cli
+
+# 把后端二进制放到桌面版打包资源目录（Windows 复制 target/release/nori.exe 到 server/nori.exe）
+mkdir -p apps/nori-desktop/server
+cp target/release/nori apps/nori-desktop/server/nori
+
+cd apps/nori-desktop && npm ci
+npx electron-builder --linux    # macOS 用 --mac，Windows 用 --win
 ```
+
+本地调试也可以在 `cargo build -p nori-cli` 和前端构建后直接运行 `cd apps/nori-desktop && npm start`（默认找 `../../target/debug/nori` 和 `../nori-ui/dist`）。产物输出在 `apps/nori-desktop/release/`。
 
 ## 验证
 

@@ -412,10 +412,10 @@ export function NoriApp() {
           ? <WorkspacePicker value={current.workspace} fallback={health?.workspace} label="指导项目" onChange={path => void changeSessionWorkspace(path)}/>
           : home && !current
             ? <WorkspacePicker value={pendingWorkspace} fallback={health?.workspace} onChange={chooseWorkspace}/>
-            : <span className="directory" title={workspace} data-tauri-drag-region><Folder size={16}/><span className="ellipsis" data-tauri-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>)}
-        {(!current?.profile || !home) && <strong className="ellipsis" title={title} data-tauri-drag-region>{title}</strong>}
+            : <span className="directory" title={workspace} data-drag-region><Folder size={16}/><span className="ellipsis" data-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>)}
+        {(!current?.profile || !home) && <strong className="ellipsis" title={title} data-drag-region>{title}</strong>}
         {/* Where the desktop window is dragged from. Only empty space carries it, so no button sits inside. */}
-        <div className="top-bar-drag" data-tauri-drag-region/>
+        <div className="top-bar-drag" data-drag-region/>
         <div className="top-bar-actions">
           {host.routes.filter(item=>item.pluginId!=='core').map(item=>nav(item.id))}
           {renderSlot('navigation')}

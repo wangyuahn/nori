@@ -1,21 +1,6 @@
 import { useState } from 'react';
 import { Minus, Square, X } from 'lucide-react';
-
-/** The desktop window as the page sees it once Tauri has injected its API. */
-interface DesktopWindow {
-  minimize(): Promise<void>;
-  toggleMaximize(): Promise<void>;
-  close(): Promise<void>;
-}
-
-interface TauriGlobal {
-  window?: { getCurrentWindow?: () => DesktopWindow };
-}
-
-function desktopWindow(): DesktopWindow | null {
-  const tauri = (globalThis as { __TAURI__?: TauriGlobal }).__TAURI__;
-  return tauri?.window?.getCurrentWindow?.() ?? null;
-}
+import { getDesktopBridge } from '../desktop';
 
 /**
  * The window's own controls, at the right end of the top bar. The desktop app has no system title
@@ -23,7 +8,7 @@ function desktopWindow(): DesktopWindow | null {
  * window of its own here and shows nothing.
  */
 export function WindowControls() {
-  const [appWindow] = useState(desktopWindow);
+  const [appWindow] = useState(() => getDesktopBridge()?.window);
   if (!appWindow) return null;
   return <div className="window-controls">
     <button type="button" aria-label="最小化" title="最小化" onClick={() => void appWindow.minimize()}><Minus size={15}/></button>
