@@ -1,6 +1,6 @@
 [package]
 name = "nori-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Nori as a desktop application: the local server in a window of the system's own web view."
 edition = "2021"
 license = "MIT"
@@ -25,3 +25,6 @@ tokio = { version = "1", features = ["net", "rt-multi-thread"] }
 url = "2"
 nori-bridge = { path = "../../crates/nori-bridge" }
 nori-core = { path = "../../crates/nori-core" }
+
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_40"] }

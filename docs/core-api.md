@@ -230,11 +230,14 @@ ContextItem::note_named("round_summary", "给模型的提示")   // 同上，另
 agent.list_sessions().await?;                    // 新的在前
 agent.get_session(&id).await?;                   // Option<Session>；停在半路的回合会被标成失败
 agent.rename_session(&id, "新标题").await?;        // 空标题是 Invalid
+agent.set_session_workspace(&id, "/path/dir").await?; // 目录须存在；运行中也可改，下一轮模型调用起生效
 agent.delete_session(&id).await?;                // 回合进行中时是 Busy
 agent.fail_session(&id, "原因").await?;           // 回合之外把会话标成失败
 ```
 
 删除会把会话目录整个去掉：上下文文件、状态和日志。`ContextStore` 和 `SessionStore` 各有一个 `delete`。
+
+回合运行期间会在会话目录持有 `.turn.lock` 排他文件锁（Unix `flock`，进程退出自动释放）。多个 `nori serve` / 桌面版进程共用同一数据目录时不会同时跑同一会话；`get_session` 只有拿到这把锁（确认没有别的进程正在跑）才会把残留的 `Running` 标成失败。
 
 ## 错误
 

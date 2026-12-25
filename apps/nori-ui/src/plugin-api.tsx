@@ -135,6 +135,7 @@ export interface AgentApi {
   setSessionModel(id: string, selection: ModelSelection | null): Promise<Session>;
   renameSession(sessionId: string, title: string): Promise<Session>;
   updateSummary(sessionId: string, summary: string, previous?: string): Promise<Session>;
+  updateWorkspace(sessionId: string, workspace: string): Promise<Session>;
   /** Removes the session and everything it holds. Fails while a turn is running in it. */
   deleteSession(sessionId: string): Promise<void>;
   /** Start a turn. Events arrive through `subscribe`. */

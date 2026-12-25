@@ -79,6 +79,7 @@ export class PluginHost {
       setSessionModel: (id, selection) => client.setSessionModel(id, selection),
       renameSession: (id, title) => client.renameSession(id, title),
       updateSummary: (id, summary, previous) => client.updateSummary(id, summary, previous),
+      updateWorkspace: (id, workspace) => client.updateWorkspace(id, workspace),
       deleteSession: id => client.deleteSession(id),
       sendMessage: (sessionId, text, attachments) => attachments?.length ? client.sendMessage(sessionId,text,attachments) : this.#send({ sessionId, text }),
       uploadAttachment:(id,file)=>client.uploadAttachment(id,file),

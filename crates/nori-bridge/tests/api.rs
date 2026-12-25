@@ -140,6 +140,49 @@ async fn a_session_can_be_renamed_and_removed() {
 }
 
 #[tokio::test]
+async fn a_sessions_workspace_can_be_updated() {
+    let (dir, state) = state().await;
+    let (_, created) = call(
+        &state,
+        "POST",
+        "/api/sessions",
+        Some(json!({"title": "workspace"})),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/sessions/{id}");
+
+    let next = dir.path().join("project-a");
+    std::fs::create_dir_all(&next).unwrap();
+
+    let (status, updated) = call(
+        &state,
+        "PATCH",
+        &path,
+        Some(json!({"workspace": next})),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["workspace"], json!(next.to_string_lossy()));
+
+    let (status, fetched) = call(&state, "GET", &path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(fetched["workspace"], json!(next.to_string_lossy()));
+
+    let (status, body) = call(
+        &state,
+        "PATCH",
+        &path,
+        Some(json!({"workspace": dir.path().join("missing")})),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, _) = call(&state, "PATCH", &path, Some(json!({}))).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
 async fn items_can_be_inserted_into_a_context_and_the_prompt_sections_are_listed() {
     let (_dir, state) = state().await;
     let (_, created) = call(

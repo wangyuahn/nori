@@ -57,7 +57,7 @@
 .dir-entry:hover { background: var(--hover); }
 .dir-empty { padding: 12px; font-size: 13px; color: var(--text-muted); }
 .dir-actions { display: flex; justify-content: flex-end; gap: 8px; }
-dialog::backdrop { background: #0c161f50; backdrop-filter: blur(3px); }
+dialog::backdrop { background: #0c161f50; }
 dialog[open]::backdrop { animation: backdrop-in .14s ease-out; }
 dialog[open].closing::backdrop { animation: backdrop-out .12s ease-in forwards; }
 @keyframes dialog-in { from { opacity: 0; transform: translateY(12px) scale(.985); } }

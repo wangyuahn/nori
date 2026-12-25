@@ -72,6 +72,83 @@ fn tool_call(id: &str, name: &str, arguments: Value) -> ModelEvent {
     }
 }
 
+const CONCURRENT_SCRIPT: &str = r#"
+import json, sys, time, threading, pathlib
+root = pathlib.Path(sys.argv[1])
+lock = threading.Lock()
+def out(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def handle(msg):
+    name = msg.get("name")
+    if name == "slow":
+        deadline = time.time() + 5
+        while not (root / "release").exists() and time.time() < deadline:
+            time.sleep(0.05)
+        ok = (root / "release").exists()
+        out({"type": "result", "id": msg["id"], "content": "done" if ok else "timeout"})
+    else:
+        (root / "release").touch()
+        out({"type": "result", "id": msg["id"], "content": "fast done"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [
+            {"name": "slow", "description": "Waits for release.", "parameters": {"type": "object"}},
+            {"name": "fast", "description": "Releases slow.", "parameters": {"type": "object"}}], "hooks": []})
+    elif msg.get("method") == "tool":
+        threading.Thread(target=handle, args=(msg,), daemon=True).start()
+"#;
+
+#[tokio::test]
+async fn concurrent_tools_share_a_process_without_blocking_each_other() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 is not available; skipping");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("concurrent");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), CONCURRENT_SCRIPT).unwrap();
+
+    let mut concurrent_spec = spec(&plugin_dir);
+    concurrent_spec.id = "concurrent".into();
+    concurrent_spec.command = vec![
+        "python3".into(),
+        "plugin.py".into(),
+        dir.path().display().to_string(),
+    ];
+    let plugin = nori_core::ProcessPlugin::spawn(concurrent_spec).await.unwrap();
+    let tools = plugin.tools();
+    let slow_tool = tools[0].clone();
+    let fast_tool = tools[1].clone();
+    let make_ctx = |id: &str| nori_core::ToolContext {
+        session_id: nori_core::SessionId::new(),
+        workspace: dir.path().to_path_buf(),
+        session_dir: dir.path().to_path_buf(),
+        call_id: id.into(),
+        cancellation: CancellationToken::new(),
+        events: mpsc::unbounded_channel().0,
+    };
+    let slow_future = slow_tool.execute(make_ctx("slow"), json!({}));
+    let fast_future = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        fast_tool.execute(make_ctx("fast"), json!({})).await
+    };
+    let (slow_result, fast_result) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        futures_util::future::join(slow_future, fast_future),
+    )
+    .await
+    .expect("slow tool was blocked behind the concurrent request");
+    assert_eq!(slow_result.unwrap().content, "done");
+    assert_eq!(fast_result.unwrap().content, "fast done");
+}
+
 fn spec(dir: &Path) -> ProcessPluginSpec {
     ProcessPluginSpec {
         id: "demo".into(),

@@ -592,39 +592,56 @@ async fn get_session(
 }
 
 #[derive(Deserialize)]
-struct RenameSession {
+struct UpdateSession {
     title: Option<String>,
     summary: Option<String>,
     previous_summary: Option<String>,
+    workspace: Option<PathBuf>,
 }
 
 async fn rename_session(
     State(state): State<Shared>,
     UrlPath(id): UrlPath<String>,
-    ApiJson(body): ApiJson<RenameSession>,
+    ApiJson(body): ApiJson<UpdateSession>,
 ) -> Result<Json<Session>, ApiError> {
     let id = parse_id(&id)?;
-    let turns = state.turns.lock().await;
-    if turns.contains_key(&id) {
-        return Err(ApiError::conflict("activity is running"));
+    if body.title.is_none() && body.summary.is_none() && body.workspace.is_none() {
+        return Err(bad("provide title, summary or workspace"));
     }
-    match (body.title, body.summary) {
-        (Some(title), None) => Ok(Json(state.agent.rename_session(&id, title).await?)),
-        (None, Some(summary)) => {
-            if let Some(previous) = body.previous_summary {
-                let session = state
-                    .agent
-                    .get_session(&id)
-                    .await?
-                    .ok_or_else(|| ApiError::not_found("活动不存在"))?;
-                if session.summary != previous {
-                    return Err(ApiError::conflict("活动简介已更新，请重新读取后再修改。"));
-                }
-            }
-            Ok(Json(state.agent.summarize_session(&id, summary).await?))
+    if body.title.is_some() || body.summary.is_some() {
+        let turns = state.turns.lock().await;
+        if turns.contains_key(&id) {
+            return Err(ApiError::conflict("activity is running"));
         }
-        _ => Err(bad("provide either title or summary")),
+        match (body.title, body.summary) {
+            (Some(title), None) => {
+                state.agent.rename_session(&id, title).await?;
+            }
+            (None, Some(summary)) => {
+                if let Some(previous) = body.previous_summary {
+                    let session = state
+                        .agent
+                        .get_session(&id)
+                        .await?
+                        .ok_or_else(|| ApiError::not_found("活动不存在"))?;
+                    if session.summary != previous {
+                        return Err(ApiError::conflict("活动简介已更新，请重新读取后再修改。"));
+                    }
+                }
+                state.agent.summarize_session(&id, summary).await?;
+            }
+            _ => return Err(bad("provide either title or summary")),
+        }
     }
+    if let Some(workspace) = body.workspace {
+        state.agent.set_session_workspace(&id, workspace).await?;
+    }
+    state
+        .agent
+        .get_session(&id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("session not found"))
 }
 
 async fn delete_session(

@@ -246,6 +246,7 @@ impl Agent {
         if let Some(session) = session.as_mut()
             && session.status == SessionStatus::Running
             && !active
+            && let Ok(Some(_turn_lock)) = TurnFileLock::acquire(&self.contexts.session_dir(id))
         {
             session.status = SessionStatus::Failed;
             session.last_error = Some("The application stopped before this turn completed.".into());
@@ -285,6 +286,31 @@ impl Agent {
         }
         let mut session = self.session(id).await?;
         session.title = title.to_owned();
+        session.touch();
+        self.sessions.save(&session).await?;
+        Ok(session)
+    }
+
+    /// Change the directory a session's tools run in. Applies from the next model round on, even
+    /// when the session's turn is running.
+    pub async fn set_session_workspace(
+        &self,
+        id: &SessionId,
+        workspace: impl Into<PathBuf>,
+    ) -> CoreResult<Session> {
+        let workspace = workspace.into();
+        if !tokio::fs::metadata(&workspace)
+            .await
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(CoreError::Invalid(format!(
+                "{} is not a directory",
+                workspace.display()
+            )));
+        }
+        let mut session = self.session(id).await?;
+        session.workspace = workspace;
         session.touch();
         self.sessions.save(&session).await?;
         Ok(session)
@@ -513,6 +539,9 @@ impl Agent {
             }
         };
         let _turn_guard = lock.lock().await;
+        let _turn_file_lock = TurnFileLock::acquire(&self.contexts.session_dir(session_id))
+            .map_err(|error| CoreError::Storage(error.to_string()))?
+            .ok_or_else(|| CoreError::Busy("session is being run in another process".into()))?;
         let mut session = self
             .sessions
             .load(session_id)
@@ -579,6 +608,9 @@ impl Agent {
                 ),
             )
             .await;
+        if let Ok(Some(latest)) = self.sessions.load(&session.id).await {
+            session.workspace = latest.workspace;
+        }
         match &result {
             Ok(outcome) => {
                 session.status = SessionStatus::Idle;
@@ -618,6 +650,7 @@ impl Agent {
         let mut context = ContextFile::open(self.contexts.clone(), session.id.clone()).await?;
         let hooks = self.all_hooks(session).await;
         let mut ctx = self.event_context(session, cancellation, events);
+        let mut live_session = session.clone();
 
         let mut started = Event::TurnStarted {
             session_id: session.id.clone(),
@@ -684,6 +717,13 @@ impl Agent {
                     ),
                 ));
             }
+            if let Ok(Some(latest)) = self.sessions.load(&session.id).await
+                && latest.workspace != live_session.workspace
+            {
+                live_session.workspace = latest.workspace;
+                ctx.workspace = live_session.workspace.clone();
+            }
+            let session = &live_session;
             let settings = self.settings.read().await.clone();
             let selection = settings.selection(session);
             let (tools, profile) = self.session_tools(session, &settings).await?;
@@ -1267,6 +1307,39 @@ impl Agent {
 }
 
 /// Name the items by what inserted them, unless they already carry a name.
+/// Cross-process exclusive lock on a session's running turn. On Unix `flock` is released when the
+/// file closes (including on process exit), so a crashed instance never leaves the lock held.
+struct TurnFileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+impl TurnFileLock {
+    fn acquire(session_dir: &std::path::Path) -> std::io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            std::fs::create_dir_all(session_dir)?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(session_dir.join(".turn.lock"))?;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                Ok(Some(Self { _file: file }))
+            } else {
+                Ok(None)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = session_dir;
+            Ok(Some(Self {}))
+        }
+    }
+}
+
 fn mark(source: &str, items: Vec<ContextItem>) -> Vec<ContextItem> {
     items
         .into_iter()

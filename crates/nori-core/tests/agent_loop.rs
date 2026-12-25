@@ -68,6 +68,199 @@ impl Model for HeldStreamModel {
     }
 }
 
+struct MidTurnWorkspacePlugin {
+    agent: Arc<std::sync::OnceLock<Arc<Agent>>>,
+    target: std::path::PathBuf,
+    probed: Arc<Mutex<Vec<std::path::PathBuf>>>,
+}
+
+#[async_trait]
+impl Plugin for MidTurnWorkspacePlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "mid-turn-workspace".into(),
+            version: "1".into(),
+            display_name: "MidTurnWorkspace".into(),
+            description: "Changes and probes session workspace in tools".into(),
+            priority: 0,
+            hooks_global: false,
+        }
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(MidTurnWorkspaceTool {
+                agent: self.agent.clone(),
+                target: self.target.clone(),
+            }),
+            Arc::new(ProbeWorkspaceTool {
+                probed: self.probed.clone(),
+            }),
+        ]
+    }
+}
+
+struct MidTurnWorkspaceTool {
+    agent: Arc<std::sync::OnceLock<Arc<Agent>>>,
+    target: std::path::PathBuf,
+}
+
+#[async_trait]
+impl Tool for MidTurnWorkspaceTool {
+    fn name(&self) -> &str {
+        "change_workspace"
+    }
+    fn description(&self) -> &str {
+        "Change the session workspace."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        let agent = self.agent.get().unwrap().clone();
+        let updated = agent
+            .set_session_workspace(&context.session_id, &self.target)
+            .await?;
+        Ok(ToolResult::success(updated.workspace.display().to_string()))
+    }
+}
+
+struct ProbeWorkspaceTool {
+    probed: Arc<Mutex<Vec<std::path::PathBuf>>>,
+}
+
+#[async_trait]
+impl Tool for ProbeWorkspaceTool {
+    fn name(&self) -> &str {
+        "probe_workspace"
+    }
+    fn description(&self) -> &str {
+        "Record the workspace the tool runs in."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        self.probed.lock().await.push(context.workspace.clone());
+        Ok(ToolResult::success(context.workspace.display().to_string()))
+    }
+}
+
+#[tokio::test]
+async fn workspace_changed_mid_turn_applies_to_later_rounds_and_survives_turn_end() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("guidance-project");
+    std::fs::create_dir_all(&target).unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "change_workspace".into(),
+                arguments: json!({}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-2".into(),
+                name: "probe_workspace".into(),
+                arguments: json!({}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("done".into()), ModelEvent::Finished]),
+    ]));
+    let holder = Arc::new(std::sync::OnceLock::new());
+    let probed = Arc::new(Mutex::new(Vec::new()));
+    let agent = Arc::new(
+        Agent::builder(
+            model.clone(),
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .plugin(Arc::new(MidTurnWorkspacePlugin {
+            agent: holder.clone(),
+            target: target.clone(),
+            probed: probed.clone(),
+        }))
+        .unwrap()
+        .build(),
+    );
+    assert!(holder.set(agent.clone()).is_ok());
+
+    let session = agent.create_session("ws", dir.path()).await.unwrap();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "switch", CancellationToken::new(), event_tx)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let requests = model.requests.lock().await;
+    assert!(requests[0].system.contains(&format!("Workspace: {}", dir.path().display())));
+    assert!(requests[1].system.contains(&format!("Workspace: {}", target.display())));
+    drop(requests);
+    assert_eq!(probed.lock().await.as_slice(), std::slice::from_ref(&target));
+    let stored = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(stored.workspace, target);
+    assert_eq!(stored.status, SessionStatus::Idle);
+
+    let err = agent
+        .set_session_workspace(&session.id, dir.path().join("does-not-exist"))
+        .await;
+    assert!(err.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_turn_lock_prevents_cross_instance_false_failure_and_concurrent_runs() {
+    use std::os::unix::io::AsRawFd;
+    let dir = tempdir().unwrap();
+    let agent = Agent::builder(
+        Arc::new(ScriptedModel::default()),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .build();
+    let session = agent.create_session("lock", dir.path()).await.unwrap();
+    let store = JsonSessionStore::new(dir.path());
+    let session_dir = dir.path().join(session.id.to_string());
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(session_dir.join(".turn.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+
+    let mut meta = store.load(&session.id).await.unwrap().unwrap();
+    meta.status = SessionStatus::Running;
+    store.save(&meta).await.unwrap();
+
+    let viewed = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(viewed.status, SessionStatus::Running);
+
+    let other = Agent::builder(
+        Arc::new(ScriptedModel::default()),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .build();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let busy = other
+        .send_user_message(&session.id, "hi", CancellationToken::new(), tx)
+        .await;
+    assert!(matches!(busy, Err(CoreError::Busy(_))));
+
+    drop(file);
+    let after = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(after.status, SessionStatus::Failed);
+}
+
 struct EchoTool;
 
 #[async_trait]

@@ -122,6 +122,12 @@ export class BridgeClient implements AgentApi, PackageApi {
     });
   }
 
+  updateWorkspace(sessionId: string, workspace: string): Promise<Session> {
+    return this.#call(`/api/sessions/${sessionId}`, {
+      method: 'PATCH', body: JSON.stringify({ workspace }),
+    });
+  }
+
   async deleteSession(sessionId: string): Promise<void> {
     await this.#call(`/api/sessions/${sessionId}`, { method: 'DELETE' });
   }

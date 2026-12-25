@@ -1,8 +1,10 @@
 """Nori supervisor. Only the final answer crosses the activity boundary."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -25,6 +27,9 @@ SYSTEM = """你是 Manager，人类的管理员和任务管家。你负责把握
 - 查看状态、列目录、读文件、查活动、回答问题、核对某个任务是否完成、查询日志（只读）；
 - 项目目录之外的其他细小非项目式更改和命令：比如系统设置、全局环境、临时目录下的文件、桌面/软件个人配置等与具体项目成果无关的小事。
 拿不准某个操作会不会改项目文件时，按项目内更改处理，直接委派。
+
+## 指导项目
+你的「指导项目」就是当前会话的工作目录（系统提示词里的 `Workspace:`）。它是你当前默认聚焦的项目：用户没有点名项目、只说“这个项目/当前项目”时，默认按指导项目理解，先用 activities 查找 workspace 在该目录或其子目录下的已有活动并优先复用，没有再 create_activity 到该目录。指导项目只是默认聚焦方向，不限制跨项目协调，用户明确指定其他项目时以用户指定为准。用户可以在顶栏点击“指导项目”修改它；你自己也可以用 `guidance_project` 工具（action 为 get 或 set，set 传 path 绝对目录）查看或更改，改动立即生效。
 
 ## 委派
 项目类任务先用 activities 查用户在活动栏看到的同一批活动。用户也会改简介，派发或改简介前核实最新信息，保留用户约束。优先复用匹配活动。必要时用 projects 查看项目目录，选择正确的已有目录并用 create_activity 新建，路径不明确要问用户。
@@ -56,6 +61,13 @@ DESCRIPTION = dict(type='describe', profile=dict(label='Manager', default=True, 
     tool('create_activity', '建立新任务活动。', ['title', 'workspace'], title='活动名', workspace='已确认的绝对目录'),
     tool('dispatch', '发送任务，返回本轮最终回复。', ['id', 'text'], id='活动 UUID', text='目标、约束与验收条件'),
     tool('brief', '覆盖活动简介。', ['id', 'summary'], id='活动 UUID', summary='目标、状态和下一步，最多 2000 字'),
+    dict(name='guidance_project', description='查看（get）或更改（set）你的当前指导项目目录。指导项目是当前默认聚焦的项目，改动立即生效。', parameters={
+        'type': 'object',
+        'properties': {
+            'action': dict(type='string', enum=['get', 'set'], description='get 查看当前指导项目；set 更改指导项目'),
+            'path': dict(type='string', description='set 时的项目绝对目录路径（目录须已存在）'),
+        },
+        'required': ['action'], 'additionalProperties': False}),
     tool('consolidate', '巩固长期记忆并压缩历史。', ['memory', 'context_reason'],
          memory='跨活动的完整最新记忆，最多 6000 字', context_reason='用一句简短的话向用户说明整理原因，最多 120 字'),
     dict(name='prompt_rules', description='查看、新增/更新或删除提示词（与用户界面编辑的是同一份）。', parameters={
@@ -116,15 +128,25 @@ delegations = 0
 def execute(name, args, ctx):
     global delegations
     if name == 'prompt_rules':
-        return rules_engine.tool_prompt_rules(args)
+        with rules_lock:
+            return rules_engine.tool_prompt_rules(args)
     if name == 'rules_code':
-        return rules_engine.tool_rules_code(args)
+        with rules_lock:
+            return rules_engine.tool_rules_code(args)
     if name == 'projects':
         root = Path(args.get('path') or ctx['workspace']).resolve(strict=True)
         return dict(root=str(root), folders=sorted(p.name for p in root.iterdir()
                     if not p.name.startswith('.') and p.is_dir())[:100])
     if name == 'consolidate':
         return consolidate(ctx, args['memory'])
+    if name == 'guidance_project':
+        if args.get('action') == 'get':
+            return {'guidance_project': api('sessions/' + ctx['session_id'])['workspace']}
+        path = Path(args.get('path') or '').expanduser()
+        if not args.get('path') or not path.is_absolute() or not path.is_dir():
+            raise ValueError('需要已存在的项目绝对目录路径')
+        updated = api('sessions/' + ctx['session_id'], {'workspace': str(path.resolve())}, 'PATCH')
+        return {'ok': True, 'guidance_project': updated['workspace']}
     if name == 'create_activity':
         folder = Path(args['workspace'])
         if not folder.is_absolute() or not folder.is_dir() or not args['title'].strip():
@@ -143,9 +165,10 @@ def execute(name, args, ctx):
         return api(route, {'summary': args['summary'], 'previous_summary': target['summary']}, 'PATCH')
     if name == 'dispatch':
         level = api('settings')['settings']['profile_choices'].get('manager', '低')
-        if delegations >= {'低': 1, '中': 4, '高': 12}[level]:
-            raise ValueError('已到本轮自主委派上限，必须向用户汇报并等待确认。')
-        delegations += 1
+        with state_lock:
+            if delegations >= {'低': 1, '中': 4, '高': 12}[level]:
+                raise ValueError('已到本轮自主委派上限，必须向用户汇报并等待确认。')
+            delegations += 1
         return api(route + '/messages', dict(text=args['text'], parent=ctx['session_id'], sender='manager', wait=True))
     raise ValueError('unknown tool')
 
@@ -172,35 +195,69 @@ def context_window(model):
     return catalog['windows'].get(model)
 
 
+write_lock = threading.Lock()
+rules_lock = threading.RLock()
+state_lock = threading.Lock()
+executor = ThreadPoolExecutor(max_workers=64)
+
+
 def respond(msg):
     global delegations
     if msg['type'] == 'describe':
-        rules_engine.load(force=True)
+        with rules_lock:
+            rules_engine.load(force=True)
         return DESCRIPTION
     if msg['method'] == 'plugin_api':
-        return dict(type='result', data=rules_engine.rpc(msg.get('op'), msg.get('params') or {}))
+        with rules_lock:
+            return dict(type='result', data=rules_engine.rpc(msg.get('op'), msg.get('params') or {}))
     if msg['method'] == 'hook':
-        sid = (msg.get('payload', {}).get('session') or {}).get('session_id')
-        is_manager = rules_engine.is_profile_session(sid, 'manager')
-        data = {}
-        if msg['hook'] == 'turn_started' and is_manager:
-            delegations = 0
-        elif msg['hook'] == 'before_model' and is_manager:
-            request = msg['payload']['event']['request']
-            used = estimate_tokens(request['system']) + sum(estimate_tokens(json.dumps(i, ensure_ascii=False)) for i in request['items'])
-            window = context_window(request.get('model'))
-            if used >= (window * 0.75 if window else 150000):
-                data['system'] = request['system'] + '\n上下文占用已高，请先 consolidate 再继续当前任务。'
-        return dict(type='result', data=rules_engine.hook(msg, data))
+        with rules_lock:
+            sid = (msg.get('payload', {}).get('session') or {}).get('session_id')
+            is_manager = rules_engine.is_profile_session(sid, 'manager')
+            data = {}
+            if msg['hook'] == 'turn_started' and is_manager:
+                with state_lock:
+                    delegations = 0
+            elif msg['hook'] == 'before_model' and is_manager:
+                request = msg['payload']['event']['request']
+                used = estimate_tokens(request['system']) + sum(estimate_tokens(json.dumps(i, ensure_ascii=False)) for i in request['items'])
+                window = context_window(request.get('model'))
+                if used >= (window * 0.75 if window else 150000):
+                    data['system'] = request['system'] + '\n上下文占用已高，请先 consolidate 再继续当前任务。'
+            return dict(type='result', data=rules_engine.hook(msg, data))
     value = execute(msg['name'], msg['arguments'], msg['context'])
-    return dict(type='result', content=json.dumps(value, ensure_ascii=False))
+    result = dict(type='result', content=json.dumps(value, ensure_ascii=False))
+    if msg['name'] == 'guidance_project' and isinstance(value, dict) and value.get('ok'):
+        note = dict(role='user', name='guidance_project',
+                    content='[harness] 当前指导项目已切换为：%s（Manager 可用 guidance_project 工具或用户在顶栏继续修改。）' % value['guidance_project'])
+        result['insert'] = [note]
+    return result
+
+
+def handle_message(message):
+    try:
+        result = respond(message)
+    except Exception as exc:
+        result = dict(type='error', message=str(exc))
+    line = json.dumps(dict(result, id=message.get('id')), ensure_ascii=False)
+    with write_lock:
+        sys.stdout.write(line + '\n')
+        sys.stdout.flush()
 
 
 if __name__ == '__main__':
     for line in sys.stdin:
-        message = json.loads(line)
+        line = line.strip()
+        if not line:
+            continue
         try:
-            result = respond(message)
+            message = json.loads(line)
         except Exception as exc:
-            result = dict(type='error', message=str(exc))
-        print(json.dumps(dict(result, id=message.get('id'))), flush=True)
+            with write_lock:
+                sys.stdout.write(json.dumps(dict(type='error', id=None, message=str(exc))) + '\n')
+                sys.stdout.flush()
+            continue
+        if message.get('type') == 'call':
+            executor.submit(handle_message, message)
+        else:
+            handle_message(message)

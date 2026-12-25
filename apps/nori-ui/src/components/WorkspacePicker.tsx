@@ -10,9 +10,10 @@ interface DialogApi {
  * The directory a new activity starts in. In the desktop app the system's own folder chooser opens.
  * A browser has no chooser that yields a path, so the app's own directory browser opens instead.
  */
-export function WorkspacePicker({ value, fallback, onChange }: {
+export function WorkspacePicker({ value, fallback, label, onChange }: {
   value?: string;
   fallback?: string;
+  label?: string;
   onChange(path: string | undefined): void;
 }) {
   const [choosing, setChoosing] = useState(false);
@@ -29,9 +30,10 @@ export function WorkspacePicker({ value, fallback, onChange }: {
   };
 
   const name = current?.split(/[\\/]/).filter(Boolean).pop() || current;
+  const caption = label ?? '选择项目目录';
   return <>
-    <button type="button" className="directory picker" title={current ? `${current}（点击更改）` : '选择项目目录'} onClick={() => void pick()}>
-      <Folder size={16}/><span className="ellipsis">{name ?? '选择项目目录'}</span><span>/</span>
+    <button type="button" className="directory picker" title={current ? `${label ? `${label}：` : ''}${current}（点击更改）` : caption} onClick={() => void pick()}>
+      <Folder size={16}/>{label && <span>{label}</span>}<span className="ellipsis">{name ?? caption}</span><span>/</span>
     </button>
     {choosing && <DirectoryChooser
       initial={current}

@@ -15,11 +15,11 @@
 //!   `{"type":"error","id":"1","message":"..."}`
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -29,8 +29,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    process::{Child, ChildStdin, Command},
+    sync::{Mutex, mpsc},
 };
 
 use crate::{
@@ -53,12 +53,23 @@ pub struct ProcessPluginSpec {
     pub env: BTreeMap<String, String>,
 }
 
+struct PendingRequest {
+    tx: mpsc::UnboundedSender<Value>,
+    describe: bool,
+}
+
+type PendingMap = Arc<StdMutex<HashMap<String, PendingRequest>>>;
+
+fn lock_map(map: &PendingMap) -> std::sync::MutexGuard<'_, HashMap<String, PendingRequest>> {
+    map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 struct Channel {
     // Tools, hooks and outstanding requests share this channel. A registry reload
     // must not close the pipe while a turn still owns an old hook.
     _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdin: Mutex<ChildStdin>,
+    pending: PendingMap,
     next_id: AtomicU64,
 }
 
@@ -67,7 +78,7 @@ pub struct ProcessPlugin {
     profile: Option<crate::ChatProfile>,
     hooks_global: bool,
     spec: ProcessPluginSpec,
-    channel: Arc<Mutex<Channel>>,
+    channel: Arc<Channel>,
     tools: Vec<Arc<dyn Tool>>,
     hooks: Vec<Arc<dyn Hook>>,
     prompts: Vec<PromptSection>,
@@ -111,12 +122,50 @@ impl ProcessPlugin {
             .stdout
             .take()
             .ok_or_else(|| CoreError::Plugin("plugin stdout is missing".into()))?;
-        let channel = Arc::new(Mutex::new(Channel {
+        let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+        let reader_pending = pending.clone();
+        tokio::spawn(async move {
+            let mut stdout = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match stdout.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let kind = value["type"].as_str().unwrap_or("").to_owned();
+                let id = value["id"].as_str().map(str::to_owned);
+                let mut map = lock_map(&reader_pending);
+                let key = match id.filter(|id| map.contains_key(id)) {
+                    Some(id) => Some(id),
+                    None if kind == "describe" => {
+                        map.iter().find(|(_, req)| req.describe).map(|(k, _)| k.clone())
+                    }
+                    None => None,
+                };
+                if let Some(key) = key {
+                    if let Some(req) = map.get(&key) {
+                        if req.tx.send(value).is_err() || kind != "output" {
+                            map.remove(&key);
+                        }
+                    }
+                } else if kind == "error" && value.get("id").is_none() {
+                    // An error without a request id is a plugin-level failure.
+                    for (_, req) in map.drain() {
+                        let _ = req.tx.send(value.clone());
+                    }
+                }
+            }
+            lock_map(&reader_pending).clear();
+        });
+        let channel = Arc::new(Channel {
             _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
+            stdin: Mutex::new(stdin),
+            pending,
             next_id: AtomicU64::new(1),
-        }));
+        });
 
         let described = tokio::time::timeout(
             HOOK_TIMEOUT,
@@ -248,7 +297,7 @@ impl Plugin for ProcessPlugin {
 
 struct ProcessProvider {
     spec: ProcessPluginSpec,
-    channel: Arc<Mutex<Channel>>,
+    channel: Arc<Channel>,
     /// The provider's catalog and when it was read.
     catalog: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>,
 }
@@ -355,52 +404,55 @@ impl crate::Model for ProcessProvider {
     }
 }
 
-/// Send one request and wait for the result with the same id. Lines that are not the answer are
-/// passed to `on_output`.
+struct PendingCleanup(PendingMap, String);
+
+impl Drop for PendingCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(&self.1);
+        }
+    }
+}
+
+/// Send one request and wait for the reply with the same id. Writing takes the stdin lock only for
+/// the write itself and replies are routed by id to each caller, so an in-flight tool never blocks
+/// concurrent hooks, plugin calls or other tools on the same process.
 async fn request(
-    channel: &Mutex<Channel>,
+    channel: &Channel,
     mut message: Value,
     mut on_output: impl FnMut(String),
 ) -> CoreResult<Value> {
-    let mut channel = channel.lock().await;
     let id = channel.next_id.fetch_add(1, Ordering::Relaxed).to_string();
     message["id"] = Value::String(id.clone());
+    let describe = message["type"].as_str() == Some("describe");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    lock_map(&channel.pending).insert(id.clone(), PendingRequest { tx, describe });
+    let _cleanup = PendingCleanup(channel.pending.clone(), id);
+
     let mut line =
         serde_json::to_vec(&message).map_err(|error| CoreError::Plugin(error.to_string()))?;
     line.push(b'\n');
-    channel
-        .stdin
-        .write_all(&line)
-        .await
-        .map_err(|error| CoreError::Plugin(format!("plugin is not accepting input: {error}")))?;
-    channel
-        .stdin
-        .flush()
-        .await
-        .map_err(|error| CoreError::Plugin(format!("plugin is not accepting input: {error}")))?;
-    loop {
-        let mut line = String::new();
-        let read = channel
-            .stdout
-            .read_line(&mut line)
+    {
+        let mut stdin = channel.stdin.lock().await;
+        stdin
+            .write_all(&line)
             .await
-            .map_err(|error| CoreError::Plugin(format!("plugin output failed: {error}")))?;
-        if read == 0 {
-            return Err(CoreError::Plugin("the plugin process exited".into()));
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let mine = value["id"].as_str() == Some(id.as_str());
+            .map_err(|error| CoreError::Plugin(format!("plugin is not accepting input: {error}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|error| CoreError::Plugin(format!("plugin is not accepting input: {error}")))?;
+    }
+    while let Some(value) = rx.recv().await {
         match value["type"].as_str() {
             Some("describe") => return Ok(value),
-            Some("output") if mine => {
+            Some("output") => {
                 if let Some(chunk) = value["chunk"].as_str() {
                     on_output(chunk.to_owned());
                 }
             }
-            Some("result") if mine => return Ok(value),
-            Some("error") if mine || value.get("id").is_none() => {
+            Some("result") => return Ok(value),
+            Some("error") => {
                 return Err(CoreError::Plugin(
                     value["message"]
                         .as_str()
@@ -411,13 +463,14 @@ async fn request(
             _ => {}
         }
     }
+    Err(CoreError::Plugin("the plugin process exited".into()))
 }
 
 struct ProcessTool {
     name: String,
     description: String,
     parameters: Value,
-    channel: Arc<Mutex<Channel>>,
+    channel: Arc<Channel>,
 }
 
 #[async_trait]
@@ -475,7 +528,7 @@ impl Tool for ProcessTool {
 }
 
 struct ProcessHook {
-    channel: Arc<Mutex<Channel>>,
+    channel: Arc<Channel>,
     names: HashSet<String>,
 }
 
