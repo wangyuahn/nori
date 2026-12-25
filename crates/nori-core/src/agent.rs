@@ -539,7 +539,7 @@ impl Agent {
             }
         };
         let _turn_guard = lock.lock().await;
-        let _turn_file_lock = TurnFileLock::acquire(&self.contexts.session_dir(session_id))
+        let turn_file_lock = TurnFileLock::acquire(&self.contexts.session_dir(session_id))
             .map_err(|error| CoreError::Storage(error.to_string()))?
             .ok_or_else(|| CoreError::Busy("session is being run in another process".into()))?;
         let mut session = self
@@ -633,6 +633,8 @@ impl Agent {
                 save_result?;
             }
         }
+        // Release the cross-process flock explicitly before the in-process mutex guard drops.
+        drop(turn_file_lock);
         result
     }
 
