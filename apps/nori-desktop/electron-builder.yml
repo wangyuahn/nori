@@ -20,6 +20,7 @@ extraResources:
     to: ui
 
 linux:
+  syncDesktopName: true
   target:
     - AppImage
     - deb
