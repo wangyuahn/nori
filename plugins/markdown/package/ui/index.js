@@ -39734,11 +39734,9 @@ function aloneOnItsLines(source2, start, end) {
   return !before.trim() && !after.trim();
 }
 var SAFE_LINK_PREFIX = /^(?:https?:\/\/|mailto:)/i;
-var LINK_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
-var WINDOWS_DRIVE = /^[a-z]:[\\/]/i;
 function isAllowedLink(href) {
   const value = (href ?? "").trim();
-  return SAFE_LINK_PREFIX.test(value) || !LINK_SCHEME.test(value) && !WINDOWS_DRIVE.test(value);
+  return SAFE_LINK_PREFIX.test(value) || value.startsWith("#");
 }
 function linkWhitelist(state) {
   const visit = (tokens) => {
@@ -39801,7 +39799,7 @@ function createMarkdown() {
 `;
   md2.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
     const token = tokens[index];
-    if (token.tag === "a") {
+    if (token.tag === "a" && SAFE_LINK_PREFIX.test((token.attrGet("href") ?? "").trim())) {
       token.attrSet("target", "_blank");
       token.attrSet("rel", "noopener noreferrer");
     }
@@ -39811,7 +39809,10 @@ function createMarkdown() {
     const token = tokens[index];
     const source2 = token.attrGet("src") ?? "";
     const label = token.content || token.attrGet("title") || source2;
-    return `<a class="md-image" href="${escapeHtml2(source2)}" target="_blank" rel="noreferrer">${escapeHtml2(label)}</a>`;
+    if (/^https?:\/\//i.test(source2.trim())) {
+      return `<a class="md-image" href="${escapeHtml2(source2)}" target="_blank" rel="noopener noreferrer">${escapeHtml2(label)}</a>`;
+    }
+    return `<span class="md-image">${escapeHtml2(label)}</span>`;
   };
   md2.renderer.rules.table_open = () => '<div class="table-wrap"><table>';
   md2.renderer.rules.table_close = () => "</table></div>";

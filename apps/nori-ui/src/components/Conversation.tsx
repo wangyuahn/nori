@@ -687,12 +687,30 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
 /** One attachment above the input: a picture as its own thumbnail, anything else as a named chip. */
 function AttachmentChip({ item, preview, onRemove }: { item: AttachedFile; preview: string | null; onRemove: () => void }) {
   const [broken, setBroken] = useState(false);
+  const [open, setOpen] = useState(false);
   const thumbnail = preview && !broken ? preview : null;
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
   return <span className={`attachment-chip${thumbnail ? ' with-preview' : ''}`} title={item.name}>
     {thumbnail
-      ? <a href={thumbnail} target="_blank" rel="noreferrer" title={`打开 ${item.name}`}><img src={thumbnail} alt={item.name} onError={() => setBroken(true)}/></a>
+      ? <>
+          <button type="button" className="attachment-preview" title={`预览 ${item.name}`} onClick={() => setOpen(true)}><img src={thumbnail} alt={item.name} onError={() => setBroken(true)}/></button>
+          {open && <div className="attachment-lightbox" role="dialog" aria-modal="true" aria-label={item.name} onClick={event => { if (event.target === event.currentTarget) setOpen(false); }}>
+            <button type="button" className="attachment-lightbox-close" aria-label="关闭预览" title="关闭预览" onClick={() => setOpen(false)}><X size={20}/></button>
+            <img src={thumbnail} alt={item.name}/>
+          </div>}
+        </>
       : <>{item.modality === 'image' ? <ImageIcon size={15}/> : item.modality === 'audio' ? <AudioLines size={15}/> : <Video size={15}/>}<span>{item.name}</span></>}
-    <button type="button" aria-label={`移除附件 ${item.name}`} onClick={onRemove}><X size={13}/></button>
+    <button type="button" className="attachment-remove" aria-label={`移除附件 ${item.name}`} onClick={onRemove}><X size={13}/></button>
   </span>;
 }
 

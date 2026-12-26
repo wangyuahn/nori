@@ -141,7 +141,7 @@ button svg, .lucide { flex-shrink: 0; }
 .top-bar strong { font-weight: 550; font-size: 14px; }
 .top-bar-actions { margin-left: auto; gap: 6px; overflow-x: auto; scrollbar-width:none; flex-shrink:0; max-width:65%; }
 .top-bar-actions > button { padding: 0 10px; }
-.top-bar-drag { flex: 1; min-width: 0; align-self: stretch; }
+.top-bar-drag { flex: 1; min-width: 16px; align-self: stretch; }
 .window-controls { display: flex; align-self: stretch; flex: none; margin-right: -24px; }
 .window-controls button { display: grid; place-items: center; width: 44px; border-radius: 0; color: var(--text-secondary); }
 .window-controls button:hover { background: var(--hover); color: var(--text); }

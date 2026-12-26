@@ -77,15 +77,24 @@ export class BridgeClient implements AgentApi, PackageApi {
 
   constructor(private readonly base = '') {}
 
-  async #call<T>(path: string, init?: RequestInit): Promise<T> {
+  async #call<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+    const controller = timeoutMs === undefined ? null : new AbortController();
+    let timedOut = false;
+    const timer = controller
+      ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs)
+      : null;
     let response: Response;
     try {
       response = await fetch(`${this.base}${path}`, {
         ...init,
+        signal: controller?.signal ?? init?.signal,
         headers: { 'Content-Type': 'application/json', ...init?.headers },
       });
-    } catch {
+    } catch (error) {
+      if (timedOut) throw error;
       throw new ApiError('offline', '无法连接到 Nori 服务', 0);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
     if (!response.ok) {
       const body = await response.json().catch(() => ({})) as { error?: string; kind?: string };
@@ -283,7 +292,7 @@ export class BridgeClient implements AgentApi, PackageApi {
   }
 
   retryPlugins(): Promise<PluginInfo[]> {
-    return this.#call('/api/plugins/retry', { method: 'POST', body: '{}' });
+    return this.#call('/api/plugins/retry', { method: 'POST', body: '{}' }, 45_000);
   }
 
   async setEnabled(pluginId: string, enabled: boolean): Promise<void> {

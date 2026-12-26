@@ -97,24 +97,51 @@ test('GitHub additions: tables, task lists, strikethrough, autolinks, footnotes'
 test('model output cannot run or phone home', () => {
   const html = render('<script>alert(1)</script>\n\n![alt](https://evil.example/pixel.png)\n\n[click](javascript:alert(1))\n\n[x](data:text/html;base64,PHNjcmlwdD4=)');
   assert.ok(!html.includes('<script>') && !html.includes('<img'));
-  assert.match(html, /<a class="md-image" href="https:\/\/evil.example\/pixel.png" target="_blank" rel="noreferrer">alt<\/a>/);
+  assert.match(html, /<a class="md-image" href="https:\/\/evil.example\/pixel.png" target="_blank" rel="noopener noreferrer">alt<\/a>/);
   assert.ok(!/<a[^>]*href="(?:javascript|data):/.test(html), html);
 });
 
-test('web, mailto and schemeless relative or anchor links render as safe anchors', () => {
+test('web and mailto links render as safe external anchors and # anchors stay in page', () => {
   for (const [markdown, href] of [
     ['[web](https://example.com/a?b=1)', 'https://example.com/a?b=1'],
     ['[http](http://example.com)', 'http://example.com'],
     ['[mail](mailto:dev@example.com)', 'mailto:dev@example.com'],
     ['[upper](HTTPS://EXAMPLE.COM/Path)', 'HTTPS://EXAMPLE.COM/Path'],
-    ['[rel](./docs/readme.md)', './docs/readme.md'],
-    ['[root](/docs/readme.md)', '/docs/readme.md'],
-    ['[anchor](#section-2)', '#section-2'],
     ['<https://example.org/auto>', 'https://example.org/auto'],
   ]) {
     const html = render(markdown);
     assert.ok(html.includes(`<a href="${href}" target="_blank" rel="noopener noreferrer">`), html);
     assert.equal(count(html, '<a '), count(html, '</a>'), html);
+  }
+  const anchor = render('[anchor](#section-2)');
+  assert.match(anchor, /<a href="#section-2">anchor<\/a>/);
+  assert.ok(!anchor.includes('target='), anchor);
+});
+
+test('relative file links render as spans without href or target', () => {
+  for (const target of ['src/main.rs', './docs/readme.md', '/docs/readme.md', '../README.md']) {
+    const html = render(`[打开文件](${target})`);
+    assert.ok(!html.includes('<a '), html);
+    assert.ok(!html.includes(`href="${target}"`), html);
+    assert.ok(!html.includes('href=') && !html.includes('target="_blank"'), html);
+    assert.ok(html.includes('<span>打开文件</span>'), html);
+    assert.equal(count(html, '<span'), count(html, '</span>'), html);
+  }
+});
+
+test('only http(s) images wrap in a link; data, file and relative images render without href', () => {
+  for (const source of ['https://example.com/a.png', 'http://example.com/a.png', 'HTTP://example.com/a.png']) {
+    const html = render(`![图](${source})`);
+    assert.match(html, /<a class="md-image" href="[^"]+" target="_blank" rel="noopener noreferrer">图<\/a>/, html);
+  }
+  const permissive = createMarkdown();
+  permissive.validateLink = () => true;
+  for (const source of ['data:image/png;base64,iVBORw0KGgo=', 'file:///etc/passwd.png', './img/logo.png']) {
+    const html = permissive.render(`![图](${source})`);
+    assert.ok(!html.includes(`href="${source}"`), html);
+    assert.ok(!html.includes('href=') && !html.includes('target="_blank"'), html);
+    assert.ok(!html.includes('<img'), html);
+    assert.ok(html.includes('<span class="md-image">图</span>'), html);
   }
 });
 
@@ -146,9 +173,9 @@ test('non-whitelisted link schemes become paired spans with their label text', (
 });
 
 test('blocked links nested in emphasis or alongside safe links stay balanced', () => {
-  const html = render('**[bad](smb://host/share)** and [good](https://example.com) and [again](#top)');
+  const html = render('**[bad](smb://host/share)** and [good](https://example.com) and [again](#top) and [file](src/main.rs)');
   assert.equal(count(html, '<span'), count(html, '</span>'), html);
   assert.equal(count(html, '<a '), count(html, '</a>'), html);
   assert.ok(html.includes('<strong><span>bad</span></strong>'), html);
-  assert.equal(count(html, 'target="_blank" rel="noopener noreferrer"'), 2, html);
+  assert.equal(count(html, 'target="_blank" rel="noopener noreferrer"'), 1, html);
 });
