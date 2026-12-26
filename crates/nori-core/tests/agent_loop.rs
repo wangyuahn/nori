@@ -1977,7 +1977,7 @@ async fn cancelling_agent_turn_kills_bash_tree_and_finishes_quickly() {
     let marker = format!("nori-agent-cancel-{}", uuid::Uuid::new_v4().simple());
     let pid_file = dir.path().join("pids.txt");
     let command = format!(
-        "printf 'partial-agent-output\\n'; sh -c 'exec -a {marker} sleep 30' & child=$!; echo \"$$ $child\" > {}; wait",
+        "printf 'partial-agent-output\\n'; sleep 30 & child=$!; echo \"$$ $child\" > {}; wait",
         pid_file.display()
     );
     let model = Arc::new(ScriptedModel::new([ok([

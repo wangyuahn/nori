@@ -642,7 +642,7 @@ mod tests {
         let marker = format!("nori-cancel-{}", uuid::Uuid::new_v4().simple());
         let pid_file = dir.path().join("pids");
         let command = format!(
-            "printf 'partial-before-cancel\\n'; sh -c 'exec -a {marker} sleep 30' & echo \"$$ $!\" > {}; wait",
+            "printf 'partial-before-cancel\\n'; sleep 30 & echo \"$$ $!\" > {}; wait",
             pid_file.display()
         );
         let ctx = context(dir.path().to_path_buf(), dir.path().join("session"));
