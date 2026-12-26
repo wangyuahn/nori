@@ -23,32 +23,32 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             arch: x64
-            platform: --linux
+            builderArgs: --linux --x64
           - label: linux-aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             arch: arm64
-            platform: --linux
+            builderArgs: --linux --arm64
           - label: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             arch: arm64
-            platform: --mac
+            builderArgs: --mac --arm64
           - label: macos-x86_64
             os: macos-15-intel
             target: x86_64-apple-darwin
             arch: x64
-            platform: --mac
+            builderArgs: --mac --x64
           - label: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             arch: x64
-            platform: --win
+            builderArgs: --win nsis msi --x64
           - label: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             arch: arm64
-            platform: --win
+            builderArgs: --win nsis --arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -61,6 +61,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Preflight version and cargo metadata checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            version="${tag#v}"
+            desktop_version="$(node -p "require('./apps/nori-desktop/package.json').version")"
+            ui_version="$(node -p "require('./apps/nori-ui/package.json').version")"
+            cli_version="$(awk -F'"' '/^[[:space:]]*version[[:space:]]*=/ { print $2; exit }' crates/nori-cli/Cargo.toml)"
+            for item in \
+              "apps/nori-desktop/package.json:$desktop_version" \
+              "apps/nori-ui/package.json:$ui_version" \
+              "crates/nori-cli/Cargo.toml:$cli_version"; do
+              file="${item%%:*}"
+              actual="${item#*:}"
+              if [[ "$actual" != "$version" ]]; then
+                echo "::error::$file version $actual does not match tag version $version"
+                exit 1
+              fi
+            done
+            if [[ ! -f "docs/releases/${tag}.md" ]]; then
+              echo "::error::Missing release notes docs/releases/${tag}.md"
+              exit 1
+            fi
+          fi
 
       - uses: Swatinem/rust-cache@v2
 
@@ -91,9 +119,9 @@ jobs:
         env:
           # The runners have no FUSE, which an AppImage needs to run while it is being made.
           APPIMAGE_EXTRACT_AND_RUN: '1'
-          # Packages are unsigned: do not pick up any identity present on the runner.
+          # Packages use ad-hoc signing on macOS and are unsigned on Windows/Linux.
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm ci && npx electron-builder ${{ matrix.platform }} --${{ matrix.arch }}
+        run: npm ci && npx electron-builder ${{ matrix.builderArgs }} --publish never
 
       # One path per line: the glob GitHub uses cannot expand braces that contain slashes.
       - name: Upload the Linux packages
@@ -115,8 +143,8 @@ jobs:
           if-no-files-found: error
           path: apps/nori-desktop/release/*.dmg
 
-      - name: Upload the Windows installers
-        if: runner.os == 'Windows'
+      - name: Upload the Windows x64 installers
+        if: runner.os == 'Windows' && matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
           name: nori-${{ matrix.label }}
@@ -124,6 +152,14 @@ jobs:
           path: |
             apps/nori-desktop/release/*.exe
             apps/nori-desktop/release/*.msi
+
+      - name: Upload the Windows ARM64 installer
+        if: runner.os == 'Windows' && matrix.arch == 'arm64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nori-${{ matrix.label }}
+          if-no-files-found: error
+          path: apps/nori-desktop/release/*.exe
 
   release:
     name: release
@@ -136,19 +172,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          merge-multiple: true
 
-      # The notes live in the repository as docs/releases/<tag>.md; without one GitHub writes them.
-      - name: Create the release
+      # The notes live in the repository as docs/releases/<tag>.md (enforced by preflight).
+      # Upload with --clobber into an existing release so re-running failed jobs fills gaps.
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mapfile -t files < <(find artifacts -type f)
-          notes="docs/releases/$GITHUB_REF_NAME.md"
-          pre=""
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then pre="--prerelease"; fi
-          if [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Nori $GITHUB_REF_NAME" --notes-file "$notes" $pre
-          else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "Nori $GITHUB_REF_NAME" --generate-notes $pre
+          set -euo pipefail
+          mapfile -t files < <(find artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.dmg' -o -name '*.exe' -o -name '*.msi' \) | sort)
+          if [ "${#files[@]}" -ne 11 ]; then
+            echo "::error::Expected 11 desktop installers, found ${#files[@]}"
+            printf '%s\n' "${files[@]}" >&2
+            exit 1
           fi
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          pre=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then pre=(--prerelease); fi
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Nori $GITHUB_REF_NAME" --notes-file "$notes" "${pre[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Nori $GITHUB_REF_NAME" --notes-file "$notes" "${pre[@]}"
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${files[@]}" --clobber

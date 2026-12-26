@@ -34,11 +34,25 @@ mac:
   target:
     - dmg
   category: public.app-category.developer-tools
+  identity: "-"
+  hardenedRuntime: false
+  extendInfo:
+    NSDesktopFolderUsageDescription: Nori reads and writes files on your Desktop when you work with projects there.
+    NSDocumentsFolderUsageDescription: Nori reads and writes files in Documents when you work with projects there.
+    NSDownloadsFolderUsageDescription: Nori reads and writes files in Downloads when you work with files there.
+    NSRemovableVolumesUsageDescription: Nori accesses removable volumes when you open projects stored on them.
+    NSNetworkVolumesUsageDescription: Nori accesses network volumes when you open projects stored on them.
 
 win:
   target:
     - nsis
     - msi
+
+dmg:
+  artifactName: ${productName}-${version}-${arch}.${ext}
+
+msi:
+  artifactName: ${productName}-${version}-${arch}.${ext}
 
 # Do not ship /usr/lib/.build-id symlinks: prebuilt Electron binaries (e.g. chrome-sandbox)
 # share build IDs with other Electron apps (VS Code, Kimi Code, etc.) and collide in dnf/rpm.
@@ -50,4 +64,5 @@ rpm:
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  include: scripts/installer.nsh
   artifactName: ${productName}-Setup-${version}-${arch}.${ext}
