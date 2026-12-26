@@ -162,3 +162,4 @@ button svg, .lucide { flex-shrink: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
 }
+:root[data-platform="darwin"] .top-bar { padding-left: 84px; }

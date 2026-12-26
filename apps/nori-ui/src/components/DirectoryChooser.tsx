@@ -45,7 +45,10 @@ export function DirectoryChooser({ initial, onChoose, onClose }: {
         onChange={event => setText(event.target.value)}
         onFocus={event => event.currentTarget.select()}
         onKeyDown={event => {
-          if (event.key === 'Enter') void open(text.trim() || undefined);
+          if (event.key !== 'Enter') return;
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          void open(text.trim() || undefined);
         }}
         onBlur={() => setText(listing?.path ?? '')}
       />

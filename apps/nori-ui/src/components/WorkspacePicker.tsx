@@ -27,10 +27,11 @@ export function WorkspacePicker({ value, fallback, label, onChange }: {
   };
 
   const name = current?.split(/[\\/]/).filter(Boolean).pop() || current;
+  const separator = current?.includes('\\') ? '\\' : '/';
   const caption = label ?? '选择项目目录';
   return <>
     <button type="button" className="directory picker" title={current ? `${label ? `${label}：` : ''}${current}（点击更改）` : caption} onClick={() => void pick()}>
-      <Folder size={16}/>{label && <span>{label}</span>}<span className="ellipsis">{name ?? caption}</span><span>/</span>
+      <Folder size={16}/>{label && <span>{label}</span>}<span className="ellipsis">{name ?? caption}</span><span>{separator}</span>
     </button>
     {choosing && <DirectoryChooser
       initial={current}
