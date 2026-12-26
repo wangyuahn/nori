@@ -132,6 +132,24 @@ def atomic_write_text(path, text):
             pass
 
 
+def find_legacy_rules():
+    bases = [LEGACY_RULES.parent]
+    store_prompts = LEGACY_RULES.parent.parent.parent / 'prompts'
+    if store_prompts not in bases:
+        bases.append(store_prompts)
+    for base in bases:
+        candidates = [base / 'rules.py']
+        try:
+            versioned = sorted(base.glob('*/rules.py'),
+                               key=lambda p: p.parent.name, reverse=True)
+        except OSError:
+            versioned = []
+        for path in candidates + versioned:
+            if path.is_file():
+                return path
+    return None
+
+
 def ensure_files():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not PROMPTS_FILE.exists():
@@ -139,8 +157,9 @@ def ensure_files():
     if not RULES_FILE.exists():
         seed = DEFAULT_RULES
         try:
-            if LEGACY_RULES.exists():
-                seed = LEGACY_RULES.read_text(encoding='utf-8')
+            legacy = find_legacy_rules()
+            if legacy is not None:
+                seed = legacy.read_text(encoding='utf-8')
         except OSError:
             pass
         atomic_write_text(RULES_FILE, seed)

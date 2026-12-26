@@ -6,8 +6,21 @@
   Push $R8
   Push $R9
 
+  # Strip trailing backslashes so drive-root INSTDIR (D:\) does not produce D:\\resources\...
+  StrCpy $R5 "$INSTDIR"
+  nori_instdir_strip_loop:
+    StrLen $R6 $R5
+    IntCmp $R6 2 nori_instdir_strip_done nori_instdir_strip_done
+    IntOp $R6 $R6 - 1
+    StrCpy $R7 $R5 1 $R6
+    StrCmp $R7 "\" nori_instdir_strip_cut nori_instdir_strip_done
+  nori_instdir_strip_cut:
+    StrCpy $R5 $R5 $R6
+    Goto nori_instdir_strip_loop
+  nori_instdir_strip_done:
+
   # Escape single quotes in $INSTDIR for PowerShell single-quoted strings (e.g. O'Brien -> O''Brien).
-  StrCpy $R9 "$INSTDIR\resources\server\nori.exe"
+  StrCpy $R9 "$R5\resources\server\nori.exe"
   StrCpy $R8 ""
   StrLen $R5 $R9
   StrCpy $R6 0

@@ -86,6 +86,23 @@ def launch_command(config, env):
 
 
 async def reap_child(child):
+    if sys.platform == 'win32':
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                'taskkill', '/PID', str(child.pid), '/T', '/F',
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(killer.wait(), timeout=3)
+            except BaseException:
+                try:
+                    killer.kill()
+                except Exception:
+                    pass
+        except BaseException:
+            pass
     try:
         if child.returncode is None:
             child.terminate()

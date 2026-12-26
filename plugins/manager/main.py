@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import threading
 import time
@@ -70,7 +71,7 @@ DESCRIPTION = dict(type='describe', profile=dict(label='Manager', default=True, 
     tool('activities', '按关键词匹配活动，省略关键词列出最近 60 个。', query='项目、标题或简介'),
     tool('projects', '列出指定目录的子项目文件夹，默认当前工作区。', path='绝对路径'),
     tool('create_activity', '建立新任务活动。', ['title', 'workspace'], title='活动名', workspace='已确认的绝对目录'),
-    dict(name='dispatch', description='发送任务到普通活动。优先用默认 wait=true 同步等待本轮完成并返回最终回复；只有确实要同时并行启动多个独立活动时用 wait=false 立即投递，投递后等结果用 wait_activities（严禁用 sleep 猜测时间）。', parameters={
+    dict(name='dispatch', description='发送任务到普通活动。优先用默认 wait=true 同步等待本轮完成并返回最终回复（单次最多等 120 秒，超时只结束本次等待、任务仍继续运行，可用 wait_activities 继续等）；只有确实要同时并行启动多个独立活动时用 wait=false 立即投递，投递后等结果用 wait_activities（严禁用 sleep 猜测时间）。', parameters={
         'type': 'object',
         'properties': {
             'id': dict(type='string', description='活动 UUID'),
@@ -79,12 +80,12 @@ DESCRIPTION = dict(type='describe', profile=dict(label='Manager', default=True, 
         },
         'required': ['id', 'text'], 'additionalProperties': False}),
     tool('activity_result', '即时查询一次普通活动的运行状态与最近一轮结果（不阻塞等待）。要等待活动完成请用 wait_activities，不要用 sleep。', ['id'], id='活动 UUID'),
-    dict(name='wait_activities', description='按真实完成状态等待一个或多个 Task 活动当前轮结束，直接返回各活动最终回复。活动跑完立即返回；timeout_s 只是单次最多等待时长，到点只结束本次等待、绝不影响或中断活动本身。', parameters={
+    dict(name='wait_activities', description='按真实完成状态等待一个或多个 Task 活动当前轮结束，直接返回各活动最终回复。活动跑完立即返回；单次最多等待 60 秒，timeout_s 只是本次最多等待时长，到点只结束本次等待、绝不影响或中断活动本身，未完成可再次调用继续等。', parameters={
         'type': 'object',
         'properties': {
             'ids': dict(type='array', items=dict(type='string'), description='要等待的普通活动 UUID 数组（1 到 24 个，自动去重）'),
             'since_ms': dict(type='number', description='可选：刚用 wait=false 派发时返回的 dispatched_at_ms；传入后只认这次派发之后开始的本轮活动，防止误读上一轮旧结果'),
-            'timeout_s': dict(type='number', description='可选：本次最多等待多少秒后返回当前状态（默认 900），不是固定等待时长也绝不会中断活动；超时返回后如需结果可再次调用'),
+            'timeout_s': dict(type='number', description='可选：本次最多等待多少秒后返回当前状态（范围 1~60，默认 60），不是固定等待时长也绝不会中断活动；超时返回后如需结果可再次调用'),
         },
         'required': ['ids'], 'additionalProperties': False}),
     tool('brief', '覆盖活动简介。', ['id', 'summary'], id='活动 UUID', summary='目标、状态和下一步，最多 2000 字'),
@@ -244,10 +245,10 @@ def execute(name, args, ctx):
         if invalid:
             raise ValueError('只能等待普通活动，找不到这些活动：' + ', '.join(invalid))
         try:
-            timeout_s = float(args.get('timeout_s') or 900)
+            timeout_s = float(args.get('timeout_s') or 60)
         except (TypeError, ValueError):
             raise ValueError('timeout_s 必须是数字')
-        timeout_s = min(max(timeout_s, 5.0), 1700.0)
+        timeout_s = min(max(timeout_s, 1.0), 60.0)
         since_ms = args.get('since_ms')
         since_ms = int(since_ms) if isinstance(since_ms, (int, float)) and since_ms > 0 else None
         targets = [by_id[aid] for aid in id_list]
@@ -287,7 +288,11 @@ def execute(name, args, ctx):
     if name == 'activity_result':
         return activity_result_for(target)
     if name == 'dispatch':
-        level = api('settings')['settings']['profile_choices'].get('manager', '低')
+        settings_res = api('settings', timeout=20)
+        if not settings_res.get('profiles'):
+            time.sleep(0.5)
+            settings_res = api('settings', timeout=20)
+        level = settings_res['settings']['profile_choices'].get('manager', '低')
         with state_lock:
             if delegations >= {'低': 1, '中': 4, '高': 12}[level]:
                 raise ValueError('已到本轮自主委派上限，必须向用户汇报并等待确认。')
@@ -296,8 +301,23 @@ def execute(name, args, ctx):
         if isinstance(wait, str):
             wait = wait.strip().lower() not in ('false', '0', 'no')
         dispatched_at_ms = int(time.time() * 1000)
-        res = api(route + '/messages', dict(text=args['text'], sender='manager', wait=bool(wait)),
-                  timeout=1800 if wait else 8)
+        try:
+            res = api(route + '/messages', dict(text=args['text'], sender='manager', wait=bool(wait)),
+                      timeout=120 if wait else 8)
+        except Exception as exc:
+            reason = getattr(exc, 'reason', None)
+            if wait and (isinstance(exc, (TimeoutError, socket.timeout))
+                         or isinstance(reason, (TimeoutError, socket.timeout))
+                         or 'timed out' in str(exc).lower()):
+                return {
+                    'ok': False,
+                    'wait_timed_out': True,
+                    'id': target['id'],
+                    'title': target.get('title'),
+                    'dispatched_at_ms': dispatched_at_ms,
+                    'note': '本次同步等待窗口（120 秒）到点，只结束本次等待，任务没有被取消、仍在后台继续运行。请用 wait_activities（传 ids=["%s"], since_ms=%s）继续等待完成，或用 activity_result 查询进度。' % (target['id'], dispatched_at_ms),
+                }
+            raise
         if wait:
             return res
         return {
