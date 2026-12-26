@@ -19,10 +19,6 @@ let lastUrl = '';
 let serverOrigin = '';
 let mainWindow = null;
 
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 function freePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -243,6 +239,7 @@ async function startServerOnce(port) {
 async function startServer() {
   let lastError = null;
   for (let attempt = 1; attempt <= MAX_START_ATTEMPTS; attempt++) {
+    if (quitting) return null;
     const port = await freePort();
     try {
       const url = await startServerOnce(port);
@@ -252,6 +249,7 @@ async function startServer() {
       lastError = error;
       console.error(`nori server attempt ${attempt}/${MAX_START_ATTEMPTS} failed: ${error?.message || error}`);
       await stopServer();
+      if (quitting) return null;
     }
   }
   throw lastError || new Error('nori server failed to start');
@@ -468,6 +466,7 @@ if (!hasSingleInstanceLock) {
     buildAppMenu();
     try {
       lastUrl = await startServer();
+      if (quitting || !lastUrl) return;
       createWindow(lastUrl);
     } catch (error) {
       const logFile = serverLogFile();

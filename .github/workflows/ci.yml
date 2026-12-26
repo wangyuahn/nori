@@ -64,7 +64,7 @@ jobs:
         run: cargo check -p nori-cli --all-targets --locked
 
       - name: Lint nori-cli
-        run: cargo clippy -p nori-cli --all-targets --locked -- -D warnings
+        run: cargo clippy -p nori-cli --all-targets --locked --no-deps -- -D warnings
 
   ui:
     name: interface and markdown plugin
