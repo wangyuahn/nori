@@ -1,9 +1,12 @@
 //! Starts, stops and restarts process plugins in a registry. A package that changes on disk is
 //! restarted here; nothing else in the core needs to know.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex as StdMutex},
+};
 
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 use crate::{CoreResult, PluginRegistry, ProcessPlugin, ProcessPluginSpec};
 
@@ -11,7 +14,7 @@ pub struct PluginHost {
     registry: Arc<RwLock<PluginRegistry>>,
     running: Mutex<BTreeMap<String, ProcessPluginSpec>>,
     handles: Mutex<BTreeMap<String, Arc<ProcessPlugin>>>,
-    lifecycle: Mutex<()>,
+    lifecycle_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl PluginHost {
@@ -20,7 +23,7 @@ impl PluginHost {
             registry,
             running: Mutex::new(BTreeMap::new()),
             handles: Mutex::new(BTreeMap::new()),
-            lifecycle: Mutex::new(()),
+            lifecycle_locks: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -28,18 +31,33 @@ impl PluginHost {
         self.registry.clone()
     }
 
+    async fn lifecycle_guard(&self, id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .lifecycle_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            locks
+                .entry(id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
+    }
+
     /// Start a plugin, replacing a running one with the same id.
     pub async fn start(&self, spec: ProcessPluginSpec) -> CoreResult<()> {
-        let _guard = self.lifecycle.lock().await;
+        let _guard = self.lifecycle_guard(&spec.id).await;
+        self.start_locked(spec).await
+    }
+
+    async fn start_locked(&self, spec: ProcessPluginSpec) -> CoreResult<()> {
         // Stop the old process before spawning so it releases package directory locks on Windows.
         let old = self.handles.lock().await.get(&spec.id).cloned();
         if let Some(old) = &old {
             old.shutdown().await;
         }
-        let plugin = match ProcessPlugin::spawn_handle(spec.clone()).await {
-            Ok(plugin) => plugin,
-            Err(error) => return Err(error),
-        };
+        let plugin = ProcessPlugin::spawn_handle(spec.clone()).await?;
         if let Err(error) = self.registry.write().await.replace(plugin.clone()) {
             plugin.shutdown().await;
             return Err(error);
@@ -50,7 +68,7 @@ impl PluginHost {
     }
 
     pub async fn stop(&self, id: &str) -> CoreResult<bool> {
-        let _guard = self.lifecycle.lock().await;
+        let _guard = self.lifecycle_guard(id).await;
         let handle = self.handles.lock().await.remove(id);
         let removed = self.running.lock().await.remove(id).is_some();
         self.registry.write().await.unregister(id);
@@ -61,6 +79,7 @@ impl PluginHost {
     }
 
     pub async fn restart(&self, id: &str) -> CoreResult<()> {
+        let _guard = self.lifecycle_guard(id).await;
         let spec = self
             .running
             .lock()
@@ -68,7 +87,7 @@ impl PluginHost {
             .get(id)
             .cloned()
             .ok_or_else(|| crate::CoreError::Plugin(format!("plugin `{id}` is not running")))?;
-        self.start(spec).await
+        self.start_locked(spec).await
     }
 
     /// Make the running plugins match `wanted`: start or replace what is missing or different, stop

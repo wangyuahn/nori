@@ -666,3 +666,89 @@ async fn model_stream_skips_non_json_banner_lines() {
     }
     assert!(saw_text && saw_finished, "stream did not deliver events past non-JSON banner");
 }
+
+const SLOW_DESCRIBE_SCRIPT: &str = r#"
+import json, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        (root / "a_describe_started").touch()
+        deadline = time.time() + 10
+        while not (root / "release_a").exists() and time.time() < deadline:
+            time.sleep(0.02)
+        out({"type": "describe", "tools": [], "hooks": []})
+    elif msg.get("type") == "call":
+        out({"type": "result", "id": msg.get("id"), "data": {}})
+"#;
+
+#[tokio::test]
+async fn slow_plugin_start_does_not_block_other_plugins_lifecycle() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let slow_dir = dir.path().join("slow_a");
+    let fast_dir = dir.path().join("fast_b");
+    std::fs::create_dir_all(&slow_dir).unwrap();
+    std::fs::create_dir_all(&fast_dir).unwrap();
+    std::fs::write(slow_dir.join("plugin.py"), SLOW_DESCRIBE_SCRIPT).unwrap();
+    std::fs::write(fast_dir.join("plugin.py"), SCRIPT).unwrap();
+    std::fs::write(fast_dir.join("mode.txt"), "upper").unwrap();
+
+    let mut slow_spec = spec(&slow_dir);
+    slow_spec.id = "slow_a".into();
+    slow_spec.command = vec![
+        "python3".into(),
+        "plugin.py".into(),
+        dir.path().display().to_string(),
+    ];
+    let mut fast_spec = spec(&fast_dir);
+    fast_spec.id = "fast_b".into();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = Arc::new(PluginHost::new(registry));
+    host.start(fast_spec.clone()).await.unwrap();
+
+    let host_slow = host.clone();
+    let start_a = tokio::spawn(async move { host_slow.start(slow_spec).await });
+    let started_marker = dir.path().join("a_describe_started");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !started_marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("slow plugin never reached describe");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        host.restart("fast_b"),
+    )
+    .await
+    .expect("restart of fast_b was blocked by slow_a's describe")
+    .unwrap();
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        host.stop("fast_b"),
+    )
+    .await
+    .expect("stop of fast_b was blocked by slow_a's describe")
+    .unwrap();
+    assert!(stopped);
+    assert!(!host.running().await.contains(&"fast_b".to_string()));
+
+    std::fs::write(dir.path().join("release_a"), b"1").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), start_a)
+        .await
+        .expect("slow_a did not finish after release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.running().await, ["slow_a"]);
+    host.stop_all().await;
+}

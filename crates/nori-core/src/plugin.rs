@@ -75,6 +75,7 @@ struct PluginEntry {
     plugin: Arc<dyn Plugin>,
 }
 
+#[derive(Clone)]
 struct ToolEntry {
     plugin_id: String,
     priority: i32,
@@ -175,30 +176,15 @@ impl PluginRegistry {
     }
 
     /// Register a plugin in place of one with the same id. The old one is unloaded only after the
-    /// replacement is registered; on failure the previous entry and tools are restored untouched.
+    /// replacement is registered; on failure the registry is restored to its previous state.
     pub fn replace(&mut self, plugin: Arc<dyn Plugin>) -> CoreResult<()> {
         let id = plugin.manifest().id;
+        let tools_snapshot = self.tools.clone();
         let old_entry = self.entries.remove(&id);
-        let old_tools: Vec<(String, String, i32, Arc<dyn Tool>)> = self
-            .tools
-            .iter()
-            .filter(|(_, tool)| tool.plugin_id == id)
-            .map(|(name, tool)| (name.clone(), tool.plugin_id.clone(), tool.priority, tool.tool.clone()))
-            .collect();
         self.tools.retain(|_, tool| tool.plugin_id != id);
         if let Err(error) = self.register(plugin) {
-            self.tools.retain(|_, tool| tool.plugin_id != id);
+            self.tools = tools_snapshot;
             self.entries.remove(&id);
-            for (name, plugin_id, priority, tool) in old_tools {
-                self.tools.insert(
-                    name,
-                    ToolEntry {
-                        plugin_id,
-                        priority,
-                        tool,
-                    },
-                );
-            }
             if let Some(entry) = old_entry {
                 self.entries.insert(id, entry);
             }
@@ -507,5 +493,50 @@ mod tests {
         assert_eq!(unloaded_a.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(registry.get_tool("foo").is_none());
         assert_eq!(registry.get_tool("baz").unwrap().name(), "baz");
+    }
+
+    #[test]
+    fn failed_replace_restores_overwritten_third_party_tools() {
+        let mut registry = PluginRegistry::default();
+        let unloaded_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        registry
+            .register(Arc::new(ToolPlugin {
+                id: "alpha",
+                tools: vec![Arc::new(Named("foo"))],
+                unloaded: unloaded_a.clone(),
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(ToolPlugin {
+                id: "beta",
+                tools: vec![Arc::new(Named("bar"))],
+                unloaded: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }))
+            .unwrap();
+        // Low-priority third-party tool that alpha's replacement would overwrite first.
+        let third_tool: Arc<dyn Tool> = Arc::new(Named("shared"));
+        registry
+            .register_tool("third", -50, third_tool.clone())
+            .unwrap();
+
+        // `shared` gets overwritten by alpha (priority 0 > -50), then `bar` fails against beta.
+        let failed = registry.replace(Arc::new(ToolPlugin {
+            id: "alpha",
+            tools: vec![Arc::new(Named("shared")), Arc::new(Named("bar"))],
+            unloaded: unloaded_a.clone(),
+        }));
+        assert!(failed.is_err());
+        let shared_entry = registry.tools.get("shared").unwrap();
+        assert_eq!(shared_entry.plugin_id, "third");
+        assert!(Arc::ptr_eq(&shared_entry.tool, &third_tool));
+        assert_eq!(shared_entry.priority, -50);
+        assert_eq!(registry.tools.get("foo").unwrap().plugin_id, "alpha");
+        assert_eq!(registry.tools.get("bar").unwrap().plugin_id, "beta");
+        assert_eq!(
+            registry.tools.values().filter(|t| t.plugin_id == "alpha").count(),
+            1
+        );
+        assert_eq!(unloaded_a.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(registry.plugin("alpha").is_some());
     }
 }
