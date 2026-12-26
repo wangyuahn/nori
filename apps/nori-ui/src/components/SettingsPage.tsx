@@ -4,6 +4,7 @@ import { useCore } from '../core';
 import { applyAppearance, colorOf, loadAppearance, resolveTheme, saveAppearance, type Appearance, type ThemeChoice } from '../settings';
 import type { RouteProps } from '../plugin-api';
 import { ModelPicker } from './ModelPicker';
+import { PythonRuntimeBanner } from './PythonRuntimeBanner';
 import { PluginsPanel } from './PluginsPage';
 
 const THEMES: { key: ThemeChoice; label: string }[] = [
@@ -77,6 +78,7 @@ export function SettingsPage({ host, initialTab }: RouteProps & { initialTab?: S
       </header>
       <div className="settings-content" key={activeTab}>
         {activeTab === 'model' && <>
+          <PythonRuntimeBanner/>
           <section className="section model-defaults">
             <h2>默认模型</h2>
             <div><strong>Task</strong><ModelPicker label="Task "/></div>

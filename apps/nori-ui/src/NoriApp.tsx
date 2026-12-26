@@ -13,6 +13,7 @@ import { ContextPanel } from './components/ContextPanel';
 import { BackgroundCommandPage } from './components/BackgroundCommandPage';
 import { Conversation } from './components/Conversation';
 import { PluginsPage } from './components/PluginsPage';
+import { PythonRuntimeBanner } from './components/PythonRuntimeBanner';
 import { SettingsPage } from './components/SettingsPage';
 import { CoreTurnHeader, CoreWorkGroup, coreRenderers } from './components/renderers';
 import { PluginBoundary } from './components/PluginBoundary';
@@ -452,6 +453,7 @@ export function NoriApp() {
         </div>
         <WindowControls/>
       </header>
+      <PythonRuntimeBanner/>
       <div className="content-area">{viewingCommand && activeRoute === HOME_ROUTE ? <BackgroundCommandPage key={viewingCommand} taskId={viewingCommand}/> : renderRoute(activeRoute)}{renderSlot('workspace')}</div>
     </div>
     {panelMount && <>
