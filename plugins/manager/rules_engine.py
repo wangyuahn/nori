@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -54,21 +55,21 @@ _form_mtime = None
 sessions_cache = {'at': 0.0, 'items': []}
 
 
-def api(path, data=None, method=None):
+def api(path, data=None, method=None, timeout=8):
     req = urllib.request.Request(
         os.environ['NORI_BRIDGE_URL'] + '/api/' + path,
         None if data is None else json.dumps(data).encode(),
         {'Content-Type': 'application/json'},
         method=method,
     )
-    with urllib.request.urlopen(req, timeout=30) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
 def sessions():
     if time.time() - sessions_cache['at'] > 5:
         try:
-            sessions_cache['items'] = api('sessions')
+            sessions_cache['items'] = api('sessions', timeout=5)
         except Exception as exc:
             print(f'rules: listing sessions failed: {exc}', file=sys.stderr, flush=True)
         sessions_cache['at'] = time.time()
@@ -84,7 +85,7 @@ def is_profile_session(session_id, profile_id):
     if not session_id:
         return False
     try:
-        return next((s.get('profile') == profile_id for s in api('sessions') if s.get('id') == session_id), False)
+        return next((s.get('profile') == profile_id for s in api('sessions', timeout=5) if s.get('id') == session_id), False)
     except Exception:
         return profile_of(session_id) == profile_id
 
@@ -109,16 +110,32 @@ def _mtime(path):
         return None
 
 
-def _atomic_write(path, text):
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text, encoding='utf-8')
-    tmp.replace(path)
+def atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
+            tmp.write(text)
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def ensure_files():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not PROMPTS_FILE.exists():
-        _atomic_write(PROMPTS_FILE, '[]\n')
+        atomic_write_text(PROMPTS_FILE, '[]\n')
     if not RULES_FILE.exists():
         seed = DEFAULT_RULES
         try:
@@ -126,7 +143,7 @@ def ensure_files():
                 seed = LEGACY_RULES.read_text(encoding='utf-8')
         except OSError:
             pass
-        _atomic_write(RULES_FILE, seed)
+        atomic_write_text(RULES_FILE, seed)
 
 
 def _norm_to(value, default='task'):
@@ -263,7 +280,7 @@ def load(force=False):
 
 
 def _save_form(items):
-    _atomic_write(PROMPTS_FILE, json.dumps(items, ensure_ascii=False, indent=2) + '\n')
+    atomic_write_text(PROMPTS_FILE, json.dumps(items, ensure_ascii=False, indent=2) + '\n')
 
 
 def save_prompt(params):
@@ -314,7 +331,7 @@ def write_rules(code_text):
     if not ok:
         raise ValueError(f'规则代码校验失败，未保存：{error}')
     ensure_files()
-    _atomic_write(RULES_FILE, code_text)
+    atomic_write_text(RULES_FILE, code_text)
     load(force=True)
     return overview()
 
@@ -379,7 +396,11 @@ def hook(message, data=None):
         own_items = []
         insert_data = dict(data.get('insert') or {}) if isinstance(data.get('insert'), dict) else {}
         existing = list(insert_data.get('items') or []) if insert_data else []
+        fanout_deadline = time.monotonic() + 10
         for ref, to in pending:
+            if time.monotonic() >= fanout_deadline - 0.5:
+                print('rules: inject fan-out deadline reached, skipping remaining targets', file=sys.stderr, flush=True)
+                break
             item = ref if isinstance(ref, dict) else lookup.get(ref.id if hasattr(ref, 'id') else ref)
             if item is None and hasattr(ref, 'id'):
                 item = next((p for p in _code.values() if p['id'] == ref.id), None)
@@ -391,9 +412,14 @@ def hook(message, data=None):
                 own_items.append(dict(role='user', name=rendered['id'], content=rendered['text']))
                 continue
             for sid in _targets(to, session.id):
+                remaining = fanout_deadline - time.monotonic()
+                if remaining <= 0.5:
+                    print('rules: inject fan-out deadline reached, skipping remaining targets', file=sys.stderr, flush=True)
+                    break
                 try:
                     api(f'sessions/{sid}/context/insert', dict(source=rendered['id'], items=[
-                        dict(role='user', name=rendered['id'], content=rendered['text'])]), 'POST')
+                        dict(role='user', name=rendered['id'], content=rendered['text'])]), 'POST',
+                        timeout=min(5.0, remaining))
                 except Exception as exc:
                     print(f'rules: injecting {item["id"]} into {sid} failed: {exc}', file=sys.stderr, flush=True)
         all_items = existing + own_items

@@ -119,14 +119,14 @@ DESCRIPTION = dict(type='describe', profile=dict(label='Manager', default=True, 
 ])
 
 
-def api(path, data=None, method=None):
+def api(path, data=None, method=None, timeout=8):
     request = urllib.request.Request(os.environ['NORI_BRIDGE_URL'] + '/api/' + path,
         None if data is None else json.dumps(data).encode(), {'Content-Type': 'application/json'}, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=1800) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        raise ValueError(exc.read().decode()[:500]) from exc
+        raise ValueError(exc.read().decode('utf-8', 'replace')[:500]) from exc
 
 
 def activities():
@@ -137,25 +137,26 @@ def consolidate(ctx, memory):
     if not memory.strip() or len(memory) > 6000:
         raise ValueError('记忆应为 1 到 6000 字')
     path = Path(ctx['session_dir']) / 'transcript.json'
-    obj = json.loads(path.read_text())
+    try:
+        obj = json.loads(path.read_text(encoding='utf-8'))
+    except ValueError:
+        raise ValueError('transcript.json 格式无效') from None
     items = obj['items'] if isinstance(obj, dict) else obj
     start = max(i for i, item in enumerate(items) if item['role'] == 'user'
                 and not item.get('name') and not item['content'].startswith('[harness]'))
     note = dict(role='user', name='manager_memory', content='[harness] 管家长期记忆（历史摘要）\n' + memory)
     # The core appends the in-flight call/result tail after reloading this file.
-    tmp = path.with_suffix('.manager.tmp')
-    tmp.write_text(json.dumps({'items': [note] + items[start:]}, ensure_ascii=False, indent=2))
-    tmp.replace(path)
+    rules_engine.atomic_write_text(path, json.dumps({'items': [note] + items[start:]}, ensure_ascii=False, indent=2))
     return '已巩固长期记忆，当前回合保留。'
 
 
 delegations = 0
 
 
-def activity_result_for(target):
+def activity_result_for(target, timeout=8):
     route = 'sessions/' + target['id']
-    session = api(route)
-    entries = api(route + '/journal')
+    session = api(route, timeout=timeout)
+    entries = api(route + '/journal', timeout=timeout)
     start = 0
     last_user_text = ''
     last_turn_started_ms = None
@@ -253,7 +254,9 @@ def execute(name, args, ctx):
         started = time.time()
         deadline = started + timeout_s
         while True:
-            results = [activity_result_for(t) for t in targets]
+            poll_deadline = min(deadline + 2, time.monotonic() + 20)
+            results = [activity_result_for(t, timeout=max(0.5, min(8.0, poll_deadline - time.monotonic())))
+                       for t in targets]
             all_done = all(
                 r.get('finished')
                 and (since_ms is None or (r.get('turn_started_ms') or 0) >= since_ms)
@@ -261,7 +264,7 @@ def execute(name, args, ctx):
             )
             if all_done or time.time() >= deadline:
                 break
-            time.sleep(1.0)
+            time.sleep(min(1.0, max(0.0, deadline - time.time())))
         out = {
             'all_completed': all_done and all(r.get('outcome') == 'completed' for r in results),
             'timed_out': not all_done,
@@ -293,7 +296,8 @@ def execute(name, args, ctx):
         if isinstance(wait, str):
             wait = wait.strip().lower() not in ('false', '0', 'no')
         dispatched_at_ms = int(time.time() * 1000)
-        res = api(route + '/messages', dict(text=args['text'], sender='manager', wait=bool(wait)))
+        res = api(route + '/messages', dict(text=args['text'], sender='manager', wait=bool(wait)),
+                  timeout=1800 if wait else 8)
         if wait:
             return res
         return {
@@ -323,7 +327,7 @@ def context_window(model):
         return None
     if time.time() - catalog['at'] > 60:
         try:
-            catalog['windows'] = {m['id']: m.get('context') for m in api('providers/providers', dict(op='catalog'))}
+            catalog['windows'] = {m['id']: m.get('context') for m in api('providers/providers', dict(op='catalog'), timeout=3)}
             catalog['at'] = time.time()
         except Exception:
             catalog['at'] = time.time()
@@ -374,6 +378,9 @@ def handle_message(message):
         result = respond(message)
     except Exception as exc:
         result = dict(type='error', message=str(exc))
+    if result.get('type') == 'error' and message.get('id') is None:
+        print(f'manager: {result.get("message")}', file=sys.stderr, flush=True)
+        return
     line = json.dumps(dict(result, id=message.get('id')), ensure_ascii=False)
     with write_lock:
         sys.stdout.write(line + '\n')
@@ -388,9 +395,10 @@ if __name__ == '__main__':
         try:
             message = json.loads(line)
         except Exception as exc:
-            with write_lock:
-                sys.stdout.write(json.dumps(dict(type='error', id=None, message=str(exc))) + '\n')
-                sys.stdout.flush()
+            print(f'manager: invalid JSON line: {exc}', file=sys.stderr, flush=True)
+            continue
+        if not isinstance(message, dict):
+            print('manager: ignoring non-object request', file=sys.stderr, flush=True)
             continue
         if message.get('type') == 'call':
             executor.submit(handle_message, message)

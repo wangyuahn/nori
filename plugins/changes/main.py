@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -72,11 +73,35 @@ def diff_file(sid, seq):
     return session_dir(sid) / f'diff-{int(seq)}.json'
 
 
+def norm_key(path):
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _replace_with_retry(tmp_name, target):
+    for attempt in range(10):
+        try:
+            os.replace(tmp_name, target)
+            return True
+        except PermissionError:
+            if attempt == 9:
+                return False
+            time.sleep(0.05)
+    return False
+
+
 def atomic_write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
+            tmp.write(json.dumps(data, ensure_ascii=False))
+        if not _replace_with_retry(tmp_name, path):
+            raise PermissionError(f'cannot replace {path}')
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def save_state(state):
@@ -96,6 +121,17 @@ def load_state(sid, workspace=''):
             state.setdefault('next_seq', 0)
             if workspace and not state.get('workspace'):
                 state['workspace'] = workspace
+            open_turn = state.get('open')
+            if isinstance(open_turn, dict):
+                for field in ('files', 'pre_bash'):
+                    mapping = open_turn.get(field)
+                    if isinstance(mapping, dict):
+                        merged = {}
+                        for key, value in mapping.items():
+                            nk = norm_key(key)
+                            if nk not in merged:
+                                merged[nk] = value
+                        open_turn[field] = merged
             state_cache[sid] = state
             return state
         except Exception:
@@ -129,7 +165,7 @@ def workspace_for(session_id):
             save_state(state)
             return found
     except Exception as exc:
-        print(f'changes: lookup session {session_id} failed: {exc}', flush=True)
+        print(f'changes: lookup session {session_id} failed: {exc}', file=sys.stderr, flush=True)
     return state.get('workspace') or None
 
 
@@ -153,8 +189,11 @@ def scan_workspace_texts(workspace):
                 continue
             data = read_bytes(abs_path)
             if data is not None:
-                out[abs_path] = data
+                out[norm_key(abs_path)] = data
     return out
+
+
+GIT_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0
 
 
 def is_git_repo(workspace):
@@ -166,7 +205,7 @@ def is_git_repo(workspace):
     if workspace and os.path.isdir(workspace):
         try:
             proc = subprocess.run(['git', 'rev-parse', '--is-inside-work-tree'], cwd=workspace,
-                                  capture_output=True, timeout=10)
+                                  capture_output=True, timeout=15, creationflags=GIT_NO_WINDOW)
             ok = proc.returncode == 0 and proc.stdout.decode().strip() == 'true'
         except Exception:
             ok = False
@@ -176,7 +215,8 @@ def is_git_repo(workspace):
 
 def git_run(workspace, args):
     try:
-        return subprocess.run(['git'] + args, cwd=workspace, capture_output=True, timeout=20)
+        return subprocess.run(['git'] + args, cwd=workspace, capture_output=True,
+                              timeout=15, creationflags=GIT_NO_WINDOW)
     except Exception:
         return None
 
@@ -225,11 +265,28 @@ def read_bytes(path):
 def save_blob(sid, data):
     digest = hashlib.sha256(data).hexdigest()
     bp = session_dir(sid) / 'blobs' / digest
+    if bp.exists():
+        return digest
     bp.parent.mkdir(parents=True, exist_ok=True)
-    if not bp.exists():
-        tmp = bp.with_name(bp.name + '.tmp')
-        tmp.write_bytes(data)
-        tmp.replace(bp)
+    fd, tmp_name = tempfile.mkstemp(prefix='.blob-', suffix='.tmp', dir=str(bp.parent))
+    try:
+        with os.fdopen(fd, 'wb') as tmp:
+            tmp.write(data)
+        for attempt in range(10):
+            if bp.exists():
+                break
+            try:
+                os.replace(tmp_name, bp)
+                break
+            except PermissionError:
+                if attempt == 9 and not bp.exists():
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
     return digest
 
 
@@ -241,19 +298,20 @@ def blob_bytes(sid, digest):
 
 
 def snapshot_into(sid, files_map, abs_path):
-    if abs_path in files_map:
+    key = norm_key(abs_path)
+    if key in files_map:
         return
-    p = Path(abs_path)
+    p = Path(key)
     if p.is_file() and p.stat().st_size > MAX_FILE_BYTES:
         return
-    data = read_bytes(abs_path)
+    data = read_bytes(key)
     if data is None and p.is_file():
         return
-    files_map[abs_path] = {'existed': data is not None, 'blob': save_blob(sid, data) if data is not None else None}
+    files_map[key] = {'existed': data is not None, 'blob': save_blob(sid, data) if data is not None else None}
 
 
 def baseline_bytes(sid, state, files_map, abs_path):
-    entry = files_map.get(abs_path)
+    entry = files_map.get(norm_key(abs_path))
     if entry is not None:
         return blob_bytes(sid, entry['blob']) if entry.get('blob') else None
     workspace = state.get('workspace') or ''
@@ -334,7 +392,7 @@ def finalize_open(sid):
         else:
             path_value = rel_posix
             directory = os.path.dirname(rel_posix)
-            display_dir = directory if directory and directory != '.' else workspace.rstrip('/').split('/')[-1]
+            display_dir = directory if directory and directory != '.' else (os.path.basename(os.path.normpath(workspace)) or workspace)
         entry_existed = files_map.get(abs_path, {}).get('existed', old is not None)
         files.append({
             'path': path_value,
@@ -638,7 +696,10 @@ def respond(msg):
             data = {}
             if df and df.exists():
                 try:
-                    data = json.loads(df.read_text(encoding='utf-8')).get(path) or {}
+                    parsed = json.loads(df.read_text(encoding='utf-8'))
+                    data = parsed.get(path) or {} if isinstance(parsed, dict) else {}
+                    if not isinstance(data, dict):
+                        data = {}
                 except Exception:
                     data = {}
             return dict(type='result', data={'rows': data.get('rows', []), 'added': data.get('added', 0), 'deleted': data.get('deleted', 0)})
@@ -651,9 +712,22 @@ def respond(msg):
 if __name__ == '__main__':
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     for line in sys.stdin:
-        message = json.loads(line)
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+        except Exception as exc:
+            print(f'changes: invalid JSON line: {exc}', file=sys.stderr, flush=True)
+            continue
+        if not isinstance(message, dict):
+            print('changes: ignoring non-object request', file=sys.stderr, flush=True)
+            continue
         try:
             result = respond(message)
         except Exception as exc:
             result = dict(type='error', message=str(exc))
-        print(json.dumps(dict(result, id=message.get('id'))), flush=True)
+        if result.get('type') == 'error' and message.get('id') is None:
+            print(f'changes: {result.get("message")}', file=sys.stderr, flush=True)
+            continue
+        sys.stdout.write(json.dumps(dict(result, id=message.get('id')), ensure_ascii=False) + '\n')
+        sys.stdout.flush()
