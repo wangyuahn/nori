@@ -472,6 +472,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/background/{task_id}/events", get(background_events))
         .route("/api/background/{task_id}/cancel", post(cancel_background))
         .route("/api/plugins", get(list_plugins))
+        .route("/api/plugins/retry", post(retry_plugins))
         .route("/api/plugins/install", post(install_plugins))
         .route("/api/plugins/update", post(update_plugins))
         .route("/api/plugins/search", get(search_plugins))
@@ -1514,6 +1515,15 @@ async fn plugin_views(state: &Shared) -> Vec<PluginView> {
 
 async fn list_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
     wait_initial_ready(&state).await;
+    Json(plugin_views(&state).await)
+}
+
+async fn retry_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
+    wait_initial_ready(&state).await;
+    sync_plugins(&state, &[]).await;
+    let _ = state.plugin_events.send(PluginEvent {
+        changes: Vec::new(),
+    });
     Json(plugin_views(&state).await)
 }
 

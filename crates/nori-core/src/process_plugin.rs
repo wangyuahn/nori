@@ -654,7 +654,7 @@ async fn resolve_python_from_candidates(
     }
     fallback.ok_or_else(|| {
         CoreError::Plugin(
-            "Python >= 3.9 runtime not found; install Python 3.11+ or set NORI_PYTHON to a Python >= 3.9 executable"
+            "未检测到可用的 Python 运行环境（需要 Python >= 3.9，推荐 3.11+），插件无法启动。请前往 https://www.python.org/downloads/ 安装 Python 后点击“重新检测”，或设置环境变量 NORI_PYTHON 指向 Python 可执行文件路径"
                 .into(),
         )
     })
