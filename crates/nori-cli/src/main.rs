@@ -281,8 +281,69 @@ fn print_report(report: &nori_pkg::InstallReport) {
 }
 
 fn default_root() -> PathBuf {
-    std::env::var_os("NORI_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".nori")))
-        .unwrap_or_else(|| PathBuf::from(".nori"))
+    default_root_from(
+        std::env::var_os("NORI_HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOME"),
+        &std::env::temp_dir(),
+    )
+}
+
+fn default_root_from(
+    nori_home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    temp_dir: &std::path::Path,
+) -> PathBuf {
+    if let Some(path) = nori_home.filter(|value| !value.is_empty()) {
+        return PathBuf::from(path);
+    }
+    for base in [userprofile, home].into_iter().flatten() {
+        if !base.is_empty() {
+            return PathBuf::from(base).join(".nori");
+        }
+    }
+    temp_dir.join(".nori")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn default_root_prefers_nori_home_then_userprofile_then_home_then_temp() {
+        let temp = std::env::temp_dir();
+        let temp = temp.as_path();
+        assert_eq!(
+            default_root_from(
+                Some(OsString::from("/custom")),
+                Some(OsString::from("/profile")),
+                Some(OsString::from("/home")),
+                temp,
+            ),
+            PathBuf::from("/custom")
+        );
+        assert_eq!(
+            default_root_from(
+                None,
+                Some(OsString::from("C:\\Users\\u")),
+                Some(OsString::from("/home")),
+                temp,
+            ),
+            PathBuf::from("C:\\Users\\u").join(".nori")
+        );
+        assert_eq!(
+            default_root_from(
+                Some(OsString::new()),
+                Some(OsString::new()),
+                Some(OsString::from("/home")),
+                temp,
+            ),
+            PathBuf::from("/home/.nori")
+        );
+        let fallback = default_root_from(None, None, Some(OsString::new()), temp);
+        assert_eq!(fallback, temp.join(".nori"));
+        assert!(fallback.is_absolute());
+    }
 }
