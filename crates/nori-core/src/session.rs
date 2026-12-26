@@ -148,17 +148,11 @@ impl SessionStore for JsonSessionStore {
         fs::create_dir_all(&dir)
             .await
             .map_err(|error| storage_error(&dir, error))?;
-        let temp = dir.join(format!(".meta.{}.tmp", Uuid::new_v4()));
         let data = serde_json::to_vec_pretty(session)
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        if let Err(error) = fs::write(&temp, data).await {
-            return Err(storage_error(temp, error));
-        }
-        if let Err(error) = fs::rename(&temp, &path).await {
-            let _ = fs::remove_file(&temp).await;
-            return Err(storage_error(path, error));
-        }
-        Ok(())
+        crate::context::write_private_atomic(&path, &data)
+            .await
+            .map_err(|error| storage_error(&path, error))
     }
 
     async fn list(&self) -> CoreResult<Vec<Session>> {

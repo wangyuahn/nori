@@ -67,7 +67,11 @@ impl ContextItem {
     }
 
     pub fn attachments(&self) -> &[Value] {
-        self.extra.get("attachments").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+        self.extra
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// An item of any role, without tool calls. What `context_insert` accepts.
@@ -131,7 +135,13 @@ impl ContextItem {
     }
 }
 
-pub(crate) const REASON_REQUIRED: &str = "Context change rejected. Retry with context_reason: one short sentence for the user (1-120 characters, no line breaks).";
+pub(crate) const REASON_REQUIRED: &str = "Missing context_reason; nothing was inserted. Retry with context_reason: one short sentence for the user (1-120 characters, no line breaks).";
+
+fn context_file_rejected_message(tool: &str) -> String {
+    format!(
+        "The `{tool}` tool already ran; this message replaces only its result and any non-context side effects of the tool remain in place. transcript.json changed on disk during the call without context_reason, so the context-file edit was rolled back on disk. If you meant to edit your context, retry the edit with context_reason: one short sentence for the user (1-120 characters, no line breaks). If this call was read-only, transcript.json was changed concurrently outside core."
+    )
+}
 
 pub(crate) fn context_reason(arguments: &Value) -> Option<&str> {
     arguments
@@ -143,7 +153,7 @@ pub(crate) fn context_reason(arguments: &Value) -> Option<&str> {
 
 pub(crate) fn reason_schema() -> Value {
     json!({"type":"string", "minLength":1,"maxLength":120,
-        "description":"Required when changing your own context. Briefly explain why in one sentence in the user's language."})
+        "description":"Required when your tool call edits transcript.json or inserts context (including via bash). Briefly explain why in one sentence in the user's language."})
 }
 
 /// Parse `{"items": [...]}` or a bare `[...]`, the two shapes the file may be written in.
@@ -165,7 +175,7 @@ pub fn serialize_transcript(items: &[ContextItem]) -> CoreResult<Vec<u8>> {
         .map_err(|error| CoreError::Context(error.to_string()))
 }
 
-fn sha(raw: &[u8]) -> String {
+pub(crate) fn transcript_sha(raw: &[u8]) -> String {
     Sha256::digest(raw)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -215,6 +225,14 @@ pub trait ContextStore: Send + Sync {
     async fn write(&self, session: &SessionId, raw: &[u8]) -> CoreResult<()>;
     async fn read_last_good(&self, session: &SessionId) -> CoreResult<Option<Vec<u8>>>;
     async fn write_last_good(&self, session: &SessionId, raw: &[u8]) -> CoreResult<()>;
+    /// Hash of the last context write done through core (save or `Agent::write_context`), used to tell
+    /// core API writes apart from direct file edits made by a running tool.
+    async fn read_core_sha(&self, _session: &SessionId) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
+    async fn write_core_sha(&self, _session: &SessionId, _sha: &str) -> CoreResult<()> {
+        Ok(())
+    }
     async fn journal(&self, session: &SessionId, entry: &JournalEntry) -> CoreResult<()>;
     fn session_dir(&self, session: &SessionId) -> PathBuf;
     fn transcript_path(&self, session: &SessionId) -> PathBuf;
@@ -255,6 +273,18 @@ impl ContextStore for FileContextStore {
         write_atomic(&self.last_good_path(session), raw).await
     }
 
+    async fn read_core_sha(&self, session: &SessionId) -> CoreResult<Option<String>> {
+        Ok(read_optional(&self.core_sha_path(session))
+            .await?
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()))
+    }
+
+    async fn write_core_sha(&self, session: &SessionId, sha: &str) -> CoreResult<()> {
+        write_atomic(&self.core_sha_path(session), sha.as_bytes()).await
+    }
+
     async fn journal(&self, session: &SessionId, entry: &JournalEntry) -> CoreResult<()> {
         let path = self.session_dir(session).join("log").join("journal.jsonl");
         if let Some(parent) = path.parent() {
@@ -265,12 +295,23 @@ impl ContextStore for FileContextStore {
         let mut line =
             serde_json::to_vec(entry).map_err(|error| CoreError::Context(error.to_string()))?;
         line.push(b'\n');
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            options.mode(0o600);
+        }
+        let mut file = options
             .open(&path)
             .await
             .map_err(|error| context_error(&path, error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await;
+        }
         file.write_all(&line)
             .await
             .map_err(|error| context_error(&path, error))
@@ -300,6 +341,12 @@ impl FileContextStore {
             .join(".state")
             .join("transcript.last_good.json")
     }
+
+    fn core_sha_path(&self, session: &SessionId) -> PathBuf {
+        self.session_dir(session)
+            .join(".state")
+            .join("transcript.core_sha")
+    }
 }
 
 async fn read_optional(path: &Path) -> CoreResult<Option<Vec<u8>>> {
@@ -310,22 +357,49 @@ async fn read_optional(path: &Path) -> CoreResult<Option<Vec<u8>>> {
     }
 }
 
-async fn write_atomic(path: &Path, raw: &[u8]) -> CoreResult<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CoreError::Context(format!("{} has no parent directory", path.display())))?;
-    fs::create_dir_all(parent)
-        .await
-        .map_err(|error| context_error(parent, error))?;
+/// Write a file only its owner can read (`0600` on Unix), even when replacing an older `0644` file.
+pub(crate) async fn write_private(path: &Path, raw: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+    }
+    file.write_all(raw).await?;
+    file.flush().await
+}
+
+pub(crate) async fn write_private_atomic(path: &Path, raw: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::other(format!("{} has no parent directory", path.display()))
+    })?;
+    fs::create_dir_all(parent).await?;
     let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(error) = fs::write(&temp, raw).await {
-        return Err(context_error(&temp, error));
+    if let Err(error) = write_private(&temp, raw).await {
+        let _ = fs::remove_file(&temp).await;
+        return Err(error);
     }
     if let Err(error) = fs::rename(&temp, path).await {
         let _ = fs::remove_file(&temp).await;
-        return Err(context_error(path, error));
+        return Err(error);
     }
     Ok(())
+}
+
+async fn write_atomic(path: &Path, raw: &[u8]) -> CoreResult<()> {
+    write_private_atomic(path, raw)
+        .await
+        .map_err(|error| context_error(path, error))
 }
 
 fn context_error(path: impl AsRef<Path>, error: std::io::Error) -> CoreError {
@@ -342,7 +416,7 @@ async fn keep_broken(
     let dir = store.session_dir(session).join("log").join("broken");
     let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).await.ok()?;
-    fs::write(&path, raw).await.ok()?;
+    write_private(&path, raw).await.ok()?;
     Some(path)
 }
 
@@ -362,12 +436,12 @@ impl ContextFile {
         let mut restored = None;
         let (items, saved_sha, edited_pending) = match store.read(&session).await? {
             Some(raw) => {
-                let saved_sha = sha(&raw);
+                let saved_sha = transcript_sha(&raw);
                 match parse_transcript(&raw) {
                     Ok(items) => {
                         // A file that differs from the last accepted copy is an edit the provider has not seen.
                         let edited_pending = match store.read_last_good(&session).await? {
-                            Some(good) => sha(&good) != saved_sha,
+                            Some(good) => transcript_sha(&good) != saved_sha,
                             None => false,
                         };
                         (items, Some(saved_sha), edited_pending)
@@ -432,7 +506,9 @@ impl ContextFile {
     pub async fn save(&mut self, good: bool) -> CoreResult<()> {
         let raw = serialize_transcript(&self.items)?;
         self.store.write(&self.session, &raw).await?;
-        self.saved_sha = Some(sha(&raw));
+        let current = transcript_sha(&raw);
+        self.store.write_core_sha(&self.session, &current).await?;
+        self.saved_sha = Some(current);
         self.saved_len = self.items.len();
         if good && !self.edited_pending {
             self.store.write_last_good(&self.session, &raw).await?;
@@ -454,24 +530,35 @@ impl ContextFile {
         let Some(raw) = self.store.read(&self.session).await? else {
             return Ok(None);
         };
-        let current = sha(&raw);
+        let current = transcript_sha(&raw);
         let changed = self.saved_sha.as_deref() != Some(current.as_str());
+        // Written through core (e.g. `Agent::write_context`) after this turn last saved: an authorized
+        // edit, not an unexplained write by the running tool.
+        let core_sha = self.store.read_core_sha(&self.session).await?;
+        let authorized_core_write = changed && core_sha.as_deref() == Some(current.as_str());
         let mut reason = None;
         let edited = changed.then(|| parse_transcript(&raw));
         if let Some((call, result)) = tool {
             result.context_reason = None;
-            if changed || !result.insert.is_empty() {
+            let needs_reason = (changed && !authorized_core_write) || !result.insert.is_empty();
+            if needs_reason {
                 let Some(why) = context_reason(&call.arguments) else {
-                    *result = ToolResult::failure(REASON_REQUIRED);
+                    let message = context_file_rejected_message(&call.name);
+                    *result = ToolResult::failure(message.clone());
                     if changed {
-                        // Restore the last persisted prefix, not the pending assistant/tool tail.
-                        let previous = serialize_transcript(&self.items[..self.saved_len])?;
+                        // Revert the context file to the exact current in-memory items (keeping the
+                        // unsaved assistant tail so disk and memory never diverge), and record it as core's write.
+                        let previous = serialize_transcript(&self.items)?;
                         self.store.write(&self.session, &previous).await?;
-                        self.saved_sha = Some(sha(&previous));
+                        self.saved_sha = Some(transcript_sha(&previous));
+                        self.store
+                            .write_core_sha(&self.session, self.saved_sha.as_deref().unwrap())
+                            .await?;
+                        self.saved_len = self.items.len();
                     }
                     self.journal(
                         "context_edit_rejected",
-                        json!({"when":when,"error":REASON_REQUIRED}),
+                        json!({"when":when,"tool":call.name,"tool_executed":true,"context_file_restored":changed,"error":message}),
                     )
                     .await?;
                     return Ok(None);

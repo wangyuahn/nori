@@ -37,6 +37,14 @@ win:
     - nsis
     - msi
 
+# Do not ship /usr/lib/.build-id symlinks: prebuilt Electron binaries (e.g. chrome-sandbox)
+# share build IDs with other Electron apps (VS Code, Kimi Code, etc.) and collide in dnf/rpm.
+rpm:
+  fpm:
+    - "--rpmbuild-define"
+    - "_build_id_links none"
+
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}

@@ -52,7 +52,7 @@ impl PromptBuilder for DefaultPrompt {
              file: replace stale history and bulky outputs with verified facts, user constraints, paths, \
              decisions, progress, open questions and next steps. Preserve the latest request and keep \
              tool calls with their matching results. Never invent missing facts.\n\n\
-             After each round the framework appends one line with the round number and the size of the context. \
+             After each tool round of the current turn the framework appends one line with the tool-round number and the size of the context. \
              When the task is done, reply without calling a tool: that reply ends the turn, so say what was \
              produced and where.",
             context.workspace.display(),

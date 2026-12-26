@@ -17,10 +17,10 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ContextBreakdown, ContextEdit, ContextFile, ContextItem, ContextStore, CoreError, CoreResult, Event,
-    EventContext, Hook, MessageSender, Model, ModelEvent, ModelRequest, Plugin, PluginRegistry,
-    PromptBuilder, PromptContext, PromptSection, Role, Session, SessionId, SessionStatus, SessionStore,
-    Tool, ToolCall, ToolContext, ToolResult, tools::builtin_tools,
+    ContextBreakdown, ContextEdit, ContextFile, ContextItem, ContextStore, CoreError, CoreResult,
+    Event, EventContext, Hook, MessageSender, Model, ModelEvent, ModelRequest, Plugin,
+    PluginRegistry, PromptBuilder, PromptContext, PromptSection, Role, Session, SessionId,
+    SessionStatus, SessionStore, Tool, ToolCall, ToolContext, ToolResult, tools::builtin_tools,
 };
 
 #[derive(Clone, Debug)]
@@ -376,14 +376,23 @@ impl Agent {
     /// Estimated tokens of each request part for a session right now, and the model's context window.
     /// Uses the same system prompt, tool filter and context items the next model call would send, so
     /// it works before the first model call and after context edits or compaction.
-    pub async fn context_usage_snapshot(&self, id: &SessionId) -> CoreResult<(ContextBreakdown, Option<u64>)> {
-        let session = self.sessions.load(id).await?.ok_or(CoreError::InvalidSessionId)?;
+    pub async fn context_usage_snapshot(
+        &self,
+        id: &SessionId,
+    ) -> CoreResult<(ContextBreakdown, Option<u64>)> {
+        let session = self
+            .sessions
+            .load(id)
+            .await?
+            .ok_or(CoreError::InvalidSessionId)?;
         let context = ContextFile::open(self.contexts.clone(), id.clone()).await?;
         let settings = self.settings.read().await.clone();
         let selection = settings.selection(&session);
         let (tools, profile) = self.session_tools(&session, &settings).await?;
         let context_path = context.path();
-        let system = self.session_system_prompt(&session, profile.as_ref(), &tools, &context_path, &settings).await;
+        let system = self
+            .session_system_prompt(&session, profile.as_ref(), &tools, &context_path, &settings)
+            .await;
         let window = self.context_window(selection.model.as_deref()).await;
         let mut breakdown = breakdown_items_tokens(context.items());
         breakdown.system = estimate_tokens(&system);
@@ -398,9 +407,12 @@ impl Agent {
     ) -> CoreResult<(Vec<crate::ModelTool>, Option<crate::ChatProfile>)> {
         let registry = self.plugins.read().await;
         let profile = match &session.profile {
-            Some(id) => Some(registry.profiles().remove(id).ok_or_else(|| {
-                CoreError::Plugin(format!("profile {id} is unavailable"))
-            })?),
+            Some(id) => Some(
+                registry
+                    .profiles()
+                    .remove(id)
+                    .ok_or_else(|| CoreError::Plugin(format!("profile {id} is unavailable")))?,
+            ),
             None => None,
         };
         let mut tools = registry.model_tools();
@@ -455,6 +467,9 @@ impl Agent {
         let raw = crate::context::serialize_transcript(items)?;
         self.contexts.write(id, &raw).await?;
         self.contexts
+            .write_core_sha(id, &crate::context::transcript_sha(&raw))
+            .await?;
+        self.contexts
             .journal(
                 id,
                 &crate::JournalEntry::new("context_write", json!({ "items": items.len() })),
@@ -503,7 +518,15 @@ impl Agent {
         cancellation: CancellationToken,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<TurnOutcome> {
-        self.send_content(session_id,text,attachments,MessageSender::User,cancellation,events).await
+        self.send_content(
+            session_id,
+            text,
+            attachments,
+            MessageSender::User,
+            cancellation,
+            events,
+        )
+        .await
     }
 
     /// Send a message with its origin preserved in the activity context.
@@ -515,7 +538,8 @@ impl Agent {
         cancellation: CancellationToken,
         events: mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<TurnOutcome> {
-        self.send_content(session_id,text,Vec::new(),sender,cancellation,events).await
+        self.send_content(session_id, text, Vec::new(), sender, cancellation, events)
+            .await
     }
 
     pub async fn send_content(
@@ -662,7 +686,12 @@ impl Agent {
         let Event::TurnStarted { text, .. } = started else {
             return Err(CoreError::Plugin("the turn did not start".into()));
         };
-        context.journal("user", json!({ "text": text, "started_at_ms": started_at_ms })).await?;
+        context
+            .journal(
+                "user",
+                json!({ "text": text, "started_at_ms": started_at_ms }),
+            )
+            .await?;
 
         // A previous run may have stopped between a tool call and its result.
         let (added, removed) = context.repair_tool_pairs(
@@ -680,8 +709,11 @@ impl Agent {
                 .await?;
         }
 
-        let mut user=ContextItem::user_from(text, sender);
-        if !attachments.is_empty(){user.extra.insert("attachments".into(),Value::Array(attachments));}
+        let mut user = ContextItem::user_from(text, sender);
+        if !attachments.is_empty() {
+            user.extra
+                .insert("attachments".into(), Value::Array(attachments));
+        }
         context.push(user);
         // The file is what the model may edit from here on, so it exists before the first call. The turn
         // is announced only now: a client that reloads the context on TurnStarted always sees the new
@@ -696,7 +728,7 @@ impl Agent {
         let mut round = 0usize;
         loop {
             if cancellation.is_cancelled() {
-                return finish_cancelled(&mut context).await;
+                return finish_cancelled(&mut context, None).await;
             }
             if let Some(edit) = self
                 .adopt_edit(&mut context, "before the call", &hooks, &mut ctx, None)
@@ -705,7 +737,7 @@ impl Agent {
                 context.push(ContextItem::note_named(
                     "context_edit",
                     format!(
-                        "loaded your edited context ({} -> {} items{}).",
+                        "loaded your edited context ({} -> {} items{}) from transcript.json; later context saves build on this version.",
                         edit.items_before,
                         edit.items_after,
                         if edit.kept_tail > 0 {
@@ -730,12 +762,14 @@ impl Agent {
             let selection = settings.selection(session);
             let (tools, profile) = self.session_tools(session, &settings).await?;
             let context_path = context.path();
-            let system = self.session_system_prompt(session, profile.as_ref(), &tools, &context_path, &settings).await;
+            let system = self
+                .session_system_prompt(session, profile.as_ref(), &tools, &context_path, &settings)
+                .await;
             let mut before_model = Event::BeforeModel {
                 session_id: session.id.clone(),
                 round: round + 1,
                 request: ModelRequest {
-                    session_dir:Some(self.contexts.session_dir(&session.id)),
+                    session_dir: Some(self.contexts.session_dir(&session.id)),
                     system,
                     model: selection.model.clone(),
                     reasoning_effort: selection.reasoning_effort,
@@ -852,7 +886,7 @@ impl Agent {
             round += 1;
             for call in calls {
                 if cancellation.is_cancelled() {
-                    return finish_cancelled(&mut context).await;
+                    return finish_cancelled(&mut context, None).await;
                 }
                 let mut before_tool = Event::BeforeTool {
                     session_id: session.id.clone(),
@@ -889,7 +923,9 @@ impl Agent {
                     (None, None) => match self.run_tool(session, &call, cancellation, events).await
                     {
                         Ok(result) => result,
-                        Err(CoreError::Cancelled) => return finish_cancelled(&mut context).await,
+                        Err(CoreError::Cancelled) => {
+                            return finish_cancelled(&mut context, Some(&call)).await;
+                        }
                         Err(error) => ToolResult::failure(error.to_string()),
                     },
                 };
@@ -935,7 +971,7 @@ impl Agent {
                     context.push(ContextItem::note_named(
                         "context_edit",
                         format!(
-                            "loaded your edited context ({} -> {} items{}).",
+                            "loaded your edited context ({} -> {} items{}) from transcript.json; later context saves build on this version.",
                             edit.items_before,
                             edit.items_after,
                             if edit.kept_tail > 0 {
@@ -964,7 +1000,7 @@ impl Agent {
                     .map(|(input, output)| format!(" | in {input} out {output} tokens"))
                     .unwrap_or_default();
                 context.push(ContextItem::note_named("round_summary", format!(
-                    "round {round} | {items} context items, {chars} chars{tokens} | {:.0}s elapsed",
+                    "tool round {round} of this turn | {items} context items, {chars} chars{tokens} | {:.0}s elapsed",
                     started.elapsed().as_secs_f64()
                 )));
             }
@@ -1028,7 +1064,7 @@ impl Agent {
                     if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
                         context.push(assistant_item(text.clone(), calls.clone(), reasoning.clone()));
                     }
-                    return finish_cancelled(context).await.map(|_| None);
+                    return finish_cancelled(context, None).await.map(|_| None);
                 }
                 next = stream.recv() => next,
             };
@@ -1074,8 +1110,10 @@ impl Agent {
             }
         }
         if let Some(error) = failure {
-            // Keep what the model had produced so the next turn can continue from it.
+            // Keep what the model had produced so the next turn can continue from it, without
+            // overwriting context-file edits made while the model was streaming.
             if !text.is_empty() || !reasoning.is_empty() || !calls.is_empty() {
+                context.reload_if_edited("after model error").await?;
                 context.push(assistant_item(text, calls, reasoning));
                 context.save(false).await?;
             }
@@ -1166,7 +1204,9 @@ impl Agent {
         let path = dir.join(format!("{}.txt", crate::tools::safe_file_stem(&call.id)));
         let stored = async {
             tokio::fs::create_dir_all(&dir).await.ok()?;
-            tokio::fs::write(&path, &result.content).await.ok()?;
+            crate::context::write_private(&path, result.content.as_bytes())
+                .await
+                .ok()?;
             Some(path)
         }
         .await;
@@ -1453,9 +1493,11 @@ fn estimate_tools_tokens(tools: &[crate::ModelTool]) -> u64 {
 fn breakdown_items_tokens(items: &[ContextItem]) -> ContextBreakdown {
     let mut breakdown = ContextBreakdown::default();
     for item in items {
-        let mut tokens = 4 + estimate_tokens(&item.content) + 1_500 * item.attachments().len() as u64;
+        let mut tokens =
+            4 + estimate_tokens(&item.content) + 1_500 * item.attachments().len() as u64;
         for call in &item.tool_calls {
-            tokens += 8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string());
+            tokens +=
+                8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string());
         }
         match item.role {
             Role::Tool => breakdown.tool_results += tokens,
@@ -1477,13 +1519,46 @@ fn assistant_item(text: String, calls: Vec<ToolCall>, reasoning: String) -> Cont
     item
 }
 
-async fn finish_cancelled(context: &mut ContextFile) -> CoreResult<TurnOutcome> {
-    for call in context.open_tool_calls() {
+async fn finish_cancelled(
+    context: &mut ContextFile,
+    running_call: Option<&ToolCall>,
+) -> CoreResult<TurnOutcome> {
+    // Adopt context-file edits made while the turn was running before saving the closing results.
+    context.reload_if_edited("on cancellation").await?;
+    let open_before = context.open_tool_calls();
+    let mut interrupted_id = None;
+    if let Some(running) = running_call
+        && open_before.iter().any(|call| call.id == running.id)
+    {
+        interrupted_id = Some(running.id.clone());
         context.push(ContextItem::tool(
-            &call,
-            &ToolResult::failure("The turn was cancelled before this tool ran."),
+            running,
+            &ToolResult::failure(format!(
+                "The turn was cancelled while the `{}` tool was running. It started and may have produced partial side effects; inspect its state before retrying.",
+                running.name
+            )),
         ));
     }
+    let mut not_started = Vec::new();
+    for call in context.open_tool_calls() {
+        not_started.push(call.id.clone());
+        context.push(ContextItem::tool(
+            &call,
+            &ToolResult::failure(format!(
+                "This `{}` tool call did not run: the turn was cancelled before it started, so it produced no side effects.",
+                call.name
+            )),
+        ));
+    }
+    context
+        .journal(
+            "turn_cancelled",
+            json!({
+                "interrupted_tool": interrupted_id,
+                "not_started_tool_ids": not_started,
+            }),
+        )
+        .await?;
     context.save(true).await?;
     Ok(TurnOutcome::Cancelled)
 }
@@ -1601,7 +1676,14 @@ mod tests {
         assert_eq!(estimate_request_tokens(&request), 18);
         assert_eq!(
             breakdown_request_tokens(&request),
-            ContextBreakdown { system: 1, tools: 10, user: 7, reminders: 0, assistant: 0, tool_results: 0 }
+            ContextBreakdown {
+                system: 1,
+                tools: 10,
+                user: 7,
+                reminders: 0,
+                assistant: 0,
+                tool_results: 0
+            }
         );
     }
 }

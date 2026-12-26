@@ -196,10 +196,21 @@ async fn workspace_changed_mid_turn_applies_to_later_rounds_and_survives_turn_en
     assert_eq!(outcome, TurnOutcome::Completed);
 
     let requests = model.requests.lock().await;
-    assert!(requests[0].system.contains(&format!("Workspace: {}", dir.path().display())));
-    assert!(requests[1].system.contains(&format!("Workspace: {}", target.display())));
+    assert!(
+        requests[0]
+            .system
+            .contains(&format!("Workspace: {}", dir.path().display()))
+    );
+    assert!(
+        requests[1]
+            .system
+            .contains(&format!("Workspace: {}", target.display()))
+    );
     drop(requests);
-    assert_eq!(probed.lock().await.as_slice(), std::slice::from_ref(&target));
+    assert_eq!(
+        probed.lock().await.as_slice(),
+        std::slice::from_ref(&target)
+    );
     let stored = agent.get_session(&session.id).await.unwrap().unwrap();
     assert_eq!(stored.workspace, target);
     assert_eq!(stored.status, SessionStatus::Idle);
@@ -1599,16 +1610,30 @@ async fn journal_turn_entries_share_their_start_timestamp() {
     let session = agent.create_session("timing", dir.path()).await.unwrap();
     for text in ["first", "second"] {
         agent
-            .send_user_message(&session.id, text, CancellationToken::new(), mpsc::unbounded_channel().0)
+            .send_user_message(
+                &session.id,
+                text,
+                CancellationToken::new(),
+                mpsc::unbounded_channel().0,
+            )
             .await
             .unwrap();
     }
     let context_path = agent.context_path(&session.id);
     let journal_path = context_path.parent().unwrap().join("log/journal.jsonl");
     let raw = tokio::fs::read_to_string(journal_path).await.unwrap();
-    let entries: Vec<Value> = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let users: Vec<&Value> = entries.iter().filter(|entry| entry["kind"] == "user").collect();
-    let finishes: Vec<&Value> = entries.iter().filter(|entry| entry["kind"] == "turn_finished").collect();
+    let entries: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let users: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["kind"] == "user")
+        .collect();
+    let finishes: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["kind"] == "turn_finished")
+        .collect();
     assert_eq!(users.len(), 2);
     assert_eq!(finishes.len(), 2);
     for (user, finish) in users.iter().zip(&finishes) {
@@ -1616,4 +1641,284 @@ async fn journal_turn_entries_share_their_start_timestamp() {
         assert_eq!(user["started_at_ms"], finish["started_at_ms"]);
         assert!(finish["duration_ms"].is_number());
     }
+}
+
+struct ApiContextWriterTool {
+    agent: Arc<std::sync::OnceLock<Arc<Agent>>>,
+}
+
+#[async_trait]
+impl Tool for ApiContextWriterTool {
+    fn name(&self) -> &str {
+        "api_context_writer"
+    }
+    fn description(&self) -> &str {
+        "Write context through the core API during the tool run."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        let agent = self.agent.get().unwrap().clone();
+        agent
+            .write_context(
+                &context.session_id,
+                &[
+                    ContextItem::user("written via core api"),
+                    ContextItem::user("second api item"),
+                ],
+            )
+            .await?;
+        Ok(ToolResult::success("api write done"))
+    }
+}
+
+#[tokio::test]
+async fn core_write_context_mid_turn_is_not_rolled_back_by_an_unexplained_tool() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-1".into(),
+                name: "api_context_writer".into(),
+                arguments: json!({}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let agent = Arc::new(
+        Agent::builder(
+            model.clone(),
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .tool(
+            "test",
+            0,
+            Arc::new(ApiContextWriterTool {
+                agent: slot.clone(),
+            }),
+        )
+        .unwrap()
+        .build(),
+    );
+    let _ = slot.set(agent.clone());
+    let session = agent.create_session("api-edit", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    agent
+        .send_user_message(&session.id, "start", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+
+    let requests = model.requests.lock().await;
+    let sent = &requests[1].items;
+    assert!(
+        sent.iter()
+            .any(|item| item.content == "written via core api")
+    );
+    let tool_item = sent
+        .iter()
+        .find(|item| item.tool_call_id.as_deref() == Some("call-1"))
+        .unwrap();
+    assert!(!tool_item.is_error);
+    assert_eq!(tool_item.content, "api write done");
+}
+
+#[tokio::test]
+async fn rejected_context_edit_explains_execution_and_keeps_disk_and_memory_consistent() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "no-reason".into(),
+                name: "rewrite_context".into(),
+                arguments: json!({}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("test", 0, Arc::new(RewriteContextTool))
+    .unwrap()
+    .build();
+    let session = agent.create_session("edit", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "original", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+
+    let items = transcript(dir.path(), &session.id);
+    assert_eq!(items[0].content, "original");
+    // The assistant tool_calls message was never dropped from disk and every call has its result.
+    assert_eq!(items[1].tool_calls.len(), 1);
+    assert_eq!(items[2].tool_call_id.as_deref(), Some("no-reason"));
+    assert!(items[2].is_error);
+    assert!(items[2].content.contains("already ran"));
+    assert!(items[2].content.contains("remain in place"));
+    assert!(items[2].content.contains("context_reason"));
+    assert!(!items[2].extra.contains_key("context_reason"));
+
+    let journal = tokio::fs::read_to_string(
+        dir.path()
+            .join(session.id.to_string())
+            .join("log/journal.jsonl"),
+    )
+    .await
+    .unwrap();
+    let rejected = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|entry| entry["kind"] == "context_edit_rejected")
+        .unwrap();
+    assert_eq!(rejected["tool_executed"], true);
+    assert_eq!(rejected["context_file_restored"], true);
+}
+
+struct SlowCancelTool;
+
+#[async_trait]
+impl Tool for SlowCancelTool {
+    fn name(&self) -> &str {
+        "slow_cancel"
+    }
+    fn description(&self) -> &str {
+        "Run until cancelled."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        context.cancellation.cancelled().await;
+        Err(CoreError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn cancelling_mid_tool_distinguishes_running_and_not_started_calls() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        ModelEvent::ToolCall {
+            id: "call-running".into(),
+            name: "slow_cancel".into(),
+            arguments: json!({}),
+        },
+        ModelEvent::ToolCall {
+            id: "call-later".into(),
+            name: "echo".into(),
+            arguments: json!({"text":"never ran"}),
+        },
+        ModelEvent::Finished,
+    ])]));
+    let agent = Arc::new(
+        Agent::builder(
+            model,
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .tool("test", 0, Arc::new(SlowCancelTool))
+        .unwrap()
+        .build(),
+    );
+    let session = agent
+        .create_session("cancel-mid", dir.path())
+        .await
+        .unwrap();
+    let cancellation = CancellationToken::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = {
+        let agent = agent.clone();
+        let id = session.id.clone();
+        let token = cancellation.clone();
+        tokio::spawn(async move { agent.send_user_message(&id, "go", token, tx).await })
+    };
+    while !matches!(
+        rx.recv().await,
+        Some(AgentEvent::ToolStarted { ref call, .. }) if call.id == "call-running"
+    ) {}
+    cancellation.cancel();
+
+    assert_eq!(handle.await.unwrap().unwrap(), TurnOutcome::Cancelled);
+    let items = transcript(dir.path(), &session.id);
+    let running = items
+        .iter()
+        .find(|item| item.tool_call_id.as_deref() == Some("call-running"))
+        .unwrap();
+    assert!(
+        running.content.contains("was running"),
+        "{}",
+        running.content
+    );
+    assert!(running.content.contains("partial side effects"));
+    assert!(running.content.contains("slow_cancel"));
+    let later = items
+        .iter()
+        .find(|item| item.tool_call_id.as_deref() == Some("call-later"))
+        .unwrap();
+    assert!(later.content.contains("did not run"), "{}", later.content);
+    assert!(later.content.contains("before it started"));
+    assert!(later.content.contains("echo"));
+
+    let journal = tokio::fs::read_to_string(
+        dir.path()
+            .join(session.id.to_string())
+            .join("log/journal.jsonl"),
+    )
+    .await
+    .unwrap();
+    assert!(journal.contains("\"turn_cancelled\""));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn context_transcript_journal_and_tool_outputs_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "call-bash".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"printf hello"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = agent_with(model, dir.path());
+    let session = agent.create_session("private", dir.path()).await.unwrap();
+    let base = dir.path().join(session.id.to_string());
+    let journal_path = base.join("log/journal.jsonl");
+    tokio::fs::create_dir_all(journal_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&journal_path, b"").await.unwrap();
+    std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    agent
+        .send_user_message(
+            &session.id,
+            "run",
+            CancellationToken::new(),
+            mpsc::unbounded_channel().0,
+        )
+        .await
+        .unwrap();
+
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&base.join("transcript.json")), 0o600);
+    assert_eq!(mode(&base.join("meta.json")), 0o600);
+    assert_eq!(mode(&base.join(".state/transcript.last_good.json")), 0o600);
+    assert_eq!(mode(&journal_path), 0o600);
+    assert_eq!(mode(&base.join("log/outputs/call-bash.txt")), 0o600);
 }

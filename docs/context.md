@@ -10,9 +10,14 @@
 transcript.json                 上下文：发给模型的全部条目
 meta.json                       会话标题、工作目录、状态
 .state/transcript.last_good.json  最近一次被供应商接受的上下文
+.state/transcript.core_sha       核心最近一次写入上下文的哈希（用来区分核心写入和直接改文件）
 log/journal.jsonl               只追加的日志：发生过的一切
 log/outputs/<call_id>.txt       工具的完整输出（给模型的是截断版）
 ```
+
+会话目录里由核心写出的文件（`transcript.json`、`meta.json`、`.state/` 下的文件、`journal.jsonl`、`log/outputs/*.txt`、`log/broken/*.json`）在 Unix 上权限一律是 `0600`（仅当前用户可读写），已存在的 `0644` 旧文件也会在下一次写入时被收紧到 `0600`。
+
+`journal.jsonl` 是只追加的审计日志，**不记录 reasoning（思考链）字段**：它只记录用户消息正文、助手回复正文和工具调用参数。`consolidate`（整理上下文）只改写 `transcript.json`，不会删审计日志；`reasoning` 只存在 `transcript.json` 条目的 `reasoning` 字段里（不发给供应商），把它从 `transcript.json` 删掉或替换字符串后会随下次保存持久生效，但历史 `tool_call.arguments` 或消息正文里出现过的密钥仍留在 `journal.jsonl` 里。
 
 ## 格式
 
@@ -64,7 +69,10 @@ assistant 条目可以带 `reasoning` 字段，内容是这一轮模型思考的
 
 ### Agent 的修改理由
 
-Agent 调用工具改变自己的上下文时，在工具参数传入 `context_reason`，用用户的语言简述目的（单行，去除首尾空白后 1 至 120 字）。例如 `"为后续验收保留已确认的需求，移除重复日志。"`。这包括工具改写文件及工具结果携带 `insert`。没有合规理由时，核心拒绝该次上下文变动，保留原内容并向模型报告错误。用户手动保存、普通文件编辑和插件钩子自动注入不需要填写。
+Agent 调用工具改变自己的上下文时，在工具参数传入 `context_reason`，用用户的语言简述目的（单行，去除首尾空白后 1 至 120 字）。例如 `"为后续验收保留已确认的需求，移除重复日志。"`。这包括工具（含 `bash` 脚本）改写文件及工具结果携带 `insert`。
+
+- **缺少合规理由时**：工具本身**已经执行完毕**（非上下文文件的副作用不会撤销），报错信息只替换该工具的结果；磁盘上的 `transcript.json` 被恢复为当前内存中的上下文快照（保留未落盘的尾部条目，内存与磁盘保持一致）。报错文案会明确写出“已执行、非上下文副作用未撤销、上下文文件改动已回滚”。
+- **通过核心接口的修改不需要 `context_reason`**：用户手动保存、`PUT /api/sessions/{id}/context` / `Agent::write_context`、插件钩子自动注入都会被核心记录授权哈希并直接采用，不会被正在跑的工具误判回滚。回合运行中或模型报错保存前，核心也会先检查并采用外部对 `transcript.json` 的修改，避免覆盖。
 
 成功后 `tool_finished.result.context_reason` 和历史工具条目 `context_reason` 用于在对话中显示理由，无需展开工具记录。文件改写另有 `context_edited.edit.reason`。日志中保留对应工具结果和修改记录。
 
@@ -84,7 +92,9 @@ Agent 调用工具改变自己的上下文时，在工具参数传入 `context_r
 供应商要求每个工具调用都有结果、每个结果都有调用。核心保证这一点：
 
 - 一轮开始时修补：有调用没结果的补一条失败结果，有结果没调用的删掉，并加一条说明。
-- 回合被取消时，没跑完的调用补上「被取消」的结果。
+- 回合被取消时，没结果的调用按所处阶段分别补结果，并记一条 `turn_cancelled` 日志：
+  - 取消时正在执行的工具：结果明确说明“工具已在运行中被取消，可能已产生部分副作用，重试前先检查状态”；
+  - 尚未开始执行的工具：结果明确说明“在开始前被取消、未执行，没有产生该工具的副作用”。
 
 ## 日志
 
@@ -98,7 +108,8 @@ Agent 调用工具改变自己的上下文时，在工具参数传入 `context_r
 | `tool_result` | `tool`, `id`, `is_error`, `chars` |
 | `turn_finished` | `duration_ms`, `result`（`outcome` 或 `error`） |
 | `context_edit` | `edit`（`when`, `items_before`, `items_after`, `kept_tail`, `reason?`） |
-| `context_edit_rejected` | `when`, `error` |
+| `context_edit_rejected` | `when`, `error`；工具后检查时另带 `tool`, `tool_executed`, `context_file_restored` |
+| `turn_cancelled` | `interrupted_tool`（取消时正在跑的工具 id 或 null）, `not_started_tool_ids` |
 | `context_revert` | `error` |
 | `context_restored` | `error` |
 | `context_write` | `items` |

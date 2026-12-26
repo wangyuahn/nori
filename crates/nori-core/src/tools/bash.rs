@@ -141,7 +141,7 @@ impl Tool for BashTool {
                 message: format!("{}: {error}", dir.display()),
             });
         }
-        tokio::fs::write(&full_path, &output)
+        crate::context::write_private(&full_path, &output)
             .await
             .map_err(|error| CoreError::Tool {
                 tool: "bash".into(),
