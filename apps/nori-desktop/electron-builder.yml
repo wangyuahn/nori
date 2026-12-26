@@ -41,7 +41,7 @@ win:
 # share build IDs with other Electron apps (VS Code, Kimi Code, etc.) and collide in dnf/rpm.
 rpm:
   fpm:
-    - "--rpmbuild-define"
+    - "--rpm-rpmbuild-define"
     - "_build_id_links none"
 
 nsis:
