@@ -719,9 +719,7 @@ where
 
 async fn stop_plugins(state: &Shared) {
     let _guard = state.plugin_sync.lock().await;
-    for id in state.plugins.running().await {
-        let _ = state.plugins.stop(&id).await;
-    }
+    state.plugins.stop_all().await;
 }
 
 async fn wait_initial_ready(state: &Inner) {
@@ -1693,7 +1691,7 @@ async fn affected_running_ids(state: &Shared, roots: &[String]) -> Vec<String> {
     }
     state
         .plugins
-        .running()
+        .tracked_ids()
         .await
         .into_iter()
         .filter(|id| seen.contains(id))
@@ -2031,7 +2029,7 @@ async fn sync_plugins_inner(state: &Shared, restart: &[String]) {
         }
     }
     let wanted: Vec<String> = manifests.keys().cloned().collect();
-    for id in state.plugins.running().await {
+    for id in state.plugins.tracked_ids().await {
         if !wanted.contains(&id) {
             let _ = state.plugins.stop(&id).await;
             state.plugin_errors.lock().await.remove(&id);

@@ -51,14 +51,29 @@ impl PluginHost {
         self.start_locked(spec).await
     }
 
+    async fn clear_tracked(&self, id: &str) -> (Option<Arc<ProcessPlugin>>, bool) {
+        let handle = self.handles.lock().await.remove(id);
+        let removed_running = self.running.lock().await.remove(id).is_some();
+        self.registry.write().await.unregister(id);
+        (handle, removed_running)
+    }
+
     async fn start_locked(&self, spec: ProcessPluginSpec) -> CoreResult<()> {
         // Stop the old process before spawning so it releases package directory locks on Windows.
-        let old = self.handles.lock().await.get(&spec.id).cloned();
-        if let Some(old) = &old {
+        let (old, _) = self.clear_tracked(&spec.id).await;
+        if let Some(old) = old {
             old.shutdown().await;
         }
-        let plugin = ProcessPlugin::spawn_handle(spec.clone()).await?;
-        if let Err(error) = self.registry.write().await.replace(plugin.clone()) {
+        let plugin = match ProcessPlugin::spawn_handle(spec.clone()).await {
+            Ok(plugin) => plugin,
+            Err(error) => {
+                self.clear_tracked(&spec.id).await;
+                return Err(error);
+            }
+        };
+        let replaced = self.registry.write().await.replace(plugin.clone());
+        if let Err(error) = replaced {
+            self.clear_tracked(&spec.id).await;
             plugin.shutdown().await;
             return Err(error);
         }
@@ -69,9 +84,7 @@ impl PluginHost {
 
     pub async fn stop(&self, id: &str) -> CoreResult<bool> {
         let _guard = self.lifecycle_guard(id).await;
-        let handle = self.handles.lock().await.remove(id);
-        let removed = self.running.lock().await.remove(id).is_some();
-        self.registry.write().await.unregister(id);
+        let (handle, removed) = self.clear_tracked(id).await;
         if let Some(handle) = &handle {
             handle.shutdown().await;
         }
@@ -112,23 +125,61 @@ impl PluginHost {
     }
 
     pub async fn running(&self) -> Vec<String> {
-        self.running.lock().await.keys().cloned().collect()
-    }
-
-    /// Ids of running entries whose child process has exited or closed its pipe.
-    pub async fn dead_running(&self) -> Vec<String> {
-        let handles = self.handles.lock().await;
-        let running = self.running.lock().await;
-        running
+        let alive: std::collections::BTreeSet<String> = self
+            .handles
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, handle)| handle.is_alive())
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.running
+            .lock()
+            .await
             .keys()
-            .filter(|id| handles.get(*id).is_some_and(|handle| !handle.is_alive()))
+            .filter(|id| alive.contains(*id))
             .cloned()
             .collect()
     }
 
+    /// Ids of tracked plugins whose child process has exited or closed its pipe.
+    pub async fn dead_running(&self) -> Vec<String> {
+        self.handles
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, handle)| !handle.is_alive())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Ids of all plugins currently tracked by the host, whether alive or dead.
+    pub async fn tracked_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> =
+            self.handles.lock().await.keys().cloned().collect();
+        ids.extend(self.running.lock().await.keys().cloned());
+        ids.into_iter().collect()
+    }
+
     pub async fn stop_all(&self) {
-        for id in self.running().await {
-            let _ = self.stop(&id).await;
+        let ids = self.tracked_ids().await;
+        let handles: Vec<Arc<ProcessPlugin>> = {
+            let mut map = self.handles.lock().await;
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        self.running.lock().await.clear();
+        {
+            let mut registry = self.registry.write().await;
+            for id in &ids {
+                registry.unregister(id);
+            }
         }
+        let mut tasks = tokio::task::JoinSet::new();
+        for handle in handles {
+            tasks.spawn(async move {
+                handle.shutdown().await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
     }
 }

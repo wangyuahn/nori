@@ -23,7 +23,7 @@ use std::{
         Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -67,6 +67,8 @@ fn lock_map(map: &PendingMap) -> std::sync::MutexGuard<'_, HashMap<String, Pendi
 
 struct Channel {
     child: Arc<Mutex<Child>>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
     stdin_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     pending: PendingMap,
     next_id: AtomicU64,
@@ -82,9 +84,20 @@ impl Channel {
         }
     }
 
+    #[cfg(unix)]
+    fn kill_group(&self) {
+        if let Some(pgid) = self.pgid {
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
     async fn note_timeout(&self) {
         if self.timeouts.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
             self.alive.store(false, Ordering::Relaxed);
+            #[cfg(unix)]
+            self.kill_group();
             if let Ok(mut child) = self.child.try_lock() {
                 let _ = child.start_kill();
             } else {
@@ -92,6 +105,40 @@ impl Channel {
                 let _ = child.start_kill();
             }
         }
+    }
+
+    async fn kill_and_reap(&self, deadline: tokio::time::Instant) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.close_stdin();
+        #[cfg(unix)]
+        self.kill_group();
+        #[cfg(windows)]
+        {
+            let pid = self.child.lock().await.id();
+            if let Some(pid) = pid {
+                let mut taskkill = Command::new("taskkill");
+                taskkill
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000);
+                let _ = tokio::time::timeout_at(deadline, taskkill.status()).await;
+            }
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+    }
+}
+
+fn plugin_error_detail(error: CoreError) -> String {
+    match error {
+        CoreError::Plugin(message) => message
+            .strip_prefix("plugin registry failed: ")
+            .unwrap_or(&message)
+            .to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -129,7 +176,13 @@ impl ProcessPlugin {
             .ok_or_else(|| CoreError::Plugin(format!("plugin `{}` has no command", spec.id)))?;
         let python = resolve_python_for_spec(&spec, raw_program)
             .await
-            .map_err(|error| CoreError::Plugin(format!("plugin `{}`: {error}", spec.id)))?;
+            .map_err(|error| {
+                CoreError::Plugin(format!(
+                    "plugin `{}`: {}",
+                    spec.id,
+                    plugin_error_detail(error)
+                ))
+            })?;
         let mut command = Command::new(&python.program);
         command
             .args(&python.prefix_args)
@@ -148,6 +201,8 @@ impl ProcessPlugin {
             .stderr(Stdio::inherit());
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console popups or console-close signals.
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command.spawn()
             .map_err(|error| {
                 CoreError::Plugin(format!("plugin `{}` did not start: {error}", spec.id))
@@ -225,8 +280,12 @@ impl ProcessPlugin {
             drop(stdin);
         });
 
+        #[cfg(unix)]
+        let pgid = child.id().map(|id| id as i32);
         let channel = Arc::new(Channel {
             child: Arc::new(Mutex::new(child)),
+            #[cfg(unix)]
+            pgid,
             stdin_tx: StdMutex::new(Some(stdin_tx)),
             pending,
             next_id: AtomicU64::new(1),
@@ -240,32 +299,43 @@ impl ProcessPlugin {
             request(&channel, json!({ "type": "describe" }), |_| {}),
         )
         .await
-        .map_err(|_| {
-            CoreError::Plugin(format!(
-                "plugin `{}` did not describe itself in time",
-                spec.id
-            ))
-        })?
         {
-            Ok(described) => described,
-            Err(error) => {
-                channel.close_stdin();
-                let _ = channel.child.lock().await.start_kill();
+            Ok(Ok(described)) => described,
+            Ok(Err(error)) => {
+                channel
+                    .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                    .await;
                 return Err(CoreError::Plugin(format!(
-                    "plugin `{}` failed to describe itself: {error}",
+                    "plugin `{}` failed to describe itself: {}",
+                    spec.id,
+                    plugin_error_detail(error)
+                )));
+            }
+            Err(_) => {
+                channel
+                    .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                    .await;
+                return Err(CoreError::Plugin(format!(
+                    "plugin `{}` did not describe itself in time",
                     spec.id
                 )));
             }
         };
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for tool in described["tools"].as_array().into_iter().flatten() {
-            let name = tool["name"]
+            let Some(name) = tool["name"]
                 .as_str()
                 .filter(|name| !name.trim().is_empty())
-                .ok_or_else(|| {
-                    CoreError::Plugin(format!("plugin `{}` has a tool without a name", spec.id))
-                })?
-                .to_owned();
+            else {
+                channel
+                    .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                    .await;
+                return Err(CoreError::Plugin(format!(
+                    "plugin `{}` has a tool without a name",
+                    spec.id
+                )));
+            };
+            let name = name.to_owned();
             tools.push(Arc::new(ProcessTool {
                 name,
                 description: tool["description"].as_str().unwrap_or_default().to_owned(),
@@ -297,13 +367,22 @@ impl ProcessPlugin {
                 !section.name.trim().is_empty() && !section.text.trim().is_empty()
             })
             .collect();
+        let profile = match described
+            .get("profile")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+        {
+            Ok(profile) => profile,
+            Err(error) => {
+                channel
+                    .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                    .await;
+                return Err(CoreError::Plugin(format!("invalid profile: {error}")));
+            }
+        };
         Ok(Arc::new(Self {
             provider: described["model_provider"] == true,
-            profile: described
-                .get("profile")
-                .map(|value| serde_json::from_value(value.clone()))
-                .transpose()
-                .map_err(|e| CoreError::Plugin(format!("invalid profile: {e}")))?,
+            profile,
             hooks_global: described["hooks_global"] == true,
             spec,
             python,
@@ -322,38 +401,26 @@ impl ProcessPlugin {
     /// Close stdin so the plugin sees EOF, then kill and reap it if it does not exit in time.
     pub async fn shutdown(&self) {
         let _guard = self.channel.shutdown_lock.lock().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
         self.channel.alive.store(false, Ordering::Relaxed);
         self.channel.close_stdin();
         {
             let mut child = self.channel.child.lock().await;
             if matches!(child.try_wait(), Ok(Some(_))) {
+                #[cfg(unix)]
+                self.channel.kill_group();
                 return;
             }
-            if tokio::time::timeout(Duration::from_millis(500), child.wait())
+            if tokio::time::timeout(Duration::from_millis(1200), child.wait())
                 .await
                 .is_ok()
             {
+                #[cfg(unix)]
+                self.channel.kill_group();
                 return;
             }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
-        #[cfg(windows)]
-        {
-            let pid = self.channel.child.lock().await.id();
-            if let Some(pid) = pid {
-                let mut taskkill = Command::new("taskkill");
-                taskkill
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000);
-                let _ = tokio::time::timeout(Duration::from_millis(1500), taskkill.status()).await;
-            }
-        }
-        let mut child = self.channel.child.lock().await;
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+        self.channel.kill_and_reap(deadline).await;
     }
 }
 
@@ -445,6 +512,8 @@ impl crate::Model for ProcessProvider {
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
             .env("NORI_PLUGIN_ID", &spec.id)
+            .env("NORI_PLUGIN_VERSION", &spec.version)
+            .env("NORI_PLUGIN_DIR", &spec.dir)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -457,12 +526,29 @@ impl crate::Model for ProcessProvider {
         tokio::spawn(async move {
             let read = async {
                 let mut input = child.stdin.take().expect("piped stdin");
-                input
-                    .write_all(&payload)
-                    .await
-                    .map_err(|e| CoreError::Model(e.to_string()))?;
+                let written = input.write_all(&payload).await;
                 drop(input);
                 let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+                if let Err(write_error) = written {
+                    let read_error = async {
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                                && let Some(error) = value["error"].as_str()
+                            {
+                                return Some(error.to_owned());
+                            }
+                        }
+                        None
+                    };
+                    if let Ok(Some(message)) =
+                        tokio::time::timeout(Duration::from_secs(3), read_error).await
+                    {
+                        return Err(CoreError::Model(message));
+                    }
+                    return Err(CoreError::Model(format!(
+                        "模型流式子进程管道提前关闭（子进程可能启动后立即退出）: {write_error}"
+                    )));
+                }
                 while let Some(line) = lines
                     .next_line()
                     .await
@@ -595,7 +681,15 @@ fn python_candidates(
     for fixed in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
         push(PathBuf::from(fixed), Vec::new());
     }
-    for name in ["python3", "python3.13", "python3.12", "python3.11", "python"] {
+    for name in [
+        "python3",
+        "python3.13",
+        "python3.12",
+        "python3.11",
+        "python3.10",
+        "python3.9",
+        "python",
+    ] {
         for found in path_python_matches(name, path_env) {
             push(found, Vec::new());
         }
@@ -616,7 +710,7 @@ async fn probe_python(candidate: &PythonCandidate) -> Option<(u32, u32)> {
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     let child = command.spawn().ok()?;
-    let output = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_millis(1500), child.wait_with_output())
         .await
         .ok()?
         .ok()?;
@@ -706,7 +800,14 @@ async fn resolve_python_for_spec(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()
     );
+    struct FailedResolution {
+        failed_at: Instant,
+        existence: Vec<(PathBuf, bool)>,
+        error: String,
+    }
+
     static CACHE: OnceLock<StdMutex<HashMap<String, PythonInterpreter>>> = OnceLock::new();
+    static FAIL_CACHE: OnceLock<StdMutex<HashMap<String, FailedResolution>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
     if let Ok(map) = cache.lock()
         && let Some(hit) = map.get(&key).cloned()
@@ -718,11 +819,46 @@ async fn resolve_python_for_spec(
         path_env.as_deref(),
         std::env::var_os("SystemRoot").as_deref(),
     );
-    let resolved = resolve_python_from_candidates(&candidates).await?;
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key, resolved.clone());
+    let existence: Vec<(PathBuf, bool)> = candidates
+        .iter()
+        .map(|candidate| (candidate.program.clone(), candidate.program.is_file()))
+        .collect();
+    let fail_cache = FAIL_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(map) = fail_cache.lock()
+        && let Some(failed) = map.get(&key)
+        && failed.failed_at.elapsed() < Duration::from_secs(12)
+        && failed.existence == existence
+    {
+        return Err(CoreError::Plugin(failed.error.clone()));
     }
-    Ok(resolved)
+    match resolve_python_from_candidates(&candidates).await {
+        Ok(resolved) => {
+            if let Ok(mut map) = cache.lock() {
+                map.insert(key.clone(), resolved.clone());
+            }
+            if let Ok(mut map) = fail_cache.lock() {
+                map.remove(&key);
+            }
+            Ok(resolved)
+        }
+        Err(error) => {
+            let message = match error {
+                CoreError::Plugin(message) => message,
+                other => other.to_string(),
+            };
+            if let Ok(mut map) = fail_cache.lock() {
+                map.insert(
+                    key,
+                    FailedResolution {
+                        failed_at: Instant::now(),
+                        existence,
+                        error: message.clone(),
+                    },
+                );
+            }
+            Err(CoreError::Plugin(message))
+        }
+    }
 }
 
 struct PendingCleanup(PendingMap, String);
@@ -755,20 +891,24 @@ async fn request(
     let mut line =
         serde_json::to_vec(&message).map_err(|error| CoreError::Plugin(error.to_string()))?;
     line.push(b'\n');
-    let sender = channel
-        .stdin_tx
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone());
-    let Some(sender) = sender else {
-        channel.alive.store(false, Ordering::Relaxed);
-        return Err(CoreError::Plugin("plugin is not accepting input".into()));
-    };
-    if sender.send(line).await.is_err() {
-        channel.alive.store(false, Ordering::Relaxed);
-        return Err(CoreError::Plugin(
-            "plugin is not accepting input: input channel closed".into(),
-        ));
+    {
+        let sender = channel
+            .stdin_tx
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let Some(sender) = sender else {
+            channel.alive.store(false, Ordering::Relaxed);
+            return Err(CoreError::Plugin("plugin is not accepting input".into()));
+        };
+        let sent = sender.send(line).await;
+        drop(sender);
+        if sent.is_err() {
+            channel.alive.store(false, Ordering::Relaxed);
+            return Err(CoreError::Plugin(
+                "plugin is not accepting input: input channel closed".into(),
+            ));
+        }
     }
     while let Some(value) = rx.recv().await {
         match value["type"].as_str() {

@@ -190,3 +190,98 @@ async fn retry_restarts_running_process_plugins_and_returns_views() {
 
     state.plugins().stop_all().await;
 }
+
+#[cfg(unix)]
+const DEAD_HOOK_PY: &str = r#"
+import json, os, signal, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        sys.stdout.write(json.dumps({"type": "describe", "tools": [{"name": "dead_hook_tool", "description": "t", "parameters": {"type": "object"}}], "hooks": ["before_tool"]}) + "\n")
+    elif msg.get("method") == "plugin_api" and msg.get("op") == "self_destruct":
+        sys.stdout.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif msg.get("type") == "call":
+        sys.stdout.write(json.dumps({"type": "result", "id": msg.get("id"), "data": {"decision": "block", "reason": "dead plugin block"}}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_sigkilled_plugin_removes_tracked_entry_and_before_tool_hook() {
+    if std::process::Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    unsafe { std::env::remove_var("NORI_BUNDLED_PLUGINS"); }
+    let dir = tempdir().unwrap();
+    let pdir = dir.path().join("deadhook");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.toml"),
+        b"id = \"deadhook\"\nname = \"deadhook\"\nversion = \"0.1.0\"\ndescription = \"dead hook test\"\n\n[entry]\ncommand = [\"python3\", \"-B\", \"-u\", \"main.py\"]\n",
+    )
+    .unwrap();
+    std::fs::write(pdir.join("main.py"), DEAD_HOOK_PY).unwrap();
+
+    let state = nori_bridge::build(nori_bridge::BridgeConfig {
+        root: dir.path().join("home"),
+        workspace: dir.path().to_path_buf(),
+        static_dir: None,
+        port: 0,
+        model: None,
+        extensions: Vec::new(),
+    })
+    .await
+    .unwrap();
+
+    let (status, body) = call_raw(
+        &state,
+        "POST",
+        "/api/plugins/install",
+        Some(json!({"specs": [format!("path:{}", pdir.display())]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(state.plugins().tracked_ids().await, ["deadhook"]);
+    assert_eq!(state.plugins().running().await, ["deadhook"]);
+    assert!(!state.agent().plugins().read().await.hooks_for(None).is_empty());
+
+    let _ = call_raw(
+        &state,
+        "POST",
+        "/api/plugins/deadhook/call",
+        Some(json!({"method": "self_destruct", "params": {}})),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.plugins().dead_running().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SIGKILLed plugin should be reported by dead_running before watchdog revives");
+    assert!(!state.plugins().running().await.contains(&"deadhook".to_string()));
+    assert_eq!(state.plugins().tracked_ids().await, ["deadhook"]);
+
+    // Disable the already-dead plugin: sync must stop/unregister it despite running() filtering it out.
+    let (status, body) = call_raw(
+        &state,
+        "POST",
+        "/api/plugins/deadhook/enable",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(state.plugins().tracked_ids().await.is_empty());
+    assert!(state.plugins().running().await.is_empty());
+    assert!(state.plugins().dead_running().await.is_empty());
+    {
+        let plugins = state.agent().plugins().clone();
+        let reg = plugins.read().await;
+        assert!(reg.plugin("deadhook").is_none());
+        assert!(reg.hooks().is_empty());
+        assert!(reg.hooks_for(None).is_empty());
+        assert!(reg.tools().iter().all(|(name, _)| name != "dead_hook_tool"));
+    }
+    drop(state);
+}
