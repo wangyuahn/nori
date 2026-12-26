@@ -4,9 +4,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::Infallible,
-    path::{Path,PathBuf},
-    sync::Arc,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU16, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -73,6 +76,9 @@ pub type BuildError = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct Inner {
     profile_lock: Mutex<()>,
+    plugin_sync: Mutex<()>,
+    bound_port: AtomicU16,
+    initial_ready: tokio::sync::watch::Sender<bool>,
     config: BridgeConfig,
     agent: Agent,
     plugins: PluginHost,
@@ -101,6 +107,10 @@ impl Inner {
     /// The package manager.
     pub fn packages(&self) -> &PackageManager {
         &self.packages
+    }
+    /// The port the HTTP server actually bound (equals `config.port` when non-zero).
+    pub fn port(&self) -> u16 {
+        self.bound_port.load(Ordering::Relaxed)
     }
 }
 
@@ -252,6 +262,11 @@ fn parse_id(id: &str) -> Result<SessionId, ApiError> {
 }
 
 pub async fn build(config: BridgeConfig) -> Result<Shared, BuildError> {
+    build_state(config, true).await
+}
+
+async fn build_state(config: BridgeConfig, sync_now: bool) -> Result<Shared, BuildError> {
+    let port = config.port;
     let sessions = config.root.join("sessions");
     tokio::fs::create_dir_all(&sessions)
         .await
@@ -282,9 +297,13 @@ pub async fn build(config: BridgeConfig) -> Result<Shared, BuildError> {
     let plugins = PluginHost::new(agent.plugins());
     let packages = PackageManager::open(&config.root).await?;
     let (plugin_events, _) = broadcast::channel(64);
+    let (initial_ready, _) = tokio::sync::watch::channel(false);
     let extensions = config.extensions.clone();
     let state: Shared = Arc::new(Inner {
         profile_lock: Mutex::new(()),
+        plugin_sync: Mutex::new(()),
+        bound_port: AtomicU16::new(port),
+        initial_ready,
         config,
         agent,
         plugins,
@@ -299,8 +318,12 @@ pub async fn build(config: BridgeConfig) -> Result<Shared, BuildError> {
     for extension in &state.extensions {
         extension.on_start(&state);
     }
-    seed_bundled_plugins(&state).await;
-    sync_plugins(&state, &[]).await;
+    if sync_now {
+        let _guard = state.plugin_sync.lock().await;
+        seed_bundled_plugins(&state).await;
+        sync_plugins_inner(&state, &[]).await;
+        state.initial_ready.send_replace(true);
+    }
     // Watchdog: revive enabled process plugins that crashed or whose pipes broke, instead of leaving
     // stale handles that fail every later call with broken-pipe errors.
     let weak_state = Arc::downgrade(&state);
@@ -461,6 +484,7 @@ pub fn router(state: Shared) -> Router {
             axum::routing::delete(remove_registry),
         )
         .route("/api/plugins/link", post(link_plugin))
+        .route("/links/{id}/{*file}", get(link_file))
         .route("/api/plugins/{id}", get(plugin_info).delete(remove_plugin))
         .route("/api/plugins/{id}/enable", post(enable_plugin))
         .route("/api/plugins/{id}/call", post(call_plugin))
@@ -471,7 +495,6 @@ pub fn router(state: Shared) -> Router {
     }
     let mut app = app.with_state(state.clone());
     app = app.nest_service("/pkg", ServeDir::new(state.config.root.join("packages")));
-    app = app.nest_service("/links", ServeDir::new(state.config.root.join("links")));
     match &state.config.static_dir {
         Some(dir) => {
             let index = dir.join("index.html");
@@ -483,12 +506,83 @@ pub fn router(state: Shared) -> Router {
     }
 }
 
-/// Serve until the process is stopped.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+fn restore_default_signals() {
+    // SIG_DFL == 0: a second Ctrl+C / SIGTERM immediately terminates via the default disposition.
+    unsafe {
+        signal(2, 0);
+        signal(15, 0);
+    }
+}
+
+async fn shutdown_signal() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        signal(2, handle_shutdown_signal as *const () as usize); // SIGINT (also Ctrl+C on Windows)
+        signal(15, handle_shutdown_signal as *const () as usize); // SIGTERM
+    }
+    let mut interval = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        interval.tick().await;
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    restore_default_signals();
+}
+
+/// Serve until the process is asked to stop (SIGINT/SIGTERM), then stop all running plugins.
 pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let port = config.port;
-    let state = build(config).await?;
+    serve_until(config, shutdown_signal()).await
+}
+
+/// Like [`serve`], but resolves with `shutdown` instead of OS signals (used by tests and embedders).
+#[doc(hidden)]
+pub async fn serve_with_shutdown<F>(config: BridgeConfig, shutdown: F) -> Result<(), BuildError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_until(config, shutdown).await
+}
+
+async fn serve_until<F>(config: BridgeConfig, shutdown: F) -> Result<(), BuildError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    // Bind before plugin seeding/sync so a port conflict fails fast and /api/health comes up without
+    // waiting for slow plugin processes.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await?;
+    let port = listener.local_addr()?.port();
+    let state = build_state(config, false).await?;
+    state.bound_port.store(port, Ordering::Relaxed);
+    println!("Nori is running at http://127.0.0.1:{port}");
+
+    let initial_state = state.clone();
+    let initial_sync = tokio::spawn(async move {
+        {
+            let _guard = initial_state.plugin_sync.lock().await;
+            seed_bundled_plugins(&initial_state).await;
+            sync_plugins_inner(&initial_state, &[]).await;
+        }
+        // Mark ready even when individual plugins failed (their errors are in plugin_errors), and
+        // notify SSE subscribers so an already-open UI refreshes its plugin and model lists.
+        initial_state.initial_ready.send_replace(true);
+        let _ = initial_state
+            .plugin_events
+            .send(PluginEvent { changes: Vec::new() });
+    });
+
     let watcher = state.clone();
-    tokio::spawn(async move {
+    let watch_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(1500));
         let mut reported = None;
         loop {
@@ -520,10 +614,61 @@ pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error
             let _ = watcher.plugin_events.send(PluginEvent { changes });
         }
     });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    println!("Nori is running at http://127.0.0.1:{port}");
-    axum::serve(listener, router(state)).await?;
+
+    let cancel = CancellationToken::new();
+    let signal_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown.await;
+        signal_cancel.cancel();
+    });
+    let drain_cancel = cancel.clone();
+    let served = axum::serve(listener, router(state.clone()))
+        .with_graceful_shutdown(drain_cancel.cancelled_owned())
+        .into_future();
+    tokio::pin!(served);
+
+    let early = tokio::select! {
+        res = &mut served => Some(res),
+        _ = cancel.cancelled() => None,
+    };
+    initial_sync.abort();
+    watch_task.abort();
+    signal_task.abort();
+
+    if early.is_none() {
+        // Never gate teardown on SSE streams ending: bound HTTP drain to 3s while stopping plugins
+        // concurrently. `plugin_sync` acquisition + stops are also capped so a stuck start can't
+        // keep `serve` from returning.
+        let stop_state = state.clone();
+        let stop_task = tokio::spawn(async move { stop_plugins(&stop_state).await });
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut served).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), stop_task).await;
+    } else {
+        let _ = tokio::time::timeout(Duration::from_secs(5), stop_plugins(&state)).await;
+    }
+    if let Some(res) = early {
+        res?;
+    }
     Ok(())
+}
+
+async fn stop_plugins(state: &Shared) {
+    let _guard = state.plugin_sync.lock().await;
+    for id in state.plugins.running().await {
+        let _ = state.plugins.stop(&id).await;
+    }
+}
+
+async fn wait_initial_ready(state: &Inner) {
+    let mut rx = state.initial_ready.subscribe();
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 async fn health(State(state): State<Shared>) -> Json<Value> {
@@ -606,6 +751,7 @@ async fn session_model(
 }
 
 async fn settings(State(state): State<Shared>) -> Json<Value> {
+    wait_initial_ready(&state).await;
     let registry = state.agent.plugins();
     let registry = registry.read().await;
     Json(
@@ -651,13 +797,13 @@ async fn update_settings(
             return Err(bad("invalid profile choice"));
         }
     }
-    let tmp = state.config.root.join(".settings.tmp");
-    tokio::fs::write(&tmp, json!(next).to_string())
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    tokio::fs::rename(tmp, state.config.root.join("settings.json"))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let body = json!(next).to_string();
+    atomic_write(
+        &state.config.root.join("settings.json"),
+        body.as_bytes(),
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     *current = next;
     Ok(Json(json!(*current)))
 }
@@ -702,9 +848,11 @@ async fn create_session(
             return Ok(Json(existing));
         }
     }
-    let workspace = body
-        .workspace
-        .unwrap_or_else(|| state.config.workspace.clone());
+    let workspace = clean_verbatim(
+        &body
+            .workspace
+            .unwrap_or_else(|| state.config.workspace.clone()),
+    );
     // Tools run in this directory; a wrong one would only fail later, in the middle of a turn.
     if !tokio::fs::metadata(&workspace)
         .await
@@ -782,7 +930,10 @@ async fn rename_session(
         }
     }
     if let Some(workspace) = body.workspace {
-        state.agent.set_session_workspace(&id, workspace).await?;
+        state
+            .agent
+            .set_session_workspace(&id, clean_verbatim(&workspace))
+            .await?;
     }
     state
         .agent
@@ -1172,24 +1323,34 @@ async fn get_background_task(
     let Some(task) = nori_core::background::get_background(&task_id) else {
         return Err(ApiError::not_found("background task not found"));
     };
-    let raw = tokio::fs::read_to_string(task.output_path())
-        .await
-        .unwrap_or_default();
     const MAX_RETURN: usize = 200_000;
-    let (output, truncated) = if raw.len() > MAX_RETURN {
-        let mut start = raw.len() - MAX_RETURN;
-        while start < raw.len() && !raw.is_char_boundary(start) {
-            start += 1;
+    let (output, truncated) = match read_log_tail(&task.output_path(), MAX_RETURN).await {
+        Ok(tail) => tail,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(error) => {
+            return Err(ApiError::internal(format!(
+                "cannot read background task log: {error}"
+            )));
         }
-        (raw[start..].to_owned(), true)
-    } else {
-        (raw, false)
     };
     Ok(Json(json!({
         "info": task.info(),
         "output": output,
         "truncated": truncated,
     })))
+}
+
+async fn read_log_tail(path: &Path, max_bytes: usize) -> std::io::Result<(String, bool)> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    let truncated = len > max_bytes as u64;
+    if truncated {
+        file.seek(std::io::SeekFrom::End(-(max_bytes as i64))).await?;
+    }
+    let mut buf = Vec::with_capacity(if truncated { max_bytes } else { len as usize });
+    file.read_to_end(&mut buf).await?;
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
 async fn background_events(
@@ -1209,8 +1370,30 @@ async fn cancel_background(UrlPath(task_id): UrlPath<String>) -> Result<Json<Val
     let Some(task) = nori_core::background::get_background(&task_id) else {
         return Err(ApiError::not_found("background task not found"));
     };
+    let was_running =
+        matches!(task.info().status, nori_core::background::BackgroundStatus::Running);
     task.kill().await;
-    Ok(Json(json!({ "ok": true })))
+    // The reaper marks the task exited asynchronously; give it a brief moment so callers reading
+    // `info`/`status`/`running` see the post-cancel state rather than a stale `running`.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let info = loop {
+        let info = task.info();
+        if !matches!(info.status, nori_core::background::BackgroundStatus::Running)
+            || Instant::now() >= deadline
+        {
+            break info;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let running = matches!(info.status, nori_core::background::BackgroundStatus::Running);
+    Ok(Json(json!({
+        "ok": true,
+        "was_running": was_running,
+        "running": running,
+        "status": info.status,
+        "exit_code": info.exit_code,
+        "info": info,
+    })))
 }
 
 async fn plugin_events(
@@ -1330,6 +1513,7 @@ async fn plugin_views(state: &Shared) -> Vec<PluginView> {
 }
 
 async fn list_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
+    wait_initial_ready(&state).await;
     Json(plugin_views(&state).await)
 }
 
@@ -1345,31 +1529,108 @@ struct Specs {
     specs: Vec<String>,
 }
 
+fn has_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+async fn candidate_install_ids(specs: &[String], cwd: &Path) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for spec in specs {
+        let local = spec
+            .strip_prefix("path:")
+            .or_else(|| spec.strip_prefix("file:"))
+            .unwrap_or(spec);
+        let is_path = spec.starts_with("path:")
+            || spec.starts_with("file:")
+            || local.starts_with('/')
+            || local.starts_with('.')
+            || local.contains('/')
+            || local.contains('\\')
+            || has_drive_prefix(local);
+        if is_path {
+            let dir = if Path::new(local).is_absolute() || has_drive_prefix(local) {
+                PathBuf::from(local)
+            } else {
+                cwd.join(local)
+            };
+            if let Ok(manifest) = Manifest::read(&dir).await {
+                ids.insert(manifest.id);
+            }
+            // Archives cannot be Manifest::read directly; `<id>-<version>.tar.gz` (or `<id>.tar.gz`)
+            // names the package id in its file name.
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                let stem = name
+                    .strip_suffix(".tar.gz")
+                    .or_else(|| name.strip_suffix(".tgz"));
+                if let Some(stem) = stem {
+                    let id = stem
+                        .rfind('-')
+                        .filter(|&idx| stem.as_bytes().get(idx + 1).is_some_and(u8::is_ascii_digit))
+                        .map(|idx| &stem[..idx])
+                        .unwrap_or(stem);
+                    if nori_pkg::valid_id(id) {
+                        ids.insert(id.to_owned());
+                    }
+                }
+            }
+        } else {
+            let id = spec.split('@').next().unwrap_or(spec);
+            if nori_pkg::valid_id(id) {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Running plugins whose processes could block or be invalidated by changing `roots` on disk:
+/// the roots themselves plus their dependency/dependent closure.
+async fn affected_running_ids(state: &Shared, roots: &[String]) -> Vec<String> {
+    let installed = state.packages.list().await;
+    let mut adjacency: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pkg in &installed {
+        for dep in pkg.dependencies.keys() {
+            adjacency.entry(pkg.id.clone()).or_default().push(dep.clone());
+            adjacency.entry(dep.clone()).or_default().push(pkg.id.clone());
+        }
+    }
+    let mut seen: BTreeSet<String> = roots.iter().cloned().collect();
+    let mut queue: Vec<String> = seen.iter().cloned().collect();
+    while let Some(id) = queue.pop() {
+        if let Some(next) = adjacency.get(&id) {
+            for n in next {
+                if seen.insert(n.clone()) {
+                    queue.push(n.clone());
+                }
+            }
+        }
+    }
+    state
+        .plugins
+        .running()
+        .await
+        .into_iter()
+        .filter(|id| seen.contains(id))
+        .collect()
+}
+
 async fn install_plugins(
     State(state): State<Shared>,
     ApiJson(body): ApiJson<Specs>,
 ) -> Result<Json<nori_pkg::InstallReport>, ApiError> {
+    let _guard = state.plugin_sync.lock().await;
     // Stop any currently running package that this install may overwrite first: on Windows a
     // running plugin's working directory cannot be removed or replaced by `install`.
-    let mut overwrite_ids = Vec::new();
-    for spec in &body.specs {
-        let local = spec.strip_prefix("path:").unwrap_or(spec);
-        if spec.starts_with("path:") || local.contains('/') || local.contains('\\') || local.starts_with('.') {
-            let dir = PathBuf::from(local);
-            let dir = if dir.is_absolute() { dir } else { state.config.workspace.join(dir) };
-            if let Ok(manifest) = Manifest::read(&dir).await {
-                overwrite_ids.push(manifest.id);
-            }
-        }
-    }
-    for id in overwrite_ids {
+    for id in candidate_install_ids(&body.specs, &state.config.workspace).await {
         let _ = state.plugins.stop(&id).await;
     }
     let installed = state
         .packages
         .install(&body.specs, &state.config.workspace)
         .await;
-    sync_plugins(&state, &[]).await;
+    // Even a failed install may have changed part of the store; resync to restore usable plugins.
+    sync_plugins_inner(&state, &[]).await;
     let report = installed?;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
@@ -1387,8 +1648,18 @@ async fn update_plugins(
     State(state): State<Shared>,
     ApiJson(body): ApiJson<Ids>,
 ) -> Result<Json<nori_pkg::InstallReport>, ApiError> {
-    let report = state.packages.update(&body.ids).await?;
-    sync_plugins(&state, &[]).await;
+    let _guard = state.plugin_sync.lock().await;
+    let to_stop = if body.ids.is_empty() {
+        state.plugins.running().await
+    } else {
+        affected_running_ids(&state, &body.ids).await
+    };
+    for id in to_stop {
+        let _ = state.plugins.stop(&id).await;
+    }
+    let updated = state.packages.update(&body.ids).await;
+    sync_plugins_inner(&state, &[]).await;
+    let report = updated?;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
     });
@@ -1399,8 +1670,14 @@ async fn remove_plugin(
     State(state): State<Shared>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let removed = state.packages.remove(&id).await?;
-    sync_plugins(&state, &[]).await;
+    let _guard = state.plugin_sync.lock().await;
+    for pid in affected_running_ids(&state, std::slice::from_ref(&id)).await {
+        let _ = state.plugins.stop(&pid).await;
+    }
+    let _ = state.plugins.stop(&id).await;
+    let removed = state.packages.remove(&id).await;
+    sync_plugins_inner(&state, &[]).await;
+    let removed = removed?;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
     });
@@ -1417,8 +1694,9 @@ async fn enable_plugin(
     UrlPath(id): UrlPath<String>,
     ApiJson(body): ApiJson<Enabled>,
 ) -> Result<Json<Value>, ApiError> {
+    let _guard = state.plugin_sync.lock().await;
     state.packages.set_enabled(&id, body.enabled).await?;
-    sync_plugins(&state, &[]).await;
+    sync_plugins_inner(&state, &[]).await;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
     });
@@ -1443,6 +1721,7 @@ async fn list_directories(
     let path = tokio::fs::canonicalize(&wanted)
         .await
         .map_err(|error| bad(format!("{}: {error}", wanted.display())))?;
+    let path = clean_verbatim(&path);
     if !path.is_dir() {
         return Err(bad(format!("{} is not a directory", path.display())));
     }
@@ -1467,7 +1746,10 @@ async fn list_directories(
             file_type.is_dir()
         };
         if is_dir {
-            entries.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+            entries.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                clean_verbatim(&entry.path()),
+            ));
         }
     }
     entries.sort_by_key(|(name, _)| name.to_lowercase());
@@ -1530,16 +1812,124 @@ async fn link_plugin(
     State(state): State<Shared>,
     ApiJson(body): ApiJson<LinkBody>,
 ) -> Result<Json<Installed>, ApiError> {
-    let installed = state.packages.link(&body.path).await?;
-    sync_plugins(&state, &[]).await;
+    let _guard = state.plugin_sync.lock().await;
+    if let Ok(manifest) = Manifest::read(&body.path).await {
+        for pid in affected_running_ids(&state, std::slice::from_ref(&manifest.id)).await {
+            let _ = state.plugins.stop(&pid).await;
+        }
+    }
+    let linked = state.packages.link(&body.path).await;
+    sync_plugins_inner(&state, &[]).await;
+    let installed = linked?;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
     });
     Ok(Json(installed))
 }
 
-/// Make the running process plugins match the installed, enabled packages. Dependencies start first.
+async fn link_file(
+    State(state): State<Shared>,
+    UrlPath((id, file)): UrlPath<(String, String)>,
+) -> Response {
+    let Some(dir) = state.packages.package_dir(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let rel = Path::new(&file);
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = dir.join(rel);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mime = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
+                "js" | "mjs" => "text/javascript",
+                "css" => "text/css",
+                "json" => "application/json",
+                "html" => "text/html",
+                "svg" => "image/svg+xml",
+                "png" => "image/png",
+                "wasm" => "application/wasm",
+                _ => "application/octet-stream",
+            };
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, mime),
+                    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn clean_verbatim(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+async fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let retryable = matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183));
+                if !retryable || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+}
+
+async fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "file".into());
+    let tmp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{nanos}",
+        std::process::id()
+    ));
+    if let Err(error) = tokio::fs::write(&tmp, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
+    if let Err(error) = rename_retry(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
 async fn sync_plugins(state: &Shared, restart: &[String]) {
+    let _guard = state.plugin_sync.lock().await;
+    sync_plugins_inner(state, restart).await;
+}
+
+/// Make the running process plugins match the installed, enabled packages. Dependencies start first.
+/// Caller must hold `state.plugin_sync`.
+async fn sync_plugins_inner(state: &Shared, restart: &[String]) {
     let mut manifests: BTreeMap<String, Manifest> = BTreeMap::new();
     let mut unreadable: Vec<(String, String)> = Vec::new();
     for installed in state.packages.list().await {
@@ -1562,16 +1952,22 @@ async fn sync_plugins(state: &Shared, restart: &[String]) {
             state.plugin_errors.lock().await.remove(&id);
         }
     }
-    let mut errors = state.plugin_errors.lock().await;
-    errors.retain(|id, _| wanted.contains(id));
-    errors.extend(unreadable);
+    {
+        let mut errors = state.plugin_errors.lock().await;
+        errors.retain(|id, _| wanted.contains(id));
+        errors.extend(unreadable);
+    }
     for id in dependency_order(&manifests) {
         if !restart.contains(&id) && state.plugins.running().await.contains(&id) {
             continue;
         }
         let manifest = &manifests[&id];
         let Some(dir) = state.packages.package_dir(&id).await else {
-            errors.insert(id, "包目录不存在".to_owned());
+            state
+                .plugin_errors
+                .lock()
+                .await
+                .insert(id, "包目录不存在".to_owned());
             continue;
         };
         let Some(entry) = manifest.entry.clone() else {
@@ -1580,7 +1976,7 @@ async fn sync_plugins(state: &Shared, restart: &[String]) {
         let mut env = entry.env;
         env.insert(
             "NORI_BRIDGE_URL".into(),
-            format!("http://127.0.0.1:{}", state.config.port),
+            format!("http://127.0.0.1:{}", state.port()),
         );
         env.insert("NORI_HOME".into(),state.config.root.to_string_lossy().into_owned());
         env.insert(
@@ -1602,13 +1998,27 @@ async fn sync_plugins(state: &Shared, restart: &[String]) {
             command: entry.command,
             env,
         };
-        match state.plugins.start(spec).await {
-            Ok(()) => {
-                errors.remove(&id);
+        let started = state.plugins.start(spec).await;
+        {
+            let mut errors = state.plugin_errors.lock().await;
+            match started {
+                Ok(()) => {
+                    errors.remove(&id);
+                }
+                Err(error) => {
+                    errors.insert(id.clone(), error.to_string());
+                }
             }
-            Err(error) => {
-                errors.insert(id, error.to_string());
-            }
+        }
+        // Recheck after a potentially slow start: the package may have been disabled or removed
+        // (e.g. by another process writing lock.json) while it was starting.
+        let still_enabled = state
+            .packages
+            .get(&id)
+            .await
+            .is_some_and(|package| package.enabled);
+        if !still_enabled {
+            let _ = state.plugins.stop(&id).await;
         }
     }
 }
@@ -1674,6 +2084,70 @@ mod history_replay_tests {
         match &entries[4] {
             AgentEvent::ToolOutput { chunk, .. } => assert!(chunk.starts_with("o0o1o2")),
             other => panic!("expected tool output, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_stripped() {
+        assert_eq!(
+            clean_verbatim(Path::new(r"\\?\C:\Users\nori\proj")),
+            PathBuf::from(r"C:\Users\nori\proj")
+        );
+        assert_eq!(
+            clean_verbatim(Path::new(r"\\?\UNC\srv\share\proj")),
+            PathBuf::from(r"\\srv\share\proj")
+        );
+        assert_eq!(
+            clean_verbatim(Path::new("/home/nori/proj")),
+            PathBuf::from("/home/nori/proj")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_log_tail_reads_end_with_multibyte_boundary_and_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        let text = "汉字".repeat(100);
+        tokio::fs::write(&path, &text).await.unwrap();
+        let (tail, truncated) = read_log_tail(&path, 20).await.unwrap();
+        assert!(truncated);
+        assert!(tail.ends_with('字'), "expected utf8 content, got {tail}");
+        assert!(tail.len() <= 20 * 3, "unexpected tail length {}", tail.len());
+
+        let (all, truncated) = read_log_tail(&path, 10_000).await.unwrap();
+        assert_eq!(all, text);
+        assert!(!truncated);
+
+        assert!(read_log_tail(&dir.path().join("missing"), 20).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn atomic_write_replaces_target_without_leaving_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        tokio::fs::write(&path, "old").await.unwrap();
+        atomic_write(&path, b"new").await.unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "new");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["settings.json"]);
+    }
+
+    #[test]
+    fn shutdown_restores_default_signal_dispositions() {
+        unsafe {
+            signal(2, handle_shutdown_signal as *const () as usize);
+            signal(15, handle_shutdown_signal as *const () as usize);
+            restore_default_signals();
+            // Reading the disposition back via signal() returns the previous handler (0 == SIG_DFL);
+            // no signal is ever sent to this test process.
+            let prev_int = signal(2, handle_shutdown_signal as *const () as usize);
+            let prev_term = signal(15, handle_shutdown_signal as *const () as usize);
+            restore_default_signals();
+            assert_eq!(prev_int, 0, "SIGINT was not reset to SIG_DFL");
+            assert_eq!(prev_term, 0, "SIGTERM was not reset to SIG_DFL");
         }
     }
 }
