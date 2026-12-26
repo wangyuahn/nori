@@ -9,6 +9,7 @@ import { PluginHost } from './plugin-host';
 import { applyAppearance, loadAppearance, watchSystemTheme } from './settings';
 import { ActivityPage } from './components/ActivityPage';
 import { ContextPanel } from './components/ContextPanel';
+import { BackgroundCommandPage } from './components/BackgroundCommandPage';
 import { Conversation } from './components/Conversation';
 import { PluginsPage } from './components/PluginsPage';
 import { SettingsPage } from './components/SettingsPage';
@@ -240,7 +241,10 @@ export function NoriApp() {
     return client.onChange(() => void loadPlugins());
   }, [client, loadPlugins]);
 
+  const [viewingCommand, setViewingCommand] = useState<string | null>(null);
+
   const navigate = useCallback((id: string) => {
+    setViewingCommand(null);
     if (id === 'plugins' && host.ownerOf('plugins') !== 'core') {
       setModal('plugins');
       return;
@@ -266,6 +270,7 @@ export function NoriApp() {
   }, [host, revision, navigate]);
 
   const selectSession = useCallback((id: string | null) => {
+    setViewingCommand(null);
     setSessionId(id);
     if (id) localStorage.setItem(SESSION_KEY, id); else localStorage.removeItem(SESSION_KEY);
   }, []);
@@ -334,6 +339,15 @@ export function NoriApp() {
       </PluginBoundary>);
   }, [host, hostForComponents, revision, reportPluginError, route, sessionId]);
 
+  const openCommandCallback = useCallback((taskId: string | null) => {
+    if (taskId) {
+      navigate(HOME_ROUTE);
+      setViewingCommand(taskId);
+    } else {
+      setViewingCommand(null);
+    }
+  }, [navigate]);
+
   const core: CoreState = {
     runtime,models,
     sessionModels:Object.fromEntries(sessions.map(session=>[session.id,models.find(option=>option.id===(session.model_override?.model??runtime?.settings.model))])),
@@ -356,6 +370,8 @@ export function NoriApp() {
     renderSlot,
     slotReplaced: name => host.contributions(name).some(entry => entry.placement === 'replace'),
     onSessionRemoved,
+    viewingCommand,
+    openCommand: openCommandCallback,
   };
 
   const activeRoute = host.componentFor(route) ? route : HOME_ROUTE;
@@ -417,7 +433,7 @@ export function NoriApp() {
           : home && !current
             ? <WorkspacePicker value={pendingWorkspace} fallback={health?.workspace} onChange={chooseWorkspace}/>
             : <span className="directory" title={workspace} data-drag-region><Folder size={16}/><span className="ellipsis" data-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>)}
-        {(!current?.profile || !home) && <strong className="ellipsis" title={title} data-drag-region>{title}</strong>}
+        {(viewingCommand || !current?.profile || !home) && <strong className="ellipsis" title={viewingCommand && home ? '后台命令' : title} data-drag-region>{viewingCommand && home ? '后台命令' : title}</strong>}
         {/* Where the desktop window is dragged from. Only empty space carries it, so no button sits inside. */}
         <div className="top-bar-drag" data-drag-region/>
         <div className="top-bar-actions">
@@ -431,7 +447,7 @@ export function NoriApp() {
         </div>
         <WindowControls/>
       </header>
-      <div className="content-area">{renderRoute(activeRoute)}{renderSlot('workspace')}</div>
+      <div className="content-area">{viewingCommand && activeRoute === HOME_ROUTE ? <BackgroundCommandPage key={viewingCommand} taskId={viewingCommand}/> : renderRoute(activeRoute)}{renderSlot('workspace')}</div>
     </div>
     {panelMount && <>
       <button className={`scrim right${panelMount.open ? '' : ' closed'}`} onClick={() => togglePanel(null)} aria-label="关闭侧栏"/>

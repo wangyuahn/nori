@@ -63,7 +63,13 @@
 
 Manager 使用独立的管理员提示词，开启 `inherit_tools`。明确的小改动可直接在当前工作目录执行，不必新建活动。复杂任务优先复用活动。右键活动或点简介图标可查看、修改 `brief` 所用的同一份简介。委派上限只约束 `dispatch`，不限制直接处理工作。
 
-`activities` 检索普通活动，`projects` 列出目录，`create_activity` 选择已有绝对路径创建活动，`dispatch` 等待任务执行，`brief` 覆写简介。低、中、高每条用户消息分别最多委派 1、4、12 次；低档由提示词要求先确认方向，高档允许在授权范围内迭代。这是监督策略，不是逐操作审批系统。未完成的任务由下一条用户消息继续。
+`activities` 检索普通活动，`projects` 列出目录，`create_activity` 选择已有绝对路径创建活动，`dispatch` 派发任务，`brief` 覆写简介，`activity_result` 查询活动运行状态与最近一轮的最终回复。低、中、高每条用户消息分别最多委派 1、4、12 次；低档由提示词要求先确认方向，高档允许在授权范围内迭代。这是监督策略，不是逐操作审批系统。未完成的任务由下一条用户消息继续。
+
+`dispatch` 的 `wait` 参数默认 `true`（同步等待该活动跑完一轮并返回 `{outcome, reply}`）。`wait=false` 时立即返回 `{ok, dispatched_async: true, id, dispatched_at_ms, ...}` 而不等待完成：bridge 对不同目标活动各自独立并发运行，因此 Manager 可以在一次回复中发出多个 `wait=false` 的 `dispatch` 同时启动多个活动（同一活动仍在运行时再投递会被 bridge 以 409 拒绝；注意 core 同一轮内的工具调用仍是串行执行的，异步模式下每个 `wait=false` 立即返回，因此多个 `wait=false` 会在毫秒级依次发出并真正并发执行）。等异步活动结果用 `wait_activities`（传 `ids`，刚异步派发的可传 `since_ms=dispatched_at_ms` 防止读到上一轮旧结果）。它的 `timeout_s`（默认 900s）只是本次最多等待多少秒后返回当前状态的窗口，到点绝不会中断活动本身，活动跑完会立即返回，严禁用 `sleep` 猜时间；只即时看一眼用 `activity_result`。
+
+后台 shell 命令使用所有会话（Task 与 Manager 通用）的内置工具：`bash_background` 启动命令并返回 `task_id`（命令独立运行、无杀命令超时、不随回合结束被杀），活动页将其作为「命令」活动列出，结束后自动从活动列表移除（会话不会移除）。用 `wait` 工具传 `task_id` 等真实退出拿 `exit_code` 与输出尾部；`wait` 的 `timeout_s`（默认 30s）同样只是本次等待窗口，到点只返回 `status: "running"` 不影响命令，可继续调用 `wait`。界面右侧「活动」页区分显示「会话」与「命令」标签，点击「命令」卡片查看实时运行状态与实时输出（通过 `/api/background/{id}/events` 推送），也可在详情页主动停止命令。
+
+Manager 的 `dispatch` 不携带 bridge 的 `parent` 取消绑定（仅 `sender='manager'` 标记来源），因此 **停止 Manager 当前轮不会连带取消已派出的 Task**；Task 继续独立跑完，结果可随时用 `wait_activities` / `activity_result` 取回。bridge 通用 `parent` 参数的父子取消语义对其他调用方保持不变。
 
 `consolidate` 将以往回合替换为模型撰写的记忆，保留当前用户请求及当轮工具链，原始历史不再显示在聊天区。超过 48 项或 32000 字提醒模型整理；是否执行由模型决定。任务和管家的上下文文件各自独立。
 

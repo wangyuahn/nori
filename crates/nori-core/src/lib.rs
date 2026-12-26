@@ -12,6 +12,7 @@
 //! See `docs/core-api.md` for the full guide.
 
 mod agent;
+pub mod background;
 mod context;
 mod error;
 mod hooks;

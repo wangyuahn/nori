@@ -7,7 +7,7 @@
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 18px), transparent 100%);
 }
-.thread { width: var(--column); margin: auto; padding: 28px 0 24px; }
+.thread { width: var(--column); margin: auto; padding: 28px 0 32px; }
 .chat-view.is-empty { justify-content: safe center; padding: 20px 0 10vh; overflow: auto; }
 .is-empty .chat-messages { flex: none; overflow: visible; -webkit-mask-image: none; mask-image: none; }
 .chat-welcome { text-align: center; margin-bottom: 26px; }

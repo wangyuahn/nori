@@ -12,6 +12,7 @@ mod write;
 use std::path::{Path, PathBuf};
 
 pub use bash::BashTool;
+pub use crate::background::{BackgroundRunTool, WaitTool};
 pub use context_insert::ContextInsertTool;
 pub use edit::EditTool;
 pub use glob::GlobTool;
@@ -25,6 +26,8 @@ use std::sync::Arc;
 pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(BashTool::default()),
+        Arc::new(BackgroundRunTool),
+        Arc::new(WaitTool),
         Arc::new(ContextInsertTool),
         Arc::new(ReadTool),
         Arc::new(WriteTool),

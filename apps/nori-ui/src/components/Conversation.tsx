@@ -84,6 +84,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const refreshSeq = useRef(0);
   const usageSeq = useRef(0);
   const scroll = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const userScrollAt = useRef(0);
   const setStick = useCallback((next: boolean) => {
@@ -91,6 +92,32 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     if (scroll.current) scroll.current.style.overflowAnchor = next ? 'none' : 'auto';
   }, []);
   const markUserScroll = () => { userScrollAt.current = performance.now(); };
+
+  const pendingDeltas = useRef<Array<{ kind: 'text' | 'reasoning'; text: string } | { kind: 'tool_output'; callId: string; chunk: string }>>([]);
+  const deltaTimer = useRef<number | null>(null);
+  const flushDeltas = useCallback(() => {
+    if (deltaTimer.current !== null) {
+      window.clearTimeout(deltaTimer.current);
+      deltaTimer.current = null;
+    }
+    const batch = pendingDeltas.current;
+    if (!batch.length) return;
+    pendingDeltas.current = [];
+    let next = liveBlocksRef.current;
+    for (const d of batch) {
+      if (d.kind === 'tool_output') {
+        next = next.map(b => b.kind === 'tool' && b.call.id === d.callId ? { ...b, output: b.output + d.chunk } : b);
+      } else {
+        next = appendText(next, d.kind, d.text);
+      }
+    }
+    liveBlocksRef.current = next;
+    setLiveBlocksState(next);
+  }, []);
+  const pushDelta = (d: (typeof pendingDeltas.current)[number]) => {
+    pendingDeltas.current.push(d);
+    if (deltaTimer.current === null) deltaTimer.current = window.setTimeout(flushDeltas, 40);
+  };
 
   const refresh = useCallback(async (): Promise<{ items: ContextItem[]; journal: JournalEntry[] } | null> => {
     if (!sessionId) {
@@ -158,6 +185,8 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setScrolled(false);
     runningRef.current = false;
     liveSeq.current += 1;
+    if (deltaTimer.current !== null) { window.clearTimeout(deltaTimer.current); deltaTimer.current = null; }
+    pendingDeltas.current = [];
     setLiveBlocks([]);
     setSettledTurns({});
     setRunning(false);
@@ -173,13 +202,18 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     const stop = agent.openEvents(sessionId);
     const off = agent.subscribe(event => {
       if (event.session_id !== sessionId) return;
+      if (event.type !== 'text_delta' && event.type !== 'reasoning_delta' && event.type !== 'tool_output') flushDeltas();
       switch (event.type) {
         case 'turn_started': {
           liveSeq.current += 1;
+          const seq = liveSeq.current;
           runningRef.current = true;
+          setRunning(true);
           setLiveBlocks([]);
+          setStartedAt(Date.now());
+          setNow(Date.now());
           void refresh().then(loaded => {
-            if (sessionId !== currentId.current || !loaded) return;
+            if (sessionId !== currentId.current || seq !== liveSeq.current || !loaded) return;
             setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
             setNow(Date.now());
             runningRef.current = true;
@@ -188,10 +222,10 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
           break;
         }
         case 'text_delta':
-          updateLiveBlocks(list => appendText(list, 'text', event.text));
+          pushDelta({ kind: 'text', text: event.text });
           break;
         case 'reasoning_delta':
-          updateLiveBlocks(list => appendText(list, 'reasoning', event.text));
+          pushDelta({ kind: 'reasoning', text: event.text });
           break;
         case 'tool_started':
           updateLiveBlocks(list => list.some(block => block.kind === 'tool' && block.call.id === event.call.id)
@@ -199,10 +233,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
             : [...list, { kind: 'tool', call: event.call, output: '', result: null }]);
           break;
         case 'tool_output':
-          updateLiveBlocks(list => list.map(block =>
-            block.kind === 'tool' && block.call.id === event.call_id
-              ? { ...block, output: block.output + event.chunk }
-              : block));
+          pushDelta({ kind: 'tool_output', callId: event.call_id, chunk: event.chunk });
           break;
         case 'tool_finished':
           updateLiveBlocks(list => list.map(block =>
@@ -220,13 +251,15 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         case 'turn_failed': {
           if (event.type === 'turn_failed') setError(event.error);
           // Keep the turn drawn from what it streamed (same nodes, no remount) when it matches the
-          // saved context; only overwrite when the context actually differs.
+          // saved context; only overwrite when the context actually differs. A newer turn starting
+          // while this refresh is in flight invalidates the result via liveSeq.
           liveSeq.current += 1;
+          const seq = liveSeq.current;
           runningRef.current = false;
           setRunning(false);
           const finishedBlocks = liveBlocksRef.current;
           void refresh().then(loaded => {
-            if (sessionId !== currentId.current) return;
+            if (sessionId !== currentId.current || seq !== liveSeq.current) return;
             runningRef.current = false;
             setRunning(false);
             setLiveBlocks([]);
@@ -248,10 +281,12 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       }
     });
     return () => {
+      if (deltaTimer.current !== null) { window.clearTimeout(deltaTimer.current); deltaTimer.current = null; }
+      pendingDeltas.current = [];
       off();
       stop();
     };
-  }, [agent, sessionId, refresh, resync]);
+  }, [agent, sessionId, refresh, resync, flushDeltas]);
 
   useEffect(() => {
     if (!running) return;
@@ -263,6 +298,20 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     const element = scroll.current;
     if (element && stick.current) element.scrollTop = element.scrollHeight;
   }, [items, liveBlocks, settledTurns, running]);
+
+  useEffect(() => {
+    const scroller = scroll.current;
+    const thread = threadRef.current;
+    if (!scroller || !thread || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (stick.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+        setScrolled(false);
+      }
+    });
+    observer.observe(thread);
+    return () => observer.disconnect();
+  }, [sessionId, items.length, running]);
 
   const send = async () => {
     const text = draft.trim();
@@ -564,7 +613,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       {empty ? <div className="chat-welcome">
         <img src="/nori-work.png" alt=""/>
         <h1>{profile ? `交给 ${profile.label} 什么任务？` : '今天想做点什么？'}</h1>
-      </div> : <div className="thread">
+      </div> : <div className="thread" ref={threadRef}>
         {rows}
         {running && !hasLiveBlocks && <div className="thinking-indicator"><LoaderCircle className="spin" size={16}/>正在处理…</div>}
       </div>}

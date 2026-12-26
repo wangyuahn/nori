@@ -1,6 +1,6 @@
 # 工具
 
-七个内置工具，都是普通的 `Tool`，注册在最低优先级（`BUILTIN_PRIORITY`）。插件用同名工具、优先级更高，就能整个替换掉。
+九个内置工具，都是普通的 `Tool`，注册在最低优先级（`BUILTIN_PRIORITY`）。插件用同名工具、优先级更高，就能整个替换掉。
 
 相对路径都相对会话的工作目录；绝对路径原样使用。遍历目录时跳过 `.git`、`node_modules`、`target`。
 
@@ -18,6 +18,27 @@
 - 输出边产生边作为 `ToolOutput` 事件发出。
 - 结果末尾附上 `[exit N, Xs]`。
 - 完整输出存到会话目录的 `log/outputs/<call_id>.txt`；给模型的是截断版，截断处注明完整输出的路径。
+
+## bash_background
+
+在后台独立启动命令并立即返回 `task_id`，不受 `bash` 的 `timeout_s` 限制、不随当前回合结束被杀。它在右侧「活动」页作为带「命令」标签的活动显示，结束后自动从活动列表移除（会话活动不会移除）。
+
+| 参数 | 说明 |
+| --- | --- |
+| `command`（必填） | 要在后台执行的命令 |
+| `description` | 显示在活动卡片上的简短说明 |
+
+返回 `{ task_id, pid, status: "running", output_path }`。命令的 stdout/stderr 实时写入 `log/background/<task_id>.log`（权限 `0600`），并通过 bridge `/api/background` 接口向界面推送实时输出和退出状态。
+
+## wait
+
+等待 `bash_background` 启动的后台命令真实退出，一退出立即返回 `exit_code` 和 `output_tail`。
+
+| 参数 | 说明 |
+| --- | --- |
+| `task_id`（必填） | `bash_background` 返回的任务 ID |
+| `timeout_s` | 本次调用最多等待多少秒（默认 30，范围 1 到 1700）；**只是本次等待窗口，到点只返回 `status: "running"`，绝不会停止或中断后台命令**，需要可再次调用 |
+| `tail_chars` | 完成时返回的输出尾部最大字符数（默认 8000） |
 
 ## read
 

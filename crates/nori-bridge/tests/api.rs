@@ -338,3 +338,50 @@ async fn directories_are_listed_for_the_activity_chooser() {
     assert_eq!(body["kind"], "bad_request");
     assert!(body["error"].as_str().unwrap().contains("/no/such/dir"));
 }
+
+#[tokio::test]
+async fn saving_context_broadcasts_context_edited_to_event_subscribers() {
+    use axum::body::HttpBody;
+
+    let (_dir, state) = state().await;
+    let (_, session) = call(&state, "POST", "/api/sessions", Some(json!({"title": "ctx-save"}))).await;
+    let id = session["id"].as_str().unwrap().to_owned();
+
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/sessions/{id}/events"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router(state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body = response.into_body();
+
+    let (status, _) = call(
+        &state,
+        "PUT",
+        &format!("/api/sessions/{id}/context"),
+        Some(json!({"items": [{"role": "user", "content": "updated via test"}]})),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
+            match frame {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        let text = String::from_utf8_lossy(&data);
+                        if text.contains("context_edited") {
+                            return true;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(received, "expected a context_edited SSE event after PUT /context");
+}

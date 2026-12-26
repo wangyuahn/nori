@@ -126,4 +126,6 @@ agent.write_context(&id, &items).await?;                // 整体替换；下一
 let path = agent.context_path(&id);                     // 文件路径，给工具或提示词用
 ```
 
+`PUT /api/sessions/{id}/context` 保存成功后会向该会话的事件流广播 `context_edited`（`edit.reason` 为空、`edit.when` 为 `context saved via API`），界面会话视图和上下文面板会立即刷新，无需切换会话。上下文编辑器加载完成后默认滚动到文件末尾。
+
 `parse_transcript` / `serialize_transcript` 是公开的格式函数。`ContextFile` 是循环内部用的视图：`open`、`items`、`push`、`save(good)`、`reload_if_edited`、`restore_last_good`、`repair_tool_pairs`、`open_tool_calls`。

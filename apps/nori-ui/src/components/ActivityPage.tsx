@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, FileText, Pencil, RefreshCw, Save, Search, SquarePen, Trash2, X } from 'lucide-react';
+import { Check, FileText, Pencil, RefreshCw, Save, Search, Square, SquarePen, Trash2, X } from 'lucide-react';
 import { FloatingWindow } from './FloatingWindow';
 import { useCore } from '../core';
 import type { RouteProps, Session } from '../plugin-api';
+import type { BackgroundTaskInfo } from '../api';
 
 type Filter = 'all' | 'running' | 'failed' | 'idle';
 
@@ -18,7 +19,8 @@ const STATUS_LABEL: Record<string, string> = { running: '运行中', failed: '�
 /** Every session and what it is doing. Opening one goes to its conversation. */
 export function ActivityPage({ host, navigate, sessionId, onSessionChange }: RouteProps) {
   const core = useCore();
-  const { sessions, refreshSessions } = core;
+  const { sessions, refreshSessions, client, viewingCommand } = core;
+  const [bgTasks, setBgTasks] = useState<BackgroundTaskInfo[]>([]);
   const [query,setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [loading, setLoading] = useState(false);
@@ -31,17 +33,19 @@ export function ActivityPage({ host, navigate, sessionId, onSessionChange }: Rou
     if (!silent) setLoading(true);
     try {
       await refreshSessions();
+      const commands = await client.listBackground();
+      setBgTasks(commands);
       setError('');
     } catch (reason) {
       setError(message(reason));
     } finally {
       setLoading(false);
     }
-  }, [refreshSessions]);
+  }, [refreshSessions, client]);
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(true), 2500);
+    const timer = window.setInterval(() => void refresh(true), 2000);
     return () => window.clearInterval(timer);
   }, [refresh]);
 
@@ -73,10 +77,23 @@ export function ActivityPage({ host, navigate, sessionId, onSessionChange }: Rou
     }
   };
 
+  const q = query.trim().toLowerCase();
   const rows = sessions
-    .filter(session => !session.profile && [session.title,session.summary,session.workspace].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+    .filter(session => !session.profile && [session.title,session.summary,session.workspace].join(' ').toLowerCase().includes(q))
     .filter(session => filter === 'all' || session.status === filter)
     .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+  const commandRows = bgTasks
+    .filter(() => filter === 'all' || filter === 'running')
+    .filter(task => [task.label || '', task.command, task.workspace].join(' ').toLowerCase().includes(q));
+
+  const stopCommand = async (id: string) => {
+    try {
+      await client.cancelBackground(id);
+      window.setTimeout(() => void refresh(true), 400);
+    } catch (reason) {
+      setError(message(reason));
+    }
+  };
 
   return <section className="page activity-page" onKeyDown={event => {
     if (selected && event.key === 'Escape') event.stopPropagation();
@@ -92,9 +109,26 @@ export function ActivityPage({ host, navigate, sessionId, onSessionChange }: Rou
       <button className="btn-icon" type="button" onClick={() => void refresh()} disabled={loading} aria-label="刷新" title="刷新"><RefreshCw size={15} className={loading ? 'spin' : undefined}/></button>
     </div>
     <div className="activity-rows">
-      {rows.length === 0 && <p className="empty">{error || (loading ? '加载中…' : '暂无活动')}</p>}
-      {rows.length > 0 && error && <div className="banner error" role="alert">{error}</div>}
-      {rows.map(session => <div className="activity-item" key={session.id} data-selected={session.id === sessionId}
+      {rows.length === 0 && commandRows.length === 0 && <p className="empty">{error || (loading ? '加载中…' : '暂无活动')}</p>}
+      {(rows.length > 0 || commandRows.length > 0) && error && <div className="banner error" role="alert">{error}</div>}
+      {commandRows.map(task => <div className="activity-item" key={task.id} data-selected={viewingCommand === task.id}>
+        <button
+          type="button"
+          className="activity-row"
+          aria-current={viewingCommand === task.id ? 'page' : undefined}
+          onClick={() => core.openCommand(task.id)}
+        >
+          <strong className="ellipsis">{task.label || task.command}</strong>
+          <small className="ellipsis" title={task.command}>{task.label ? task.command : task.workspace}</small>
+        </button>
+        <div className="activity-actions">
+          <span className="activity-kind" data-kind="command">命令</span>
+          <i className="status-dot" data-status="running"/><span>运行中</span>
+          <time>{new Date(task.started_ms).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</time>
+          <button className="btn-icon small" type="button" aria-label={`停止命令 ${task.label || task.id}`} title="停止命令" onClick={() => void stopCommand(task.id)}><Square size={12}/></button>
+        </div>
+      </div>)}
+      {rows.map(session => <div className="activity-item" key={session.id} data-selected={session.id === sessionId && !viewingCommand}
         onContextMenu={event => {
           if (event.target instanceof HTMLInputElement) return;
           event.preventDefault();
@@ -123,6 +157,7 @@ export function ActivityPage({ host, navigate, sessionId, onSessionChange }: Rou
             <small className="ellipsis" title={session.last_error ?? session.workspace}>{session.last_error ?? session.workspace}</small>
           </button>}
         <div className="activity-actions">
+          <span className="activity-kind" data-kind="session">会话</span>
           <i className="status-dot" data-status={session.status}/>{STATUS_LABEL[session.status] ?? session.status}
           <time dateTime={new Date(session.updated_at_ms).toISOString()}>{new Date(session.updated_at_ms).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</time>
           <button className="btn-icon small" aria-label={`活动简介 ${session.title}`} title="活动简介" onClick={() => setSelected(session)}><FileText size={14}/></button>

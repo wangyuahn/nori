@@ -28,6 +28,10 @@ export interface CoreState {
   pendingWorkspace?: string;
   /** Forget a session that was removed; clears the selection when it was the current one. */
   onSessionRemoved(sessionId: string): void;
+  /** Background command open in the main area (instead of a chat session), if any. */
+  viewingCommand: string | null;
+  /** Open a background command's live view in the main area (null returns to the chat view). */
+  openCommand(taskId: string | null): void;
 }
 
 export const CoreContext = createContext<CoreState | null>(null);

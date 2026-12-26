@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { Braces, CircleAlert, Check, FileJson, RefreshCw, Save } from 'lucide-react';
 import type { AgentApi, ContextItem } from '../plugin-api';
 
@@ -18,6 +18,14 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const dirty = text !== loaded;
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+
+  useLayoutEffect(() => {
+    if (ready && editorRef.current) {
+      editorRef.current.scrollTop = editorRef.current.scrollHeight;
+    }
+  }, [ready, sessionId]);
+
   useEffect(() => {
     dirtyRef.current = dirty;
     return () => { dirtyRef.current = false; };
@@ -113,6 +121,7 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
     </div>}
     {sessionId && ready
       ? <textarea
+        ref={editorRef}
         className="context-editor"
         aria-label="上下文文件内容"
         spellCheck={false}

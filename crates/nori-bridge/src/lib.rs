@@ -20,7 +20,7 @@ use axum::{
     routing::{any, get, post},
 };
 use nori_core::{
-    Agent, AgentBuilder, AgentEvent, ContextItem, CoreResult, FileContextStore, JsonSessionStore,
+    Agent, AgentBuilder, AgentEvent, ContextEdit, ContextItem, CoreResult, FileContextStore, JsonSessionStore,
     Model, OpenAiCompatible, PluginHost, ProcessPluginSpec, Session, SessionId, UnavailableModel,
     parse_transcript,
 };
@@ -106,6 +106,42 @@ impl Inner {
 
 /// Events kept per running turn for streams that open after the turn started.
 const HISTORY_LIMIT: usize = 8192;
+
+/// Record an event for SSE replay, merging adjacent streaming chunks of the same kind into one
+/// entry. A long model round can emit tens of thousands of `reasoning_delta` tokens; storing each
+/// token separately filled the whole history and replayed thousands of tiny updates on every reconnect.
+fn push_history(entries: &mut VecDeque<AgentEvent>, event: AgentEvent) {
+    if let Some(last) = entries.back_mut() {
+        match (last, &event) {
+            (
+                AgentEvent::TextDelta { session_id: prev_sid, text: prev },
+                AgentEvent::TextDelta { session_id, text },
+            ) if prev_sid == session_id => {
+                prev.push_str(text);
+                return;
+            }
+            (
+                AgentEvent::ReasoningDelta { session_id: prev_sid, text: prev },
+                AgentEvent::ReasoningDelta { session_id, text },
+            ) if prev_sid == session_id => {
+                prev.push_str(text);
+                return;
+            }
+            (
+                AgentEvent::ToolOutput { call_id: prev_id, chunk: prev_chunk, .. },
+                AgentEvent::ToolOutput { call_id, chunk, .. },
+            ) if prev_id == call_id => {
+                prev_chunk.push_str(chunk);
+                return;
+            }
+            _ => {}
+        }
+    }
+    while entries.len() >= HISTORY_LIMIT {
+        entries.pop_front();
+    }
+    entries.push_back(event);
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PluginEvent {
@@ -300,6 +336,13 @@ pub fn router(state: Shared) -> Router {
         .route("/api/tools", get(list_tools))
         .route("/api/prompts", get(list_prompts))
         .route("/api/events", get(plugin_events))
+        .route("/api/background", get(list_background))
+        .route(
+            "/api/background/{task_id}",
+            get(get_background_task),
+        )
+        .route("/api/background/{task_id}/events", get(background_events))
+        .route("/api/background/{task_id}/cancel", post(cancel_background))
         .route("/api/plugins", get(list_plugins))
         .route("/api/plugins/install", post(install_plugins))
         .route("/api/plugins/update", post(update_plugins))
@@ -744,7 +787,30 @@ async fn put_context(
     if state.turns.lock().await.contains_key(&id) {
         return Err(ApiError::conflict("a turn is running in this session"));
     }
+    let items_before = state
+        .agent
+        .read_context(&id)
+        .await?
+        .and_then(|raw| parse_transcript(&raw).ok())
+        .map_or(0, |items| items.len());
     state.agent.write_context(&id, &body.items).await?;
+    let sender = state
+        .sessions
+        .lock()
+        .await
+        .entry(id.clone())
+        .or_insert_with(|| broadcast::channel(512).0)
+        .clone();
+    let _ = sender.send(AgentEvent::ContextEdited {
+        session_id: id,
+        edit: ContextEdit {
+            reason: None,
+            when: "context saved via API".into(),
+            items_before,
+            items_after: body.items.len(),
+            kept_tail: 0,
+        },
+    });
     Ok(Json(json!({ "ok": true, "items": body.items.len() })))
 }
 
@@ -846,10 +912,7 @@ async fn send_message(
             }
             let _ = events.send(event.clone());
             let entries = history.entry(id.clone()).or_default();
-            if entries.len() >= HISTORY_LIMIT {
-                entries.pop_front();
-            }
-            entries.push_back(event);
+            push_history(entries, event);
         }
         let outcome = turn.await;
         if let Err(join) = &outcome {
@@ -969,6 +1032,57 @@ async fn session_events(
             .map(Ok::<_, Infallible>),
     );
     Ok(Sse::new(replay.chain(live)).keep_alive(axum::response::sse::KeepAlive::default()))
+}
+
+async fn list_background() -> Json<Vec<nori_core::background::BackgroundTaskInfo>> {
+    Json(nori_core::background::list_running_background())
+}
+
+async fn get_background_task(
+    UrlPath(task_id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(task) = nori_core::background::get_background(&task_id) else {
+        return Err(ApiError::not_found("background task not found"));
+    };
+    let raw = tokio::fs::read_to_string(task.output_path())
+        .await
+        .unwrap_or_default();
+    const MAX_RETURN: usize = 200_000;
+    let (output, truncated) = if raw.len() > MAX_RETURN {
+        let mut start = raw.len() - MAX_RETURN;
+        while start < raw.len() && !raw.is_char_boundary(start) {
+            start += 1;
+        }
+        (raw[start..].to_owned(), true)
+    } else {
+        (raw, false)
+    };
+    Ok(Json(json!({
+        "info": task.info(),
+        "output": output,
+        "truncated": truncated,
+    })))
+}
+
+async fn background_events(
+    UrlPath(task_id): UrlPath<String>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let Some(task) = nori_core::background::get_background(&task_id) else {
+        return Err(ApiError::not_found("background task not found"));
+    };
+    let stream = BroadcastStream::new(task.subscribe()).filter_map(|event| {
+        let event = event.ok()?;
+        Event::default().json_data(event).ok().map(Ok)
+    });
+    Ok(Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
+}
+
+async fn cancel_background(UrlPath(task_id): UrlPath<String>) -> Result<Json<Value>, ApiError> {
+    let Some(task) = nori_core::background::get_background(&task_id) else {
+        return Err(ApiError::not_found("background task not found"));
+    };
+    task.kill().await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn plugin_events(
@@ -1384,4 +1498,37 @@ fn dependency_order(manifests: &BTreeMap<String, Manifest>) -> Vec<String> {
         visit(id, manifests, &mut visiting, &mut visited, &mut order);
     }
     order
+}
+
+#[cfg(test)]
+mod history_replay_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_deltas_merge_so_replay_stays_small() {
+        let sid = SessionId::new();
+        let mut entries = VecDeque::new();
+        push_history(&mut entries, AgentEvent::TurnStarted { session_id: sid.clone() });
+        for i in 0..20_000 {
+            push_history(&mut entries, AgentEvent::ReasoningDelta { session_id: sid.clone(), text: format!("r{i}") });
+        }
+        for i in 0..5_000 {
+            push_history(&mut entries, AgentEvent::TextDelta { session_id: sid.clone(), text: format!("t{i}") });
+        }
+        push_history(&mut entries, AgentEvent::ToolStarted { session_id: sid.clone(), call: nori_core::ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({}) } });
+        for i in 0..1_000 {
+            push_history(&mut entries, AgentEvent::ToolOutput { session_id: sid.clone(), call_id: "c1".into(), chunk: format!("o{i}") });
+        }
+        assert_eq!(entries.len(), 5, "expected coalesced history entries, got {}", entries.len());
+        match &entries[1] {
+            AgentEvent::ReasoningDelta { text, .. } => {
+                assert_eq!(text.len(), (0..20_000).map(|i| format!("r{i}").len()).sum::<usize>());
+            }
+            other => panic!("expected reasoning delta, got {other:?}"),
+        }
+        match &entries[4] {
+            AgentEvent::ToolOutput { chunk, .. } => assert!(chunk.starts_with("o0o1o2")),
+            other => panic!("expected tool output, got {other:?}"),
+        }
+    }
 }
