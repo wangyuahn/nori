@@ -102,7 +102,7 @@ function Editor({initial,onClose,onSaved}) {
     </div>
     <div className="provider-row">
       <input aria-label="手动模型 ID" placeholder="手动添加模型 ID" value={manual} onChange={e=>setManual(e.target.value)}
-        onKeyDown={e=>{if(e.key==='Enter' && !e.nativeEvent.isComposing) add();}}/>
+        onKeyDown={e=>{if(e.key==='Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229){e.preventDefault(); add();}}}/>
       <button className="btn-icon" title="添加模型" aria-label="添加模型" disabled={!manual.trim()} onClick={add}><Plus size={17}/></button>
       <button className="btn" disabled={!draft.base || !draft.name} onClick={()=>run('discover')}><Download size={14}/>{busy==='discover'?'拉取中…':'拉取模型'}</button>
     </div>

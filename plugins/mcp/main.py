@@ -14,7 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 
 class Server:
@@ -33,7 +36,12 @@ class Server:
             line = await self.child.stdout.readline()
             if not line:
                 raise RuntimeError('MCP server disconnected')
-            response = json.loads(line)
+            try:
+                response = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(response, dict):
+                continue
             if 'method' in response:
                 if 'id' in response:
                     answer = {'result': {}} if response['method'] == 'ping' else {
@@ -43,63 +51,153 @@ class Server:
             if response.get('id') != self.sequence:
                 continue
             if 'error' in response:
-                raise RuntimeError(response['error']['message'])
-            return response['result']
+                error = response['error']
+                message = error.get('message') if isinstance(error, dict) else str(error)
+                raise RuntimeError(str(message or error))
+            return response.get('result') or {}
 
-    async def discover(self):
-        await self.request('initialize', protocolVersion='2025-06-18', capabilities={},
-                           clientInfo={'name': 'nori', 'version': '0.1.0'})
-        await self.send(method='notifications/initialized')
-        tools = []
-        params = {}
-        while True:
-            page = await self.request('tools/list', **params)
-            tools.extend(page['tools'])
-            if not page.get('nextCursor'):
-                return tools
-            params = {'cursor': page['nextCursor']}
+
+async def discover(server):
+    await server.request('initialize', protocolVersion='2025-06-18', capabilities={},
+                         clientInfo={'name': 'nori', 'version': '0.1.0'})
+    await server.send(method='notifications/initialized')
+    tools = []
+    params = {}
+    while True:
+        page = await server.request('tools/list', **params)
+        tools.extend(page.get('tools') or [])
+        if not page.get('nextCursor'):
+            return tools
+        params = {'cursor': page['nextCursor']}
+
+
+def launch_command(config, env):
+    command = config['command']
+    args = list(config.get('args') or [])
+    if sys.platform == 'win32':
+        resolved = shutil.which(command, path=env.get('PATH')) or command
+        if resolved.lower().endswith(('.cmd', '.bat')):
+            comspec = env.get('COMSPEC') or os.environ.get('COMSPEC') or 'cmd.exe'
+            return comspec, ['/c', resolved] + args
+        return resolved, args
+    return command, args
+
+
+async def start_server(key, config, data_root, processes):
+    env = {**os.environ, **(config.get('env') or {})}
+    safe_key = re.sub('[^a-zA-Z0-9_.-]', '_', str(key)) or 'server'
+    cwd = (data_root / 'mcp-cwd' / safe_key).resolve()
+    cwd.mkdir(parents=True, exist_ok=True)
+    command, args = launch_command(config, env)
+    kwargs = dict(env=env, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
+                  stdout=asyncio.subprocess.PIPE, limit=4_000_000)
+    if sys.platform == 'win32':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    child = await asyncio.create_subprocess_exec(command, *args, **kwargs)
+    processes.append(child)
+    server = Server(child)
+    try:
+        tools = await discover(server)
+    except Exception:
+        try:
+            child.terminate()
+        except Exception:
+            pass
+        raise
+    return server, tools
 
 
 async def main():
-    path = Path(os.getenv('NORI_MCP_CONFIG') or Path(os.environ['NORI_PLUGIN_DATA']) / 'servers.json')
-    servers = json.loads(path.read_text())['mcpServers'] if path.exists() else {}
+    data_root = Path(os.environ.get('NORI_PLUGIN_DATA') or tempfile.gettempdir()).resolve()
+    data_root.mkdir(parents=True, exist_ok=True)
+    path = Path(os.getenv('NORI_MCP_CONFIG') or data_root / 'servers.json')
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        servers = raw.get('mcpServers', {}) if isinstance(raw, dict) else {}
+        if not isinstance(servers, dict):
+            servers = {}
+    except Exception as exc:
+        print(f'mcp: cannot read {path}: {exc}', file=sys.stderr, flush=True)
+        servers = {}
     processes = []
     bindings = {}
     tools = []
+    server_errors = {}
     try:
-        async with asyncio.timeout(24):
-            for key, config in servers.items():
-                child = await asyncio.create_subprocess_exec(config['command'], *config.get('args', []),
-                    env={'PATH': os.getenv('PATH',''), 'HOME': os.getenv('HOME',''), **config.get('env', {})},
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=4_000_000)
-                processes.append(child)
-                server = Server(child)
-                for tool in await server.discover():
-                    name = re.sub('[^a-zA-Z0-9_-]', '_', f"mcp_{key}_{tool['name']}")[:64]
-                    if name in bindings:
-                        raise ValueError(f'duplicate tool {name}')
-                    bindings[name] = (server, tool['name'])
-                    tools.append(dict(name=name, description=tool.get('description', name), parameters=tool['inputSchema']))
-        while line := await asyncio.to_thread(sys.stdin.readline):
-            msg = json.loads(line)
+        for key, config in servers.items():
+            if not isinstance(config, dict) or not config.get('command'):
+                server_errors[key] = 'invalid server config'
+                continue
             try:
-                if msg['type'] == 'describe':
-                    reply = dict(type='describe', tools=tools)
+                server, discovered = await asyncio.wait_for(start_server(key, config, data_root, processes), timeout=24)
+            except Exception as exc:
+                server_errors[key] = str(exc) or type(exc).__name__
+                print(f'mcp: server {key} failed to start: {server_errors[key]}', file=sys.stderr, flush=True)
+                continue
+            for tool in discovered:
+                if not isinstance(tool, dict) or not tool.get('name'):
+                    continue
+                name = re.sub('[^a-zA-Z0-9_-]', '_', f"mcp_{key}_{tool['name']}")[:64]
+                if name in bindings:
+                    print(f'mcp: duplicate tool {name} from {key}, skipped', file=sys.stderr, flush=True)
+                    continue
+                bindings[name] = (server, tool['name'])
+                tools.append(dict(name=name, description=tool.get('description') or name, parameters=tool.get('inputSchema') or {'type': 'object'}))
+        while True:
+            line = await asyncio.to_thread(sys.stdin.readline)
+            if not line:
+                break
+            if not line.strip():
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception as exc:
+                print(f'mcp: invalid JSON line: {exc}', file=sys.stderr, flush=True)
+                continue
+            if not isinstance(msg, dict):
+                print('mcp: ignoring non-object request', file=sys.stderr, flush=True)
+                continue
+            try:
+                if msg.get('type') == 'describe':
+                    reply = dict(type='describe', tools=tools, errors=server_errors)
+                elif msg.get('type') == 'ping' or msg.get('method') == 'ping' or (
+                        msg.get('method') == 'plugin_api' and msg.get('op') == 'ping'):
+                    reply = dict(type='result', data={'ok': True})
                 else:
-                    server, name = bindings[msg['name']]
-                    result = await asyncio.wait_for(server.request('tools/call', name=name, arguments=msg['arguments']), 90)
+                    server, name = bindings[msg.get('name')]
+                    result = await asyncio.wait_for(server.request('tools/call', name=name, arguments=msg.get('arguments') or {}), 90)
                     reply = dict(type='result', content=json.dumps(result, ensure_ascii=False), is_error=result.get('isError', False))
             except Exception as exc:
                 reply = dict(type='error', message=str(exc) or type(exc).__name__)
-            print(json.dumps(dict(reply, id=msg.get('id'))), flush=True)
+            if msg.get('id') is not None or reply.get('type') == 'describe':
+                sys.stdout.write(json.dumps(dict(reply, id=msg.get('id')), ensure_ascii=False) + '\n')
+                sys.stdout.flush()
     finally:
         for child in processes:
             if child.returncode is None:
-                child.kill()
-            await child.wait()
+                try:
+                    child.terminate()
+                except Exception:
+                    pass
+        for child in processes:
+            if child.returncode is None:
+                try:
+                    await asyncio.wait_for(child.wait(), timeout=3)
+                except Exception:
+                    try:
+                        child.kill()
+                    except Exception:
+                        pass
+            try:
+                await asyncio.wait_for(child.wait(), timeout=3)
+            except Exception:
+                pass
 
 
-try:
-    asyncio.run(main())
-except Exception as exc:
-    print(json.dumps(dict(type='error', message=str(exc) or type(exc).__name__)), flush=True)
+if __name__ == '__main__':
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        print(f'mcp: fatal: {exc}', file=sys.stderr, flush=True)
+        sys.stdout.write(json.dumps(dict(type='error', message=str(exc) or type(exc).__name__)) + '\n')
+        sys.stdout.flush()

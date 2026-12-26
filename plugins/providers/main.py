@@ -16,6 +16,7 @@ import mimetypes
 from pathlib import Path
 import sys
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -31,14 +32,36 @@ MODALITIES = ('text', 'image', 'audio', 'video')
 
 
 def load():
-    return json.loads(STORE.read_text(encoding='utf-8')) if STORE.exists() else {}
+    if not STORE.exists():
+        return {}
+    try:
+        data = json.loads(STORE.read_text(encoding='utf-8'))
+    except ValueError:
+        raise ValueError('providers.json 格式无效') from None
+    if not isinstance(data, dict):
+        raise ValueError('providers.json 格式无效')
+    return data
 
 
 def commit(config):
     STORE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=STORE.parent, delete=False) as tmp:
-        json.dump(config, tmp, ensure_ascii=False, indent=2)
-    os.replace(tmp.name, STORE)
+    fd, tmp_name = tempfile.mkstemp(prefix='.providers-', suffix='.tmp', dir=str(STORE.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
+            json.dump(config, tmp, ensure_ascii=False, indent=2)
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, STORE)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -93,7 +116,12 @@ def model(value):
 
 def discover(provider):
     with connect(provider, 'models') as response:
-        raw = json.loads(response.read(8_000_000))
+        try:
+            raw = json.loads(response.read(8_000_000))
+        except ValueError:
+            raise ValueError('服务商返回了无效的模型列表') from None
+    if not isinstance(raw, (list, dict)):
+        raise ValueError('服务商返回了无效的模型列表')
     rows = raw if isinstance(raw, list) else raw.get('data', raw.get('models', []))
     found = {}
     for row in rows:
@@ -233,14 +261,23 @@ if __name__ == '__main__':
             output({'error':str(exc) if isinstance(exc, ValueError) else '服务商响应异常：' + type(exc).__name__})
     else:
         for line in sys.stdin:
-            msg = {}
+            if not line.strip():
+                continue
+            msg = None
             try:
                 msg = json.loads(line)
-                if not isinstance(msg, dict):
-                    continue
-                if msg['type']=='describe':
-                    output(dict(type='describe',model_provider=True))
+            except Exception as exc:
+                print(f'providers: invalid JSON line: {exc}', file=sys.stderr, flush=True)
+                continue
+            if not isinstance(msg, dict):
+                continue
+            try:
+                if msg.get('type')=='describe':
+                    output(dict(type='describe',id=msg.get('id'),model_provider=True))
                 elif msg.get('method')=='provider_config':
                     output(dict(type='result',id=msg['id'],data=configure(msg['action'])))
             except Exception as exc:
-                output(dict(type='error',id=msg.get('id'),message=str(exc) if isinstance(exc,ValueError) else '配置失败：'+type(exc).__name__))
+                if msg.get('id') is None:
+                    print(f'providers: {exc}', file=sys.stderr, flush=True)
+                else:
+                    output(dict(type='error',id=msg.get('id'),message=str(exc) if isinstance(exc,ValueError) else '配置失败：'+type(exc).__name__))
