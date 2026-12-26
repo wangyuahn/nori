@@ -6,6 +6,7 @@ import { FloatingWindow } from './components/FloatingWindow';
 import { BridgeClient, type Health, type Runtime, type ModelOption } from './api';
 import { CoreContext, useCore, type CoreState } from './core';
 import { PluginHost } from './plugin-host';
+import { getDesktopBridge } from './desktop';
 import { applyAppearance, loadAppearance, watchSystemTheme } from './settings';
 import { ActivityPage } from './components/ActivityPage';
 import { ContextPanel } from './components/ContextPanel';
@@ -129,6 +130,10 @@ export function NoriApp() {
   const hostForComponents = useMemo(() => host.hostForComponents(), [host]);
 
   useEffect(() => host.onChange(() => setRevision(value => value + 1)), [host]);
+
+  useEffect(() => {
+    document.documentElement.dataset.platform = getDesktopBridge()?.platform ?? '';
+  }, []);
 
   // The theme and the renderers' colors follow the settings and whatever plugins have registered.
   useEffect(() => {
@@ -432,7 +437,7 @@ export function NoriApp() {
           ? <WorkspacePicker value={current.workspace} fallback={health?.workspace} label="指导项目" onChange={path => void changeSessionWorkspace(path)}/>
           : home && !current
             ? <WorkspacePicker value={pendingWorkspace} fallback={health?.workspace} onChange={chooseWorkspace}/>
-            : <span className="directory" title={workspace} data-drag-region><Folder size={16}/><span className="ellipsis" data-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>/</span></span>)}
+            : <span className="directory" title={workspace} data-drag-region><Folder size={16}/><span className="ellipsis" data-drag-region>{workspace.split(/[\\/]/).filter(Boolean).pop() || workspace}</span><span>{workspace.includes('\\') ? '\\' : '/'}</span></span>)}
         {(viewingCommand || !current?.profile || !home) && <strong className="ellipsis" title={viewingCommand && home ? '后台命令' : title} data-drag-region>{viewingCommand && home ? '后台命令' : title}</strong>}
         {/* Where the desktop window is dragged from. Only empty space carries it, so no button sits inside. */}
         <div className="top-bar-drag" data-drag-region/>

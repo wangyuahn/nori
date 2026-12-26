@@ -90,7 +90,7 @@ test('GitHub additions: tables, task lists, strikethrough, autolinks, footnotes'
   assert.match(tasks, /<ul class="contains-task-list">/);
   assert.match(tasks, /<li class="task-list-item">/);
   assert.match(render('~~old~~'), /<s>old<\/s>/);
-  assert.match(render('see https://example.org/x'), /<a href="https:\/\/example.org\/x" target="_blank" rel="noreferrer">/);
+  assert.match(render('see https://example.org/x'), /<a href="https:\/\/example.org\/x" target="_blank" rel="noopener noreferrer">/);
   assert.match(render('note[^1]\n\n[^1]: the note'), /class="footnote-ref"[\s\S]*class="footnotes"/);
 });
 
@@ -99,4 +99,56 @@ test('model output cannot run or phone home', () => {
   assert.ok(!html.includes('<script>') && !html.includes('<img'));
   assert.match(html, /<a class="md-image" href="https:\/\/evil.example\/pixel.png" target="_blank" rel="noreferrer">alt<\/a>/);
   assert.ok(!/<a[^>]*href="(?:javascript|data):/.test(html), html);
+});
+
+test('web, mailto and schemeless relative or anchor links render as safe anchors', () => {
+  for (const [markdown, href] of [
+    ['[web](https://example.com/a?b=1)', 'https://example.com/a?b=1'],
+    ['[http](http://example.com)', 'http://example.com'],
+    ['[mail](mailto:dev@example.com)', 'mailto:dev@example.com'],
+    ['[upper](HTTPS://EXAMPLE.COM/Path)', 'HTTPS://EXAMPLE.COM/Path'],
+    ['[rel](./docs/readme.md)', './docs/readme.md'],
+    ['[root](/docs/readme.md)', '/docs/readme.md'],
+    ['[anchor](#section-2)', '#section-2'],
+    ['<https://example.org/auto>', 'https://example.org/auto'],
+  ]) {
+    const html = render(markdown);
+    assert.ok(html.includes(`<a href="${href}" target="_blank" rel="noopener noreferrer">`), html);
+    assert.equal(count(html, '<a '), count(html, '</a>'), html);
+  }
+});
+
+test('non-whitelisted link schemes become paired spans with their label text', () => {
+  for (const target of [
+    'smb://server/share',
+    'search-ms:query=nori',
+    'ms-settings:display',
+    'C:/Users/alice/notes.txt',
+    'C:\\Users\\alice\\notes.txt',
+    'javascript:alert(1)',
+    'VBScript:msgbox(1)',
+    'data:text/html;base64,PHNjcmlwdD4=',
+  ]) {
+    const html = render(`[link text](${target})`);
+    assert.ok(!html.includes('<a '), `${target}: ${html}`);
+    assert.ok(!html.includes('href='), `${target}: ${html}`);
+    assert.ok(html.includes('link text'), `${target}: ${html}`);
+    assert.equal(count(html, '<span'), count(html, '</span>'), html);
+    assert.equal(count(html, '<a'), count(html, '</a>'), html);
+
+    const permissive = createMarkdown();
+    permissive.validateLink = () => true;
+    const parsed = permissive.render(`[link text](${target})`);
+    assert.ok(parsed.includes('<span>link text</span>'), `${target}: ${parsed}`);
+    assert.ok(!parsed.includes('href='), `${target}: ${parsed}`);
+    assert.equal(count(parsed, '<span'), count(parsed, '</span>'), parsed);
+  }
+});
+
+test('blocked links nested in emphasis or alongside safe links stay balanced', () => {
+  const html = render('**[bad](smb://host/share)** and [good](https://example.com) and [again](#top)');
+  assert.equal(count(html, '<span'), count(html, '</span>'), html);
+  assert.equal(count(html, '<a '), count(html, '</a>'), html);
+  assert.ok(html.includes('<strong><span>bad</span></strong>'), html);
+  assert.equal(count(html, 'target="_blank" rel="noopener noreferrer"'), 2, html);
 });

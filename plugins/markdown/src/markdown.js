@@ -206,6 +206,36 @@ function aloneOnItsLines(source, start, end) {
   return !before.trim() && !after.trim();
 }
 
+const SAFE_LINK_PREFIX = /^(?:https?:\/\/|mailto:)/i;
+const LINK_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+const WINDOWS_DRIVE = /^[a-z]:[\\/]/i;
+
+function isAllowedLink(href) {
+  const value = (href ?? '').trim();
+  return SAFE_LINK_PREFIX.test(value) || (!LINK_SCHEME.test(value) && !WINDOWS_DRIVE.test(value));
+}
+
+/** Links to local or OS protocols become plain spans; both ends must change so tags stay paired. */
+function linkWhitelist(state) {
+  const visit = tokens => {
+    const openLinks = [];
+    for (const token of tokens) {
+      if (token.type === 'link_open') openLinks.push(token);
+      else if (token.type === 'link_close') {
+        const open = openLinks.pop();
+        if (open && !isAllowedLink(open.attrGet('href'))) {
+          open.tag = 'span';
+          open.attrs = null;
+          token.tag = 'span';
+          token.attrs = null;
+        }
+      }
+      if (token.children) visit(token.children);
+    }
+  };
+  visit(state.tokens);
+}
+
 function addClass(token, name) {
   if (token.attrGet('class')?.split(' ').includes(name)) return;
   token.attrJoin('class', name);
@@ -249,6 +279,7 @@ export function createMarkdown() {
   md.inline.ruler.before('escape', 'math_inline', mathInline);
   md.block.ruler.before('fence', 'math_block', mathBlock, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
   md.core.ruler.after('inline', 'task_lists', taskLists);
+  md.core.ruler.after('inline', 'link_whitelist', linkWhitelist);
 
   md.renderer.rules.math_inline = (tokens, index) => renderMath(tokens[index].content, tokens[index].meta.display);
   md.renderer.rules.math_block = (tokens, index) => `${renderMath(tokens[index].content, true)}\n`;
@@ -256,8 +287,11 @@ export function createMarkdown() {
   // The reply is not part of the page: a link leaves it, and an image is a link, so nothing is fetched
   // until the reader chooses to.
   md.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
-    tokens[index].attrSet('target', '_blank');
-    tokens[index].attrSet('rel', 'noreferrer');
+    const token = tokens[index];
+    if (token.tag === 'a') {
+      token.attrSet('target', '_blank');
+      token.attrSet('rel', 'noopener noreferrer');
+    }
     return renderer.renderToken(tokens, index, options);
   };
   md.renderer.rules.image = (tokens, index) => {
