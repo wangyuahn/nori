@@ -752,3 +752,479 @@ async fn slow_plugin_start_does_not_block_other_plugins_lifecycle() {
     assert_eq!(host.running().await, ["slow_a"]);
     host.stop_all().await;
 }
+
+#[tokio::test]
+async fn plugin_host_failed_spawn_cleans_hooks_tools_and_recovers() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), SCRIPT).unwrap();
+    std::fs::write(plugin_dir.join("mode.txt"), "upper").unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry.clone());
+    host.start(spec(&plugin_dir)).await.unwrap();
+    assert_eq!(host.running().await, ["demo"]);
+    {
+        let reg = registry.read().await;
+        assert!(!reg.hooks().is_empty());
+        assert!(!reg.hooks_for(None).is_empty());
+        assert!(reg.tools().iter().any(|(name, _)| name == "shout"));
+        assert!(reg.plugin("demo").is_some());
+    }
+
+    std::fs::write(plugin_dir.join("plugin.py"), "import sys\nsys.exit(3)\n").unwrap();
+    let err = host.start(spec(&plugin_dir)).await.unwrap_err();
+    assert_eq!(
+        err.to_string().matches("plugin registry failed:").count(),
+        1,
+        "unexpected duplicate prefix: {err}"
+    );
+    assert!(host.running().await.is_empty());
+    assert!(host.dead_running().await.is_empty());
+    {
+        let reg = registry.read().await;
+        assert!(reg.plugin("demo").is_none());
+        assert!(reg.manifests().is_empty());
+        assert!(reg.tools().is_empty());
+        assert!(reg.model_tools().is_empty());
+        assert!(reg.hooks().is_empty());
+        assert!(reg.hooks_for(None).is_empty());
+        assert!(reg.prompt_sections().is_empty());
+    }
+    assert!(host.restart("demo").await.is_err());
+    assert!(host.dead_running().await.is_empty());
+
+    std::fs::write(plugin_dir.join("plugin.py"), SCRIPT).unwrap();
+    host.start(spec(&plugin_dir)).await.unwrap();
+    assert_eq!(host.running().await, ["demo"]);
+    assert!(!registry.read().await.hooks().is_empty());
+    assert!(host.dead_running().await.is_empty());
+    host.stop_all().await;
+    assert!(host.running().await.is_empty());
+    assert!(registry.read().await.hooks().is_empty());
+}
+
+#[tokio::test]
+async fn plugin_host_replace_conflict_cleans_failed_plugin_only() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let other_dir = dir.path().join("other");
+    let demo_dir = dir.path().join("demo");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::create_dir_all(&demo_dir).unwrap();
+    let other_script = SCRIPT.replace("\"name\": \"shout\"", "\"name\": \"other_shout\"");
+    std::fs::write(other_dir.join("plugin.py"), other_script).unwrap();
+    std::fs::write(other_dir.join("mode.txt"), "upper").unwrap();
+    std::fs::write(demo_dir.join("plugin.py"), SCRIPT).unwrap();
+    std::fs::write(demo_dir.join("mode.txt"), "upper").unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry.clone());
+    let mut other_spec = spec(&other_dir);
+    other_spec.id = "other".into();
+    host.start(other_spec).await.unwrap();
+    host.start(spec(&demo_dir)).await.unwrap();
+
+    // Replace demo with a script whose tool name collides with other's `other_shout`.
+    let conflict_script = SCRIPT.replace("\"name\": \"shout\"", "\"name\": \"other_shout\"");
+    std::fs::write(demo_dir.join("plugin.py"), conflict_script).unwrap();
+    assert!(host.start(spec(&demo_dir)).await.is_err());
+
+    assert_eq!(host.running().await, ["other"]);
+    assert!(host.dead_running().await.is_empty());
+    let reg = registry.read().await;
+    assert!(reg.plugin("demo").is_none());
+    assert!(reg.plugin("other").is_some());
+    assert_eq!(reg.tools().len(), 1);
+    assert_eq!(reg.tools()[0].0, "other_shout");
+    drop(reg);
+    host.stop_all().await;
+    assert!(host.running().await.is_empty());
+    assert!(registry.read().await.hooks().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dead_plugin_filtered_from_running_but_reported_dead_until_stopped() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("pidplug");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), STUBBORN_SCRIPT).unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry.clone());
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "pidplug".into();
+    plugin_spec.command = vec![
+        "python3".into(),
+        "plugin.py".into(),
+        dir.path().display().to_string(),
+    ];
+    host.start(plugin_spec).await.unwrap();
+    let pid: i32 = std::fs::read_to_string(dir.path().join("pid-0.1.0.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(host.running().await, ["pidplug"]);
+    assert_eq!(host.dead_running().await, Vec::<String>::new());
+
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while host.dead_running().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("killed plugin should show up in dead_running");
+    assert!(host.running().await.is_empty());
+    assert_eq!(host.dead_running().await, ["pidplug"]);
+    assert!(registry.read().await.plugin("pidplug").is_some());
+
+    host.stop_all().await;
+    assert!(host.dead_running().await.is_empty());
+    assert!(host.running().await.is_empty());
+    assert!(registry.read().await.plugin("pidplug").is_none());
+    assert!(registry.read().await.hooks().is_empty());
+}
+
+#[cfg(unix)]
+const EOF_AWARE_SCRIPT: &str = r#"
+import atexit, json, os, pathlib, sys, threading, time
+root = pathlib.Path(sys.argv[1])
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+(root / "eof-pid.txt").write_text(str(os.getpid()))
+atexit.register(lambda: (root / "clean-atexit.txt").write_text("atexit"))
+def slow_call(mid):
+    time.sleep(3)
+    out({"type": "result", "id": mid, "content": "late", "is_error": False})
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [{"name": "slow_eof", "description": "Slow.", "parameters": {"type": "object"}}], "hooks": ["before_tool"]})
+    elif msg.get("method") == "tool":
+        (root / "eof-request-started.txt").write_text("1")
+        threading.Thread(target=slow_call, args=(msg["id"],), daemon=True).start()
+(root / "saw-stdin-eof.txt").write_text("eof")
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_with_inflight_request_closes_stdin_and_exits_via_atexit() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("eof");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), EOF_AWARE_SCRIPT).unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry.clone());
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "eof".into();
+    plugin_spec.command = vec![
+        "python3".into(),
+        "plugin.py".into(),
+        dir.path().display().to_string(),
+    ];
+    host.start(plugin_spec).await.unwrap();
+    let pid: i32 = std::fs::read_to_string(dir.path().join("eof-pid.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let tool = registry
+        .read()
+        .await
+        .tools()
+        .into_iter()
+        .find(|(name, _)| name == "slow_eof")
+        .map(|(_, tool)| tool)
+        .unwrap();
+
+    let ctx = nori_core::ToolContext {
+        session_id: nori_core::SessionId::new(),
+        workspace: dir.path().to_path_buf(),
+        session_dir: dir.path().to_path_buf(),
+        call_id: "inflight".into(),
+        cancellation: CancellationToken::new(),
+        events: mpsc::unbounded_channel().0,
+    };
+    let inflight = tokio::spawn(async move { tool.execute(ctx, json!({})).await });
+    let started_marker = dir.path().join("eof-request-started.txt");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !started_marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tool request should start before shutdown");
+
+    let started_at = std::time::Instant::now();
+    assert!(host.stop("eof").await.unwrap());
+    let elapsed = started_at.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "graceful EOF shutdown should be fast, took {elapsed:?}"
+    );
+    assert!(dir.path().join("saw-stdin-eof.txt").exists(), "plugin never saw stdin EOF");
+    assert!(dir.path().join("clean-atexit.txt").exists(), "atexit handler did not run");
+    assert!(!pid_alive(pid), "child {pid} should be reaped");
+    assert!(host.running().await.is_empty());
+    assert!(host.dead_running().await.is_empty());
+    assert!(registry.read().await.hooks().is_empty());
+    assert!(registry.read().await.tools().is_empty());
+
+    let inflight_res = tokio::time::timeout(std::time::Duration::from_secs(2), inflight)
+        .await
+        .expect("inflight task should resolve after shutdown")
+        .unwrap();
+    assert!(inflight_res.is_err());
+}
+
+#[cfg(unix)]
+const PROCESS_GROUP_SCRIPT: &str = r#"
+import json, os, pathlib, subprocess, sys, time
+root = pathlib.Path(sys.argv[1])
+grandchild = subprocess.Popen(["sleep", "30"])
+(root / "pg-pids.txt").write_text(f"{os.getpid()}\n{grandchild.pid}\n")
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [], "hooks": []})
+while True:
+    time.sleep(0.5)
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn forced_shutdown_kills_plugin_process_group_and_reaps() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("pg");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), PROCESS_GROUP_SCRIPT).unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry);
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "pg".into();
+    plugin_spec.command = vec![
+        "python3".into(),
+        "plugin.py".into(),
+        dir.path().display().to_string(),
+    ];
+    host.start(plugin_spec).await.unwrap();
+    let pids: Vec<i32> = std::fs::read_to_string(dir.path().join("pg-pids.txt"))
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2);
+    let (child_pid, grandchild_pid) = (pids[0], pids[1]);
+    assert!(pid_alive(child_pid) && pid_alive(grandchild_pid));
+
+    assert!(host.stop("pg").await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while pid_alive(child_pid) || pid_alive(grandchild_pid) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both plugin and grandchild must be dead after force kill");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn python_negative_cache_shared_and_invalidated_by_candidate_change() {
+    use std::os::unix::fs::PermissionsExt;
+    if ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        .iter()
+        .any(|p| Path::new(p).is_file())
+    {
+        return;
+    }
+    let Some(real_python) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("python3"))
+            .find(|p| p.is_file())
+    }) else {
+        return;
+    };
+
+    let dir = tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_python = bin_dir.join("python3");
+    std::fs::write(&fake_python, "#!/bin/sh\nsleep 2\n").unwrap();
+    std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plugin_dir = dir.path().join("negcache");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), SCRIPT).unwrap();
+    std::fs::write(plugin_dir.join("mode.txt"), "upper").unwrap();
+
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "negcache".into();
+    plugin_spec
+        .env
+        .insert("PATH".into(), bin_dir.display().to_string());
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry);
+
+    let first_at = std::time::Instant::now();
+    let err1 = host.start(plugin_spec.clone()).await.unwrap_err().to_string();
+    let first_elapsed = first_at.elapsed();
+    assert!(err1.contains("Python >= 3.9"), "{err1}");
+    assert_eq!(err1.matches("plugin registry failed:").count(), 1, "{err1}");
+    assert!(
+        first_elapsed >= std::time::Duration::from_millis(1200)
+            && first_elapsed < std::time::Duration::from_millis(4000),
+        "unexpected single probe duration {first_elapsed:?}"
+    );
+
+    let rest_at = std::time::Instant::now();
+    for _ in 0..2 {
+        let err = host.start(plugin_spec.clone()).await.unwrap_err().to_string();
+        assert!(err.contains("Python >= 3.9"), "{err}");
+        assert_eq!(err.matches("plugin registry failed:").count(), 1, "{err}");
+    }
+    let rest_elapsed = rest_at.elapsed();
+    assert!(
+        rest_elapsed < std::time::Duration::from_millis(600),
+        "cached failures should be near-instant, took {rest_elapsed:?}"
+    );
+
+    // Changing the candidate existence vector (python3 removed, python3.11 added) must bypass
+    // the 12s negative-cache TTL immediately.
+    std::fs::remove_file(&fake_python).unwrap();
+    let py311 = bin_dir.join("python3.11");
+    std::fs::write(
+        &py311,
+        format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", real_python.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&py311, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let recover_at = std::time::Instant::now();
+    host.start(plugin_spec).await.unwrap();
+    assert!(
+        recover_at.elapsed() < std::time::Duration::from_secs(4),
+        "candidate change should invalidate failure cache without TTL wait"
+    );
+    assert_eq!(host.running().await, ["negcache"]);
+    host.stop_all().await;
+}
+
+const STREAM_FAIL_SCRIPT: &str = r#"
+import json, os, pathlib, sys
+if "--model-stream" in sys.argv:
+    pathlib.Path(os.environ["NORI_PLUGIN_DIR"], "stream-env.txt").write_text(
+        os.environ.get("NORI_PLUGIN_VERSION", "") + "|" + os.environ.get("NORI_PLUGIN_ID", "")
+    )
+    sys.stdin.close()
+    if os.environ.get("STREAM_ERROR_FRAME") == "1":
+        sys.stdout.write('{"error": "真实上游错误 401"}' + "\n")
+        sys.stdout.flush()
+    os._exit(0)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        sys.stdout.write(json.dumps({"type": "describe", "tools": [], "hooks": [], "model_provider": True}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({"type": "result", "id": msg.get("id"), "data": {}}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn model_stream_write_failure_surfaces_child_error_frame_or_clear_message() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("streamfail");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), STREAM_FAIL_SCRIPT).unwrap();
+    let mut stream_spec = spec(&plugin_dir);
+    stream_spec.id = "streamfail".into();
+    stream_spec.version = "2.3.4".into();
+    stream_spec.command = vec!["python3".into(), "plugin.py".into()];
+    stream_spec
+        .env
+        .insert("STREAM_ERROR_FRAME".into(), "1".into());
+
+    let plugin = nori_core::ProcessPlugin::spawn(stream_spec.clone())
+        .await
+        .unwrap();
+    let provider = plugin.model_provider().expect("model provider");
+    let make_request = || ModelRequest {
+        session_dir: None,
+        model: None,
+        reasoning_effort: None,
+        system: "x".repeat(4 * 1024 * 1024),
+        items: Vec::new(),
+        tools: Vec::new(),
+    };
+
+    let mut rx = provider.stream(make_request()).await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("stream error should arrive within 5s")
+        .expect("stream channel should yield an error");
+    match first {
+        Err(CoreError::Model(message)) => {
+            assert!(message.contains("真实上游错误 401"), "{message}");
+            assert!(!message.contains("os error"), "{message}");
+        }
+        other => panic!("expected Model error frame, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(plugin_dir.join("stream-env.txt")).unwrap(),
+        "2.3.4|streamfail"
+    );
+
+    // Without an error frame on stdout the host reports a descriptive closed-pipe error.
+    std::fs::remove_file(plugin_dir.join("stream-env.txt")).unwrap();
+    stream_spec
+        .env
+        .insert("STREAM_ERROR_FRAME".into(), "0".into());
+    let plugin2 = nori_core::ProcessPlugin::spawn(stream_spec).await.unwrap();
+    let provider2 = plugin2.model_provider().expect("model provider");
+    let mut rx2 = provider2.stream(make_request()).await.unwrap();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), rx2.recv())
+        .await
+        .expect("fallback stream error should arrive within 5s")
+        .expect("stream channel should yield a fallback error");
+    match second {
+        Err(CoreError::Model(message)) => {
+            assert!(message.contains("模型流式子进程管道提前关闭"), "{message}");
+        }
+        other => panic!("expected fallback Model error, got {other:?}"),
+    }
+}
