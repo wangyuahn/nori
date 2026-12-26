@@ -322,6 +322,7 @@ impl Agent {
             return Err(CoreError::Busy("the session is being deleted".into()));
         }
         let session = self.session(id).await?;
+        crate::background::kill_session_background(id).await;
         self.contexts.delete(id).await?;
         self.sessions.delete(id).await?;
         self.locks.lock().await.remove(id);
@@ -777,7 +778,6 @@ impl Agent {
                     tools,
                 },
             };
-            // This event decides what is sent: a handler that fails ends the turn.
             self.emit(&mut before_model, &mut ctx, &hooks).await?;
             let Event::BeforeModel { request, .. } = before_model else {
                 return Err(CoreError::Plugin("the request was not prepared".into()));
@@ -1171,22 +1171,25 @@ impl Agent {
         } else {
             call.arguments.clone()
         };
-        tokio::select! {
-            _ = cancellation.cancelled() => {
-                Err(CoreError::Cancelled)
-            }
-            result = AssertUnwindSafe(tool.execute(tool_context, arguments)).catch_unwind() => match result {
-                Ok(Ok(result)) => Ok(result),
-                Ok(Err(CoreError::Cancelled)) => Err(CoreError::Cancelled),
-                Ok(Err(error)) => Ok(ToolResult::failure(error.to_string())),
-                // A tool that panics fails its call; the turn goes on and the model is told why.
-                Err(panic) => Ok(ToolResult::failure(format!(
-                    "the `{}` tool panicked: {}",
-                    call.name,
-                    panic_message(panic)
-                ))),
-            },
-        }
+        // Do not drop a running tool's future from an outer select: bash and wait perform their
+        // own process-tree termination and cleanup when cancellation fires inside execute.
+        AssertUnwindSafe(tool.execute(tool_context, arguments))
+            .catch_unwind()
+            .await
+            .map_or_else(
+                |panic| {
+                    Ok(ToolResult::failure(format!(
+                        "the `{}` tool panicked: {}",
+                        call.name,
+                        panic_message(panic)
+                    )))
+                },
+                |result| match result {
+                    Ok(result) => Ok(result),
+                    Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+                    Err(error) => Ok(ToolResult::failure(error.to_string())),
+                },
+            )
     }
 
     /// Keep a tool result that is too long for the context out of it: the full text goes to the
@@ -1253,8 +1256,8 @@ impl Agent {
     }
 
     /// Deliver one event to every hook, in order. What a hook's failure means depends on the event:
-    /// the one that prepares the request ends the turn, the one that checks a tool call does not let
-    /// the tool run, and every other failure is recorded and the turn goes on.
+    /// the one that checks a tool call blocks that tool call, and every other failure (including
+    /// before_model and turn_started) is recorded and skipped so the turn goes on.
     async fn emit(
         &self,
         event: &mut Event,
@@ -1265,7 +1268,6 @@ impl Agent {
         for hook in hooks {
             if let Err(error) = guard(name, hook.on_event(event, ctx)).await {
                 match name {
-                    "before_model" => return Err(error),
                     "before_tool" => ctx.block_tool(format!("the check failed: {error}")),
                     _ => {
                         // The journal is diagnostic; a journal that cannot be written does not fail a turn.
@@ -1352,7 +1354,7 @@ impl Agent {
 /// Cross-process exclusive lock on a session's running turn. On Unix `flock` is released when the
 /// file closes (including on process exit), so a crashed instance never leaves the lock held.
 struct TurnFileLock {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     _file: std::fs::File,
 }
 
@@ -1368,13 +1370,40 @@ impl TurnFileLock {
                 .read(true)
                 .write(true)
                 .open(session_dir.join(".turn.lock"))?;
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                Ok(Some(Self { _file: file }))
-            } else {
-                Ok(None)
+            // A child forked by another thread briefly inherits this fd until exec closes it
+            // (O_CLOEXEC); retry EWOULDBLOCK briefly so that window is not mistaken for contention.
+            for attempt in 0..10 {
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return Ok(Some(Self { _file: file }));
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                    return Err(error);
+                }
+                if attempt + 1 < 10 {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            }
+            Ok(None)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::create_dir_all(session_dir)?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(session_dir.join(".turn.lock"));
+            match file {
+                Ok(file) => Ok(Some(Self { _file: file })),
+                Err(error) if error.raw_os_error() == Some(32) => Ok(None),
+                Err(error) => Err(error),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = session_dir;
             Ok(Some(Self {}))

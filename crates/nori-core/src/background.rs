@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     process::Command,
     sync::{Notify, broadcast},
 };
@@ -116,12 +116,29 @@ impl BackgroundTask {
         self.output_path.clone()
     }
 
-    /// Stop a background command only when explicitly asked through the cancel API.
+    /// Stop a running background command's process tree. Already-exited tasks are left untouched
+    /// so a recycled pid is never signalled.
     pub async fn kill(&self) {
+        let running = self.state.lock().unwrap_or_else(|e| e.into_inner()).running;
+        if !running || self.pid == 0 {
+            return;
+        }
         #[cfg(unix)]
-        if self.pid > 0 {
-            // SAFETY: the command was started in its own process group with pgid == pid.
+        {
+            // SAFETY: the command was started in its own process group with pgid == pid and is
+            // still unreaped while state.running is true, so the group id cannot be recycled.
             unsafe { libc::killpg(self.pid as i32, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        {
+            let pid = self.pid.to_string();
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/PID", pid.as_str(), "/T", "/F"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000);
+            let _ = cmd.status().await;
         }
     }
 }
@@ -162,6 +179,23 @@ pub fn get_background(id: &str) -> Option<Arc<BackgroundTask>> {
         .cloned()
 }
 
+pub(crate) async fn kill_session_background(session_id: &SessionId) {
+    let tasks: Vec<Arc<BackgroundTask>> = {
+        let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        map.tasks
+            .values()
+            .filter(|task| {
+                &task.session_id == session_id
+                    && task.state.lock().unwrap_or_else(|e| e.into_inner()).running
+            })
+            .cloned()
+            .collect()
+    };
+    for task in tasks {
+        task.kill().await;
+    }
+}
+
 struct LogSink {
     file: tokio::sync::Mutex<fs::File>,
     bytes: Arc<AtomicU64>,
@@ -192,21 +226,77 @@ where
 {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut pending_offset = 0u64;
         loop {
             match reader.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let offset = sink.append(&buf[..n]).await;
                     if offset != u64::MAX {
-                        let _ = events.send(BackgroundEvent::Output {
-                            offset,
-                            text: String::from_utf8_lossy(&buf[..n]).into_owned(),
-                        });
+                        if pending.is_empty() {
+                            pending_offset = offset;
+                        }
+                        let old_len = pending.len();
+                        let emit_offset = pending_offset;
+                        let text = decode_stream_chunk(&mut pending, &buf[..n]);
+                        pending_offset += (old_len + n - pending.len()) as u64;
+                        if !text.is_empty() {
+                            let _ = events.send(BackgroundEvent::Output {
+                                offset: emit_offset,
+                                text,
+                            });
+                        }
                     }
                 }
             }
         }
+        if !pending.is_empty() {
+            let _ = events.send(BackgroundEvent::Output {
+                offset: pending_offset,
+                text: String::from_utf8_lossy(&pending).into_owned(),
+            });
+        }
     })
+}
+
+fn decode_stream_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    pending.extend_from_slice(chunk);
+    match std::str::from_utf8(pending) {
+        Ok(text) => {
+            let out = text.to_owned();
+            pending.clear();
+            out
+        }
+        Err(error) if error.error_len().is_none() => {
+            let cut = error.valid_up_to();
+            let out = String::from_utf8_lossy(&pending[..cut]).into_owned();
+            pending.drain(..cut);
+            out
+        }
+        Err(_) => {
+            let out = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            out
+        }
+    }
+}
+
+async fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut file) = fs::File::open(path).await else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return String::new();
+    };
+    let start = meta.len().saturating_sub(max_bytes as u64);
+    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf);
+    tail_str(&text, max_bytes)
 }
 
 pub struct BackgroundRunTool;
@@ -290,17 +380,25 @@ impl Tool for BackgroundRunTool {
             bytes: log_bytes.clone(),
         });
 
-        let mut cmd = Command::new(find_shell());
-        cmd.arg("-lc")
+        let shell = crate::tools::BashTool::shell_path().map_err(|error| CoreError::Tool {
+            tool: "bash_background".into(),
+            message: format!("could not find a shell: {error}"),
+        })?;
+        let mut cmd = Command::new(shell);
+        cmd.arg("-c")
             .arg(&command)
             .current_dir(&context.workspace)
             .env("NORI_SESSION_DIR", &context.session_dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(false);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         let mut child = cmd.spawn().map_err(|error| CoreError::Tool {
             tool: "bash_background".into(),
             message: format!("could not start command: {error}"),
@@ -353,12 +451,16 @@ impl Tool for BackgroundRunTool {
             // Reap the command first so its exit status never depends on pipe EOF (a grandchild process
             // may inherit stdout/stderr handles and keep them open after the command itself exits).
             let result = child.wait().await;
+            let mut pumps = pumps;
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                for pump in pumps {
+                for pump in &mut pumps {
                     let _ = pump.await;
                 }
             })
             .await;
+            for pump in &pumps {
+                pump.abort();
+            }
             let exit_code = result.ok().and_then(|s| s.code());
             {
                 let mut state = task.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -443,9 +545,7 @@ impl Tool for WaitTool {
                     let state = task.state.lock().unwrap_or_else(|e| e.into_inner());
                     (state.exit_code, state.ended_ms)
                 };
-                let raw = fs::read_to_string(&task.output_path)
-                    .await
-                    .unwrap_or_default();
+                let tail = read_log_tail(&task.output_path, tail_chars).await;
                 return Ok(ToolResult::success(json!({
                     "task_id": task.id,
                     "status": "exited",
@@ -457,7 +557,7 @@ impl Tool for WaitTool {
                     "elapsed_ms": state_snapshot.1.map(|end| end.saturating_sub(task.started_ms)),
                     "waited_ms": started.elapsed().as_millis() as u64,
                     "output_path": task.output_path,
-                    "output_tail": tail_str(&raw, tail_chars),
+                    "output_tail": tail,
                 }).to_string()));
             }
             let now = Instant::now();
@@ -494,12 +594,6 @@ fn tail_str(text: &str, limit: usize) -> String {
         "…[earlier log truncated; full log at output_path]…\n{}",
         &text[start..]
     )
-}
-
-fn find_shell() -> &'static str {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path).any(|dir| dir.join("bash").is_file());
-    if found { "bash" } else { "sh" }
 }
 
 #[cfg(test)]
@@ -582,6 +676,104 @@ mod tests {
         // Exited command automatically drops out of the active activity list, but result is kept.
         assert!(!list_running_background().iter().any(|i| i.id == task_id));
         assert!(get_background(&task_id).is_some());
+    }
+
+    #[tokio::test]
+    async fn log_tail_seek_reads_last_bytes_without_swallowing_non_utf8() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        let mut bytes = vec![b'a'; 300_000];
+        bytes.extend_from_slice(&[0xc4, 0xe3, 0xff]);
+        bytes.extend_from_slice(b"GBK_AND_INVALID_OK");
+        std::fs::write(&path, &bytes).unwrap();
+        let tail = read_log_tail(&path, 4096).await;
+        assert!(tail.contains("GBK_AND_INVALID_OK"), "{tail}");
+        assert!(tail.len() <= 4096 + 64, "{}", tail.len());
+
+        let bad_only = dir.path().join("gbk.log");
+        std::fs::write(&bad_only, [0xc4, 0xe3]).unwrap();
+        assert_eq!(read_log_tail(&bad_only, 4096).await, "\u{fffd}\u{fffd}");
+    }
+
+    struct ChunkReader(std::collections::VecDeque<Vec<u8>>);
+
+    impl tokio::io::AsyncRead for ChunkReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.0.pop_front() {
+                Some(chunk) => {
+                    buf.put_slice(&chunk);
+                    std::task::Poll::Ready(Ok(()))
+                }
+                None => std::task::Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn background_pump_joins_multibyte_utf8_across_reads() {
+        let dir = tempdir().unwrap();
+        let file = fs::File::create(dir.path().join("out.log")).await.unwrap();
+        let sink = Arc::new(LogSink {
+            file: tokio::sync::Mutex::new(file),
+            bytes: Arc::new(AtomicU64::new(0)),
+        });
+        let (tx, mut rx) = broadcast::channel(64);
+        let text = "前缀中文🙂后缀";
+        let bytes = text.as_bytes();
+        let split1 = 2;
+        let split2 = "前缀".len() + 1;
+        let reader = ChunkReader(
+            vec![
+                bytes[..split1].to_vec(),
+                bytes[split1..split2].to_vec(),
+                bytes[split2..].to_vec(),
+            ]
+            .into(),
+        );
+        let handle = spawn_pump(reader, sink, tx);
+        handle.await.unwrap();
+        let mut combined = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let BackgroundEvent::Output { text, .. } = event {
+                combined.push_str(&text);
+            }
+        }
+        assert_eq!(combined, text);
+        assert!(!combined.contains('\u{fffd}'));
+    }
+
+    #[tokio::test]
+    async fn session_background_cleanup_kills_running_and_ignores_exited() {
+        let dir = tempdir().unwrap();
+        let session = SessionId::new();
+        let res = BackgroundRunTool
+            .execute(
+                ctx(session.clone(), dir.path()),
+                json!({"command": "sleep 30"}),
+            )
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_str(&res.content).unwrap();
+        let task_id = val["task_id"].as_str().unwrap().to_owned();
+        let task = get_background(&task_id).unwrap();
+        assert_eq!(task.info().status, BackgroundStatus::Running);
+
+        kill_session_background(&session).await;
+        let wait = WaitTool
+            .execute(
+                ctx(session.clone(), dir.path()),
+                json!({"task_id": task_id, "timeout_s": 10}),
+            )
+            .await
+            .unwrap();
+        let waited: Value = serde_json::from_str(&wait.content).unwrap();
+        assert_eq!(waited["status"], "exited");
+        assert_eq!(task.info().status, BackgroundStatus::Exited);
+        task.kill().await;
     }
 
     #[tokio::test]

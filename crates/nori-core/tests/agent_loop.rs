@@ -272,6 +272,54 @@ async fn running_turn_lock_prevents_cross_instance_false_failure_and_concurrent_
     assert_eq!(after.status, SessionStatus::Failed);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_exclusive_turn_lock_prevents_false_failure_and_concurrent_runs() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempdir().unwrap();
+    let agent = Agent::builder(
+        Arc::new(ScriptedModel::default()),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .build();
+    let session = agent.create_session("lock", dir.path()).await.unwrap();
+    let store = JsonSessionStore::new(dir.path());
+    let session_dir = dir.path().join(session.id.to_string());
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(session_dir.join(".turn.lock"))
+        .unwrap();
+
+    let mut meta = store.load(&session.id).await.unwrap().unwrap();
+    meta.status = SessionStatus::Running;
+    store.save(&meta).await.unwrap();
+
+    let viewed = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(viewed.status, SessionStatus::Running);
+
+    let other = Agent::builder(
+        Arc::new(ScriptedModel::default()),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .build();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let busy = other
+        .send_user_message(&session.id, "hi", CancellationToken::new(), tx)
+        .await;
+    assert!(matches!(busy, Err(CoreError::Busy(_))));
+
+    drop(file);
+    let after = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(after.status, SessionStatus::Failed);
+}
+
 struct EchoTool;
 
 #[async_trait]
@@ -1201,15 +1249,13 @@ async fn a_hook_that_could_not_check_a_tool_call_does_not_let_it_through() {
 }
 
 #[tokio::test]
-async fn a_hook_that_could_not_prepare_the_request_fails_the_turn_and_says_which() {
-    let (result, _, finished) = run_with_failing_hook("before_model").await;
-    let error = result.unwrap_err();
-    assert!(
-        error.contains("before_model") && error.contains("before_model broke"),
-        "{error}"
-    );
-    assert_eq!(finished.len(), 1);
-    assert!(finished[0].starts_with("failed: "));
+async fn a_hook_that_could_not_prepare_the_request_is_skipped_without_failing_the_turn() {
+    let (result, items, finished) = run_with_failing_hook("before_model").await;
+    assert_eq!(result.unwrap(), TurnOutcome::Completed);
+    assert_eq!(finished, vec!["Completed".to_owned()]);
+    let tool_result = items.iter().find(|item| item.role == Role::Tool).unwrap();
+    assert!(!tool_result.is_error);
+    assert_eq!(tool_result.content, "hi");
 }
 
 #[tokio::test]
@@ -1921,4 +1967,126 @@ async fn context_transcript_journal_and_tool_outputs_are_owner_only() {
     assert_eq!(mode(&base.join(".state/transcript.last_good.json")), 0o600);
     assert_eq!(mode(&journal_path), 0o600);
     assert_eq!(mode(&base.join("log/outputs/call-bash.txt")), 0o600);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelling_agent_turn_kills_bash_tree_and_finishes_quickly() {
+    use std::time::Duration;
+    let dir = tempdir().unwrap();
+    let marker = format!("nori-agent-cancel-{}", uuid::Uuid::new_v4().simple());
+    let pid_file = dir.path().join("pids.txt");
+    let command = format!(
+        "printf 'partial-agent-output\\n'; sh -c 'exec -a {marker} sleep 30' & child=$!; echo \"$$ $child\" > {}; wait",
+        pid_file.display()
+    );
+    let model = Arc::new(ScriptedModel::new([ok([
+        ModelEvent::ToolCall {
+            id: "call-cancel-bash".into(),
+            name: "bash".into(),
+            arguments: json!({"command": command, "timeout_s": 30}),
+        },
+        ModelEvent::Finished,
+    ])]));
+    let agent = Arc::new(agent_with(model, dir.path()));
+    let session = agent
+        .create_session("cancel-bash", dir.path())
+        .await
+        .unwrap();
+    let cancellation = CancellationToken::new();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let handle = {
+        let agent = agent.clone();
+        let id = session.id.clone();
+        let token = cancellation.clone();
+        tokio::spawn(async move { agent.send_user_message(&id, "go", token, tx).await })
+    };
+    for _ in 0..200 {
+        if pid_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cancel_at = tokio::time::Instant::now();
+    cancellation.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("turn did not cancel promptly")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(cancel_at.elapsed() < Duration::from_secs(5));
+
+    let raw = std::fs::read_to_string(&pid_file).unwrap();
+    let pids: Vec<i32> = raw.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 2, "{raw}");
+    for &pid in &pids {
+        let mut dead_or_zombie = false;
+        for _ in 0..50 {
+            // SAFETY: signal 0 only probes process existence without sending a signal.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat.split_whitespace().nth(2).map(str::to_owned))
+                .is_some_and(|state| state == "Z");
+            if !alive || zombie {
+                dead_or_zombie = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            dead_or_zombie,
+            "process {pid} ({marker}) survived cancellation"
+        );
+    }
+    let saved = std::fs::read_to_string(
+        dir.path()
+            .join(session.id.to_string())
+            .join("log/outputs/call-cancel-bash.txt"),
+    )
+    .unwrap();
+    assert!(saved.contains("partial-agent-output"), "{saved}");
+}
+
+#[tokio::test]
+async fn deleting_session_kills_its_running_background_tasks() {
+    use nori_core::background::{BackgroundRunTool, BackgroundStatus, get_background};
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let agent = agent_with(Arc::new(ScriptedModel::default()), dir.path());
+    let session = agent.create_session("bg-delete", dir.path()).await.unwrap();
+    let session_dir = dir.path().join(session.id.to_string());
+    let (events, _keep) = mpsc::unbounded_channel();
+    let result = BackgroundRunTool
+        .execute(
+            ToolContext {
+                session_id: session.id.clone(),
+                workspace: dir.path().to_path_buf(),
+                session_dir,
+                call_id: "bg-call".into(),
+                cancellation: CancellationToken::new(),
+                events,
+            },
+            json!({"command": "sleep 30"}),
+        )
+        .await
+        .unwrap();
+    let val: Value = serde_json::from_str(&result.content).unwrap();
+    let task_id = val["task_id"].as_str().unwrap().to_owned();
+    let task = get_background(&task_id).unwrap();
+    assert_eq!(task.info().status, BackgroundStatus::Running);
+
+    agent.delete_session(&session.id).await.unwrap();
+    let mut stopped = false;
+    for _ in 0..100 {
+        if task.info().status == BackgroundStatus::Exited {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(stopped, "background task kept running after session delete");
+    assert!(agent.get_session(&session.id).await.unwrap().is_none());
 }

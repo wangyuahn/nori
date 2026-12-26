@@ -39,11 +39,17 @@ impl PromptBuilder for DefaultPrompt {
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let shell = match crate::tools::BashTool::shell_path() {
+            Ok(path) => format!("{} (invoked as shell -c, non-login)", path.display()),
+            Err(error) => format!("unavailable ({error})"),
+        };
         let mut prompt = format!(
             "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation \
              to you, executes the tools you call, and appends their results. Nothing else is decided for you. \
              How you approach the task, how you use your context, and so on are all yours to manage.\n\n\
              Workspace: {}\n\
+             Platform: {} ({})\n\
+             Shell: {}\n\
              Tools: {}\n\n\
              Your editable context is stored in {}. The framework writes it after every round. You can edit \
              it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent \
@@ -56,6 +62,9 @@ impl PromptBuilder for DefaultPrompt {
              When the task is done, reply without calling a tool: that reply ends the turn, so say what was \
              produced and where.",
             context.workspace.display(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            shell,
             tools,
             context.transcript_path.display(),
         );
@@ -67,5 +76,24 @@ impl PromptBuilder for DefaultPrompt {
             ));
         }
         prompt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_prompt_names_platform_and_shell() {
+        let session_id = SessionId::new();
+        let prompt = DefaultPrompt.build(&PromptContext {
+            session_id: &session_id,
+            workspace: Path::new("/workspace"),
+            transcript_path: Path::new("/workspace/transcript.json"),
+            tools: &[],
+            sections: &[],
+        });
+        assert!(prompt.contains(&format!("Platform: {} (", std::env::consts::OS)));
+        assert!(prompt.contains("Shell: "));
     }
 }
