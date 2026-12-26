@@ -90,6 +90,7 @@ pub struct Inner {
     turns: Mutex<HashMap<SessionId, CancellationToken>>,
     plugin_events: broadcast::Sender<PluginEvent>,
     plugin_errors: Mutex<BTreeMap<String, String>>,
+    watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     extensions: Vec<Arc<dyn BridgeExtension>>,
 }
 
@@ -313,6 +314,7 @@ async fn build_state(config: BridgeConfig, sync_now: bool) -> Result<Shared, Bui
         turns: Mutex::new(HashMap::new()),
         plugin_events,
         plugin_errors: Mutex::new(BTreeMap::new()),
+        watchdog_task: Mutex::new(None),
         extensions,
     });
     for extension in &state.extensions {
@@ -324,40 +326,97 @@ async fn build_state(config: BridgeConfig, sync_now: bool) -> Result<Shared, Bui
         sync_plugins_inner(&state, &[]).await;
         state.initial_ready.send_replace(true);
     }
-    // Watchdog: revive enabled process plugins that crashed or whose pipes broke, instead of leaving
-    // stale handles that fail every later call with broken-pipe errors.
-    let weak_state = Arc::downgrade(&state);
+    *state.watchdog_task.lock().await = Some(spawn_watchdog(&state));
+    Ok(state)
+}
+
+fn should_retry_unstarted(error: Option<&str>) -> bool {
+    !error.is_some_and(|text| text.contains("Python >= 3.9"))
+}
+
+// Revive enabled process plugins that crashed or whose pipes broke, and periodically retry enabled
+// process plugins that never started (except missing-Python failures, which wait for manual retry).
+fn spawn_watchdog(state: &Shared) -> tokio::task::JoinHandle<()> {
+    let weak_state = Arc::downgrade(state);
     tokio::spawn(async move {
-        let mut last_attempt: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
+        let mut last_attempt: HashMap<String, Instant> = HashMap::new();
+        let mut last_unstarted_attempt: HashMap<String, Instant> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let Some(state) = weak_state.upgrade() else { break; };
-            let dead = state.plugins.dead_running().await;
-            if dead.is_empty() {
-                continue;
-            }
-            let enabled: std::collections::BTreeSet<String> = state
-                .packages
-                .list()
-                .await
-                .into_iter()
+            let Some(state) = weak_state.upgrade() else { break };
+            wait_initial_ready(&state).await;
+            let packages = state.packages.list().await;
+            let enabled: BTreeSet<String> = packages
+                .iter()
                 .filter(|package| package.enabled)
-                .map(|package| package.id)
+                .map(|package| package.id.clone())
                 .collect();
-            let now = std::time::Instant::now();
-            for id in dead {
-                if !enabled.contains(&id) {
+
+            let dead = state.plugins.dead_running().await;
+            let now = Instant::now();
+            let due_dead: Vec<String> = dead
+                .into_iter()
+                .filter(|id| enabled.contains(id))
+                .filter(|id| last_attempt.get(id).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(15)))
+                .collect();
+            if !due_dead.is_empty() {
+                let still_dead: BTreeSet<String> = state.plugins.dead_running().await.into_iter().collect();
+                let ids_to_restart: Vec<String> =
+                    due_dead.into_iter().filter(|id| still_dead.contains(id)).collect();
+                if !ids_to_restart.is_empty() {
+                    sync_plugins(&state, &ids_to_restart).await;
+                    let finished = Instant::now();
+                    for id in ids_to_restart {
+                        last_attempt.insert(id, finished);
+                    }
+                }
+            }
+
+            let running = state.plugins.running().await;
+            let errors = state.plugin_errors.lock().await.clone();
+            let mut unstarted = Vec::new();
+            for package in &packages {
+                if !package.enabled || running.contains(&package.id) {
                     continue;
                 }
-                if last_attempt.get(&id).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(15)) {
+                if !should_retry_unstarted(errors.get(&package.id).map(String::as_str)) {
                     continue;
                 }
-                last_attempt.insert(id.clone(), now);
-                sync_plugins(&state, std::slice::from_ref(&id)).await;
+                if state
+                    .packages
+                    .manifest(&package.id)
+                    .await
+                    .ok()
+                    .is_some_and(|manifest| manifest.entry.is_some())
+                {
+                    unstarted.push(package.id.clone());
+                }
+            }
+            let now = Instant::now();
+            let due_unstarted: Vec<String> = unstarted
+                .into_iter()
+                .filter(|id| {
+                    last_unstarted_attempt
+                        .get(id)
+                        .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(60))
+                })
+                .collect();
+            if !due_unstarted.is_empty() {
+                let running_now = state.plugins.running().await;
+                let ids: Vec<String> = due_unstarted
+                    .into_iter()
+                    .filter(|id| !running_now.contains(id))
+                    .collect();
+                if !ids.is_empty() {
+                    sync_plugins(&state, &ids).await;
+                    let finished = Instant::now();
+                    for id in ids {
+                        last_unstarted_attempt.insert(id, finished);
+                    }
+                }
             }
         }
-    });
-    Ok(state)
+    })
 }
 
 /// Install plugins shipped inside a desktop/CLI bundle into the user's package store on first run.
@@ -572,6 +631,7 @@ where
         {
             let _guard = initial_state.plugin_sync.lock().await;
             seed_bundled_plugins(&initial_state).await;
+            let _ = initial_state.packages.poll_changes().await;
             sync_plugins_inner(&initial_state, &[]).await;
         }
         // Mark ready even when individual plugins failed (their errors are in plugin_errors), and
@@ -588,6 +648,7 @@ where
         let mut reported = None;
         loop {
             interval.tick().await;
+            wait_initial_ready(&watcher).await;
             let changes = match watcher.packages.poll_changes().await {
                 Ok(changes) => {
                     reported = None;
@@ -635,6 +696,9 @@ where
     initial_sync.abort();
     watch_task.abort();
     signal_task.abort();
+    if let Some(task) = state.watchdog_task.lock().await.take() {
+        task.abort();
+    }
 
     if early.is_none() {
         // Never gate teardown on SSE streams ending: bound HTTP drain to 3s while stopping plugins
@@ -1520,7 +1584,18 @@ async fn list_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
 
 async fn retry_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
     wait_initial_ready(&state).await;
-    sync_plugins(&state, &[]).await;
+    let mut ids = Vec::new();
+    for installed in state.packages.list().await {
+        if !installed.enabled {
+            continue;
+        }
+        if let Ok(manifest) = state.packages.manifest(&installed.id).await
+            && manifest.entry.is_some()
+        {
+            ids.push(installed.id);
+        }
+    }
+    sync_plugins(&state, &ids).await;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
     });
@@ -2159,5 +2234,21 @@ mod history_replay_tests {
             assert_eq!(prev_int, 0, "SIGINT was not reset to SIG_DFL");
             assert_eq!(prev_term, 0, "SIGTERM was not reset to SIG_DFL");
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn missing_python_errors_are_excluded_from_unstarted_backfill() {
+        let missing_python =
+            "插件启动失败: 未检测到可用的 Python 运行环境（需要 Python >= 3.9，推荐 3.11+），插件无法启动。请前往 https://www.python.org/downloads/ 安装 Python";
+        assert!(!should_retry_unstarted(Some(missing_python)));
+        assert!(!should_retry_unstarted(Some("Python >= 3.9 is required")));
+        assert!(should_retry_unstarted(Some("describe timed out after 30s")));
+        assert!(should_retry_unstarted(Some("Python >= 3.8 found")));
+        assert!(should_retry_unstarted(None));
     }
 }
