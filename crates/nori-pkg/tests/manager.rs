@@ -358,3 +358,138 @@ async fn a_local_package_brings_its_dependencies() {
     assert!(manager.get("broken").await.is_none());
     assert!(!root.join("links/broken").exists());
 }
+
+#[test]
+fn parse_spec_handles_backslashes_absolute_and_drive_paths() {
+    use nori_pkg::Spec;
+
+    let cwd = Path::new(if cfg!(windows) { r"C:\cwd" } else { "/cwd" });
+    for spec in [r".\plugins\hello", r"plugins\hello", r"C:\work\hello", r"C:/work/hello", r"\\srv\share\hello"] {
+        assert!(
+            matches!(nori_pkg::parse_spec(spec, cwd).unwrap(), Spec::LocalDir(_)),
+            "expected LocalDir for {spec}"
+        );
+    }
+    match nori_pkg::parse_spec(r"C:\work\hello", cwd).unwrap() {
+        Spec::LocalDir(p) => assert_eq!(p, PathBuf::from(r"C:\work\hello")),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        nori_pkg::parse_spec(r"file:dist\hello-0.1.0.tar.gz", cwd).unwrap(),
+        Spec::LocalArchive(_)
+    ));
+    assert!(matches!(
+        nori_pkg::parse_spec(r"path:sub\hello", cwd).unwrap(),
+        Spec::LocalDir(_)
+    ));
+    assert!(matches!(
+        nori_pkg::parse_spec("hello@^1.0", cwd).unwrap(),
+        Spec::Registry { ref id, .. } if id == "hello"
+    ));
+}
+
+#[tokio::test]
+async fn first_local_tar_gz_install_and_reinstall_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let manager = PackageManager::open(&root).await.unwrap();
+    let (archive_path, sha) = archive(
+        dir.path(),
+        "id = \"hello\"\nname = \"Hello\"\nversion = \"0.1.0\"\n",
+        &[("ui/index.js", "export default 1;")],
+    );
+    let spec = format!("file:{}", archive_path.display());
+    let report = manager.install(std::slice::from_ref(&spec), dir.path()).await.unwrap();
+    assert_eq!(report.installed.len(), 1);
+    assert_eq!(report.installed[0].sha256.as_deref(), Some(sha.as_str()));
+    assert_eq!(report.installed[0].version, "0.1.0");
+    let pkg_dir = manager.package_dir("hello").await.unwrap();
+    assert!(pkg_dir.join("ui/index.js").is_file());
+    assert!(manager.verify().await.is_empty());
+
+    // Reinstalling over the existing version replaces it cleanly without leftover staging dirs.
+    let report2 = manager.install(std::slice::from_ref(&spec), dir.path()).await.unwrap();
+    assert_eq!(report2.installed.len(), 1);
+    let entries: Vec<String> = std::fs::read_dir(root.join("packages/hello"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, ["0.1.0"]);
+    assert!(!root.join("packages/.unpack").exists());
+    manager.remove("hello").await.unwrap();
+}
+
+#[tokio::test]
+async fn readonly_archive_modes_are_cleared_and_package_removable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let manager = PackageManager::open(&root).await.unwrap();
+
+    let mut builder = tar::Builder::new(Vec::new());
+    let body = b"id = \"ro\"\nname = \"RO\"\nversion = \"1.0.0\"\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o444);
+    header.set_size(body.len() as u64);
+    header.set_cksum();
+    builder.append_data(&mut header, "ro/plugin.toml", &body[..]).unwrap();
+    let script = b"#!/bin/sh\n";
+    let mut run = tar::Header::new_gnu();
+    run.set_mode(0o555);
+    run.set_size(script.len() as u64);
+    run.set_cksum();
+    builder.append_data(&mut run, "ro/run.sh", &script[..]).unwrap();
+    let tar = builder.into_inner().unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar).unwrap();
+    let path = dir.path().join("ro-1.0.0.tar.gz");
+    std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+
+    manager
+        .install(&[format!("file:{}", path.display())], dir.path())
+        .await
+        .unwrap();
+    let pkg_dir = manager.package_dir("ro").await.unwrap();
+    assert!(!std::fs::metadata(pkg_dir.join("plugin.toml")).unwrap().permissions().readonly());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(pkg_dir.join("run.sh")).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "exec bit stripped: {mode:o}");
+        assert_ne!(mode & 0o200, 0, "still readonly: {mode:o}");
+    }
+    // Reinstall over readonly files and remove the package afterwards.
+    manager
+        .install(&[format!("file:{}", path.display())], dir.path())
+        .await
+        .unwrap();
+    manager.remove("ro").await.unwrap();
+    assert!(manager.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn linked_package_reads_source_dir_directly_and_ignores_excluded_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let manager = PackageManager::open(&root).await.unwrap();
+    let source = dir.path().join("linked-src");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("plugin.toml"),
+        "id = \"lk\"\nname = \"Lk\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    manager.link(&source).await.unwrap();
+    assert_eq!(manager.package_dir("lk").await.unwrap(), source.canonicalize().unwrap());
+    assert_eq!(manager.poll_changes().await.unwrap().len(), 1);
+    assert!(manager.poll_changes().await.unwrap().is_empty());
+
+    // Files inside excluded directories must not change the fingerprint.
+    std::fs::create_dir_all(source.join("node_modules/junk")).unwrap();
+    std::fs::write(source.join("node_modules/junk/x.js"), "1").unwrap();
+    std::fs::create_dir_all(source.join("target")).unwrap();
+    std::fs::write(source.join("target/out"), "1").unwrap();
+    assert!(manager.poll_changes().await.unwrap().is_empty());
+
+    manager.remove("lk").await.unwrap();
+    assert!(source.join("plugin.toml").is_file());
+}

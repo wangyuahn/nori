@@ -111,12 +111,50 @@ pub fn resolve_url(index_url: &str, reference: &str) -> String {
     }
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn local_path_from_url(url: &str) -> std::path::PathBuf {
+    let Some(rest) = url.strip_prefix("file://") else {
+        return url.into();
+    };
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8_lossy(&decoded).into_owned();
+    // `file:///C:/...` decodes to `/C:/...`; drop the URL's leading slash before a drive letter.
+    let b = decoded.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        (&decoded[1..]).into()
+    } else {
+        decoded.into()
+    }
+}
+
 /// A local directory stands for the `index.json` inside it.
 pub fn index_location(url: &str) -> String {
-    if url.contains("://") {
+    if url.starts_with("http://") || url.starts_with("https://") {
         return url.to_owned();
     }
-    let path = Path::new(url.strip_prefix("file://").unwrap_or(url));
+    let path = local_path_from_url(url);
     if path.is_dir() {
         path.join("index.json").to_string_lossy().into_owned()
     } else {
@@ -140,12 +178,11 @@ pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
             .map_err(|error| PkgError::Registry(format!("{url}: {error}")))?;
         return Ok(bytes.to_vec());
     }
-    let path = url.strip_prefix("file://").unwrap_or(url);
-    let path = Path::new(path);
+    let path = local_path_from_url(url);
     let path = if path.is_dir() {
         path.join("index.json")
     } else {
-        path.to_path_buf()
+        path
     };
     tokio::fs::read(&path).await.map_err(|error| PkgError::Io {
         path,
@@ -196,6 +233,22 @@ mod tests {
         assert_eq!(
             resolve_url("/srv/pkgs/index.json", "/tmp/a.tgz"),
             "/tmp/a.tgz"
+        );
+    }
+
+    #[test]
+    fn file_urls_decode_percent_and_windows_drive() {
+        assert_eq!(
+            local_path_from_url("file:///C:/work/a%20b.json"),
+            std::path::PathBuf::from("C:/work/a b.json")
+        );
+        assert_eq!(
+            local_path_from_url("file:///tmp/%E4%BD%A0.json"),
+            std::path::PathBuf::from("/tmp/你.json")
+        );
+        assert_eq!(
+            local_path_from_url("/plain/100%zz.json"),
+            std::path::PathBuf::from("/plain/100%zz.json")
         );
     }
 }

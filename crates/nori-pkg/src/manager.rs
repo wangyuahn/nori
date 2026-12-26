@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     Index, IndexVersion, Manifest, PkgError, Registry, Result,
-    archive::{extract_tar_gz, sha256_hex},
+    archive::{clear_readonly_tree, extract_tar_gz, sha256_hex},
     index::{fetch_bytes, index_location, resolve_url},
     manifest::valid_id,
     resolve::{Resolution, resolve},
@@ -120,7 +120,9 @@ struct Fingerprint {
     package: Installed,
 }
 
-enum Spec {
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum Spec {
     Registry { id: String, req: VersionReq },
     LocalDir(PathBuf),
     LocalArchive(PathBuf),
@@ -310,6 +312,7 @@ impl PackageManager {
         // What the local specs hold is read before anything is locked: whether they have dependencies
         // decides whether the registries are needed.
         let mut locals: Vec<(Local, Manifest)> = Vec::new();
+        let mut staging_cleanup = StagingCleanup::default();
         let mut needs_index = from_registry;
         for spec in &specs {
             match spec {
@@ -327,20 +330,11 @@ impl PackageManager {
                     let staging = self.root.join("packages").join(format!(
                         ".unpack-{}-{}",
                         std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|elapsed| elapsed.as_nanos())
-                            .unwrap_or_default()
+                        unique_nanos()
                     ));
-                    remove_dir(&staging).await?;
                     let sha = extract_tar_gz(&bytes, &staging)?;
-                    let manifest = match Manifest::read(&staging).await {
-                        Ok(manifest) => manifest,
-                        Err(error) => {
-                            remove_dir(&staging).await?;
-                            return Err(error);
-                        }
-                    };
+                    staging_cleanup.0.push(staging.clone());
+                    let manifest = Manifest::read(&staging).await?;
                     needs_index |= !manifest.dependencies.is_empty();
                     locals.push((
                         Local::Archive {
@@ -369,10 +363,25 @@ impl PackageManager {
         for (local, manifest) in locals {
             let version = manifest.version()?;
             let dest = self.store_dir(&manifest.id, &version);
-            remove_dir(&dest).await?;
+            if let Some(parent) = dest.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|error| PkgError::Io {
+                        path: parent.to_path_buf(),
+                        error: error.to_string(),
+                    })?;
+            }
             let (source, sha) = match local {
                 Local::Dir(dir) => {
-                    copy_dir(&dir, &dest).await?;
+                    let staging = staging_sibling(&dest, "install");
+                    if let Err(error) = copy_dir(&dir, &staging).await {
+                        let _ = remove_dir(&staging).await;
+                        return Err(error);
+                    }
+                    if let Err(error) = replace_dir(&staging, &dest).await {
+                        let _ = remove_dir(&staging).await;
+                        return Err(error);
+                    }
                     (
                         Source::Local {
                             path: absolute(&dir),
@@ -381,12 +390,7 @@ impl PackageManager {
                     )
                 }
                 Local::Archive { file, staging, sha } => {
-                    tokio::fs::rename(&staging, &dest)
-                        .await
-                        .map_err(|error| PkgError::Io {
-                            path: dest.clone(),
-                            error: error.to_string(),
-                        })?;
+                    replace_dir(&staging, &dest).await?;
                     (
                         Source::Local {
                             path: absolute(&file),
@@ -486,8 +490,11 @@ impl PackageManager {
             candidate.explicit.insert(package.id.clone(), "*".into());
             self.resolution(&candidate, &state.indexes)?;
         }
+        // `dir_of` reads a linked package straight from `path`, so a disk symlink under `links/` is
+        // only a best-effort convenience for static serving (creating symlinks on Windows may lack
+        // privileges). Stale links from older versions are still cleaned up properly.
         let link = self.root.join("links").join(&manifest.id);
-        let _ = tokio::fs::remove_file(&link).await;
+        remove_link_entry(&link).await?;
         if let Some(parent) = link.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -498,13 +505,11 @@ impl PackageManager {
         }
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(&path, &link);
-        // Creating a link on Windows needs the privilege to do so (Developer Mode or an elevated shell).
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_dir(&path, &link);
-        made.map_err(|error| PkgError::Io {
-            path: link.clone(),
-            error: error.to_string(),
-        })?;
+        if let Err(error) = made {
+            let _ = error;
+        }
         self.replace_installed(&mut lock, package.clone(), &mut report)
             .await?;
         lock.explicit.insert(manifest.id, "*".into());
@@ -600,43 +605,75 @@ impl PackageManager {
     /// What changed since the last call: packages installed, removed, enabled, disabled or edited,
     /// by this process or by another one (the `nori pkg` command, an editor).
     pub async fn poll_changes(&self) -> Result<Vec<Change>> {
+        let packages: Vec<Installed> = {
+            let mut state = self.state.lock().await;
+            let _ = reload_lock(&self.root, &mut state).await?;
+            state.lock.packages.values().cloned().collect()
+        };
+        let dirs: Vec<(Installed, PathBuf)> = packages
+            .into_iter()
+            .map(|package| {
+                let dir = self.dir_of(&package);
+                (package, dir)
+            })
+            .collect();
+        // Walk directories off the async runtime and without holding the state lock.
+        let walked = tokio::task::spawn_blocking(move || {
+            dirs.into_iter()
+                .map(|(package, dir)| {
+                    let hash = fingerprint(&dir, &package);
+                    (package, hash)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| PkgError::Io {
+            path: self.root.clone(),
+            error: format!("fingerprint task failed: {error}"),
+        })?;
+
         let mut state = self.state.lock().await;
-        let reloaded = reload_lock(&self.root, &mut state).await?;
-        let previous = state.fingerprints.clone();
+        let _ = reload_lock(&self.root, &mut state).await?;
         let mut changes = Vec::new();
-        let packages: Vec<Installed> = state.lock.packages.values().cloned().collect();
-        for package in packages {
+        for (package, hash) in walked {
+            // A traversal/stat failure leaves the previous fingerprint untouched and reports nothing.
+            let Ok(hash) = hash else { continue };
+            if state.lock.packages.get(&package.id) != Some(&package) {
+                continue;
+            }
             let id = package.id.clone();
-            let fingerprint = fingerprint(&self.dir_of(&package), &package).await?;
-            match previous.get(&id) {
+            match state.fingerprints.get(&id) {
                 None => changes.push(Change {
                     id: id.clone(),
                     kind: ChangeKind::Installed,
                 }),
-                Some(old) if old.hash == fingerprint => {}
+                Some(old) if old.hash == hash => {}
                 Some(old) => changes.push(Change {
                     id: id.clone(),
                     kind: classify(&old.package, &package),
                 }),
             }
             state.fingerprints.insert(
-                id.clone(),
+                id,
                 Fingerprint {
-                    hash: fingerprint,
+                    hash,
                     package,
                 },
             );
         }
-        for id in previous.keys() {
-            if !state.lock.packages.contains_key(id) {
-                changes.push(Change {
-                    id: id.clone(),
-                    kind: ChangeKind::Removed,
-                });
-                state.fingerprints.remove(id);
-            }
+        let removed: Vec<String> = state
+            .fingerprints
+            .keys()
+            .filter(|id| !state.lock.packages.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in removed {
+            changes.push(Change {
+                id: id.clone(),
+                kind: ChangeKind::Removed,
+            });
+            state.fingerprints.remove(&id);
         }
-        let _ = reloaded;
         Ok(changes)
     }
 
@@ -649,7 +686,7 @@ impl PackageManager {
 
     fn dir_of(&self, package: &Installed) -> PathBuf {
         match &package.source {
-            Source::Link { .. } => self.root.join("links").join(&package.id),
+            Source::Link { path } => clean_verbatim(path),
             _ => self.store_dir(
                 &package.id,
                 &Version::parse(&package.version).unwrap_or(Version::new(0, 0, 0)),
@@ -699,7 +736,6 @@ impl PackageManager {
                 )));
             }
             let dest = self.store_dir(&id, &version);
-            remove_dir(&dest).await?;
             extract_tar_gz(&bytes, &dest)?;
             let manifest = Manifest::read(&dest).await?;
             manifest.validate()?;
@@ -804,7 +840,7 @@ impl PackageManager {
         };
         match &package.source {
             Source::Link { .. } => {
-                let _ = tokio::fs::remove_file(self.root.join("links").join(id)).await;
+                remove_link_entry(&self.root.join("links").join(id)).await?;
             }
             _ => {
                 let dir = self.store_dir(
@@ -823,25 +859,39 @@ impl PackageManager {
     }
 
     async fn fingerprints(&self) -> Result<BTreeMap<String, Fingerprint>> {
-        let packages: Vec<Installed> = self
+        let dirs: Vec<(Installed, PathBuf)> = self
             .state
             .lock()
             .await
             .lock
             .packages
             .values()
-            .cloned()
+            .map(|package| (package.clone(), self.dir_of(package)))
             .collect();
+        let walked = tokio::task::spawn_blocking(move || {
+            dirs.into_iter()
+                .map(|(package, dir)| {
+                    let hash = fingerprint(&dir, &package);
+                    (package, hash)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| PkgError::Io {
+            path: self.root.clone(),
+            error: format!("fingerprint task failed: {error}"),
+        })?;
         let mut fingerprints = BTreeMap::new();
-        for package in packages {
-            let fingerprint = fingerprint(&self.dir_of(&package), &package).await?;
-            fingerprints.insert(
-                package.id.clone(),
-                Fingerprint {
-                    hash: fingerprint,
-                    package,
-                },
-            );
+        for (package, hash) in walked {
+            if let Ok(hash) = hash {
+                fingerprints.insert(
+                    package.id.clone(),
+                    Fingerprint {
+                        hash,
+                        package,
+                    },
+                );
+            }
         }
         Ok(fingerprints)
     }
@@ -903,25 +953,52 @@ fn classify(old: &Installed, new: &Installed) -> ChangeKind {
     ChangeKind::Changed
 }
 
-async fn fingerprint(dir: &Path, package: &Installed) -> Result<String> {
-    let mut entries = Vec::new();
-    for entry in walkdir::WalkDir::new(dir)
+const EXCLUDED_FINGERPRINT_DIRS: [&str; 4] = [".git", "node_modules", "__pycache__", "target"];
+
+fn fingerprint(dir: &Path, package: &Installed) -> Result<String> {
+    let walk = walkdir::WalkDir::new(dir)
         .follow_links(true)
         .into_iter()
-        .filter_map(std::result::Result::ok)
-        .take(20_000)
-    {
-        let metadata = entry.metadata().ok();
+        .filter_entry(|entry| {
+            !(entry.depth() > 0
+                && entry.file_type().is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| EXCLUDED_FINGERPRINT_DIRS.contains(&name)))
+        });
+    let mut entries = Vec::new();
+    for entry in walk.take(20_000) {
+        let entry = entry.map_err(|error| PkgError::Io {
+            path: error
+                .path()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.to_path_buf()),
+            error: error.to_string(),
+        })?;
+        let metadata = entry.metadata().map_err(|error| PkgError::Io {
+            path: entry.path().to_path_buf(),
+            error: error.to_string(),
+        })?;
+        if metadata.is_dir() {
+            // Directory mtime changes when entries inside it are added or removed (including
+            // excluded directories such as node_modules); hash only its presence.
+            entries.push(format!("{}:dir", entry.path().display()));
+            continue;
+        }
         let modified = metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .modified()
+            .map_err(|error| PkgError::Io {
+                path: entry.path().to_path_buf(),
+                error: error.to_string(),
+            })?
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_nanos())
             .unwrap_or(0);
         entries.push(format!(
             "{}:{}:{modified}",
             entry.path().display(),
-            metadata.map(|metadata| metadata.len()).unwrap_or(0)
+            metadata.len()
         ));
     }
     entries.sort();
@@ -935,15 +1012,38 @@ async fn fingerprint(dir: &Path, package: &Installed) -> Result<String> {
     ))
 }
 
-fn parse_spec(spec: &str, cwd: &Path) -> Result<Spec> {
+fn has_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn resolve_local_path(cwd: &Path, path: &str) -> PathBuf {
+    if Path::new(path).is_absolute() || has_drive_prefix(path) || path.starts_with(r"\\") {
+        PathBuf::from(path)
+    } else {
+        cwd.join(path)
+    }
+}
+
+#[doc(hidden)]
+pub fn parse_spec(spec: &str, cwd: &Path) -> Result<Spec> {
     if let Some(path) = spec.strip_prefix("path:") {
-        return Ok(Spec::LocalDir(cwd.join(path)));
+        return Ok(Spec::LocalDir(resolve_local_path(cwd, path)));
     }
     if let Some(path) = spec.strip_prefix("file:") {
-        return Ok(Spec::LocalArchive(cwd.join(path)));
+        return Ok(Spec::LocalArchive(resolve_local_path(cwd, path)));
     }
-    if spec.contains('/') || spec.starts_with('.') {
-        return Ok(Spec::LocalDir(cwd.join(spec)));
+    if spec.starts_with('/')
+        || spec.starts_with('\\')
+        || spec.starts_with('.')
+        || spec.contains('/')
+        || spec.contains('\\')
+        || has_drive_prefix(spec)
+    {
+        return Ok(Spec::LocalDir(resolve_local_path(cwd, spec)));
     }
     let (id, req) = spec.split_once('@').unwrap_or((spec, "*"));
     if !valid_id(id) {
@@ -961,8 +1061,21 @@ fn index_cache_path(root: &Path, name: &str) -> PathBuf {
     root.join("index").join(format!("{name}.json"))
 }
 
+/// Strip a Windows verbatim (`\\?\`) prefix from a canonicalized path.
+pub(crate) fn clean_verbatim(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn absolute(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    clean_verbatim(&canonical)
 }
 
 async fn reload_lock(root: &Path, state: &mut State) -> Result<bool> {
@@ -1008,28 +1121,61 @@ async fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option
     }
 }
 
+fn unique_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default()
+}
+
+fn io_err(path: &Path, error: impl std::fmt::Display) -> PkgError {
+    PkgError::Io {
+        path: path.to_path_buf(),
+        error: error.to_string(),
+    }
+}
+
+async fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // Windows: ACCESS_DENIED (5), SHARING_VIOLATION (32), LOCK_VIOLATION (33), ALREADY_EXISTS (183).
+                let retryable = matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183));
+                if !retryable || std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+    }
+}
+
 async fn write_bytes(path: &Path, raw: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|error| PkgError::Io {
-                path: parent.to_path_buf(),
-                error: error.to_string(),
-            })?;
+            .map_err(|error| io_err(parent, error))?;
     }
-    let temp = path.with_extension("tmp");
-    tokio::fs::write(&temp, raw)
-        .await
-        .map_err(|error| PkgError::Io {
-            path: temp.clone(),
-            error: error.to_string(),
-        })?;
-    tokio::fs::rename(&temp, path)
-        .await
-        .map_err(|error| PkgError::Io {
-            path: path.to_path_buf(),
-            error: error.to_string(),
-        })
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let temp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        unique_nanos()
+    ));
+    if let Err(error) = tokio::fs::write(&temp, raw).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(io_err(&temp, error));
+    }
+    if let Err(error) = rename_retry(&temp, path).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(io_err(path, error));
+    }
+    Ok(())
 }
 
 async fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -1040,46 +1186,133 @@ async fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
 async fn remove_dir(path: &Path) -> Result<()> {
     match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    // Read-only files left over from older archives can make the first removal fail on Windows.
+    let target = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || clear_readonly_tree(&target)).await;
+    match tokio::fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(PkgError::Io {
-            path: path.to_path_buf(),
-            error: error.to_string(),
-        }),
+        Err(error) => Err(io_err(path, error)),
+    }
+}
+
+async fn remove_link_entry(path: &Path) -> Result<()> {
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_err(path, error)),
+    };
+    let result = if meta.is_dir() && !meta.file_type().is_symlink() {
+        tokio::fs::remove_dir(path).await
+    } else {
+        match tokio::fs::remove_file(path).await {
+            Err(first) if first.kind() != std::io::ErrorKind::NotFound => {
+                // Windows directory symlinks are removed with remove_dir rather than remove_file.
+                match tokio::fs::remove_dir(path).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(_) => Err(first),
+                    ok => ok,
+                }
+            }
+            other => other,
+        }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_err(path, error)),
+    }
+}
+
+#[derive(Default)]
+struct StagingCleanup(Vec<PathBuf>);
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn staging_sibling(dest: &Path, tag: &str) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pkg".into());
+    dest.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(
+            ".{name}.{tag}-{}-{}",
+            std::process::id(),
+            unique_nanos()
+        ))
+}
+
+/// Swap a fully built `from` directory into `dest`, keeping the previous `dest` on failure.
+async fn replace_dir(from: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| io_err(parent, error))?;
+    }
+    if tokio::fs::symlink_metadata(dest).await.is_ok() {
+        let backup = staging_sibling(dest, "backup");
+        tokio::fs::rename(dest, &backup)
+            .await
+            .map_err(|error| io_err(dest, error))?;
+        if let Err(error) = tokio::fs::rename(from, dest).await {
+            let _ = tokio::fs::rename(&backup, dest).await;
+            return Err(io_err(dest, error));
+        }
+        let _ = remove_dir(&backup).await;
+        Ok(())
+    } else {
+        tokio::fs::rename(from, dest)
+            .await
+            .map_err(|error| io_err(dest, error))
     }
 }
 
 async fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     tokio::fs::create_dir_all(to)
         .await
-        .map_err(|error| PkgError::Io {
-            path: to.to_path_buf(),
-            error: error.to_string(),
-        })?;
+        .map_err(|error| io_err(to, error))?;
     let mut entries = tokio::fs::read_dir(from)
         .await
-        .map_err(|error| PkgError::Io {
-            path: from.to_path_buf(),
-            error: error.to_string(),
-        })?;
-    while let Some(entry) = entries.next_entry().await.map_err(|error| PkgError::Io {
-        path: from.to_path_buf(),
-        error: error.to_string(),
-    })? {
+        .map_err(|error| io_err(from, error))?;
+    while let Some(entry) = entries.next_entry().await.map_err(|error| io_err(from, error))? {
         let target = to.join(entry.file_name());
-        let kind = entry.file_type().await.map_err(|error| PkgError::Io {
-            path: entry.path(),
-            error: error.to_string(),
-        })?;
-        if kind.is_dir() {
+        let kind = entry.file_type().await.map_err(|error| io_err(&entry.path(), error))?;
+        if kind.is_symlink() {
+            return Err(PkgError::Io {
+                path: entry.path(),
+                error: "refusing to copy a symbolic link".into(),
+            });
+        } else if kind.is_dir() {
             Box::pin(copy_dir(&entry.path(), &target)).await?;
         } else if kind.is_file() {
             tokio::fs::copy(entry.path(), &target)
                 .await
-                .map_err(|error| PkgError::Io {
-                    path: target,
-                    error: error.to_string(),
-                })?;
+                .map_err(|error| io_err(&target, error))?;
+            let mut perm = tokio::fs::metadata(&target)
+                .await
+                .map_err(|error| io_err(&target, error))?
+                .permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perm.set_mode(perm.mode() | 0o200);
+            }
+            #[cfg(windows)]
+            perm.set_readonly(false);
+            tokio::fs::set_permissions(&target, perm)
+                .await
+                .map_err(|error| io_err(&target, error))?;
         }
     }
     Ok(())

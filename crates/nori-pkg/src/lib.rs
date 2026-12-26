@@ -13,6 +13,8 @@ pub use manager::{
     AvailableVersion, Change, ChangeKind, InstallReport, Installed, PackageInfo, PackageManager,
     SearchHit, Source,
 };
+#[doc(hidden)]
+pub use manager::{Spec, parse_spec};
 pub use manifest::{Entry, Manifest, UiEntry, valid_id};
 pub use resolve::{Resolution, ResolveError, resolve};
 
