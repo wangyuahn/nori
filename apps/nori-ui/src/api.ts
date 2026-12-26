@@ -282,6 +282,10 @@ export class BridgeClient implements AgentApi, PackageApi {
     return this.#call('/api/plugins');
   }
 
+  retryPlugins(): Promise<PluginInfo[]> {
+    return this.#call('/api/plugins/retry', { method: 'POST', body: '{}' });
+  }
+
   async setEnabled(pluginId: string, enabled: boolean): Promise<void> {
     await this.#call(`/api/plugins/${pluginId}/enable`, { method: 'POST', body: JSON.stringify({ enabled }) });
   }

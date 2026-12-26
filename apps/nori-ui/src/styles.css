@@ -80,6 +80,17 @@ button svg, .lucide { flex-shrink: 0; }
 .banner.error { background: color-mix(in srgb, var(--danger) 9%, var(--raised)); color: var(--danger); }
 .banner span { flex: 1; max-height: 16vh; overflow-y: auto; }
 .global-banner { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow); z-index: 10; max-width: 92%; }
+.python-runtime-banner { flex: none; align-items: flex-start; gap: 10px; margin: 10px 16px 0; padding: 10px 14px; border: 1px solid var(--border); }
+.python-runtime-banner.error { border-color: color-mix(in srgb, var(--danger) 24%, transparent); }
+.settings-content .python-runtime-banner { margin: 0; }
+.python-banner-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; line-height: 1.5; }
+.python-banner-title { color: var(--text); font-weight: 500; }
+.python-banner-title a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; margin-left: 8px; white-space: nowrap; }
+.python-banner-affected { font-size: 12px; color: var(--text-muted); }
+.python-banner-feedback { font-size: 12px; color: var(--text-secondary); }
+.python-banner-feedback.ok { color: var(--accent); }
+.python-banner-feedback.error { color: var(--danger); }
+.python-banner-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .spin { color: var(--accent); animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
