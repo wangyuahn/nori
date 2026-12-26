@@ -73,7 +73,7 @@ Nori 不把对话上下文藏在内存对象或数据库黑盒里。发给模型
 
 - **薄核心**（`nori-core`）：一个回合循环、上面说的上下文文件机制、七个基础工具（`docs/tools.md`）、OpenAI 兼容模型客户端。会话的工具默认在启动目录（`--workspace`）下运行。
 - **上下文用量透明**：底层会话提供 `context_usage` 事件、journal 记录和 `GET /api/sessions/{id}/context/usage`（`host.agent.readContextUsage`），按系统提示词、工具定义、用户消息、系统提醒、模型回复、工具结果六类给出约等于（四舍五入到 k）的 token 占用；输入框的 `上下文 X%` 按钮点开明细面板，可压缩上下文或查看上下文文件详情，Manager 和 Task 完全一致。
-- **工程结构与运行形态**：`nori-bridge` 提供本地 HTTP/SSE 接口；`nori-ui` 是 Web 界面（会话即右侧可搜索的活动，刷新页面保留当前会话，新建活动可选项目目录）；`nori-desktop` 是 Electron 桌面版（自带 Chromium 内核，不依赖系统浏览器或 WebKitGTK），内嵌编译好的 `nori` 后端随包分发，窗口无边框自绘控制按钮，与 `nori serve` 共用 `~/.nori` 数据目录。另有 CLI `nori serve` 与 `nori pkg`。
+- **工程结构与运行形态**：`nori-bridge` 提供本地 HTTP/SSE 接口；`nori-ui` 是 Web 界面（会话即右侧可搜索的活动，刷新页面保留当前会话，新建活动可选项目目录）；`nori-desktop` 是 Electron 桌面版（自带 Chromium 内核，不依赖系统浏览器或 WebKitGTK），内嵌编译好的 `nori` 后端随包分发，Windows/Linux 无边框自绘控制按钮、macOS 使用 hiddenInset 原生红绿灯标题栏，与 `nori serve` 共用 `~/.nori` 数据目录。另有 CLI `nori serve` 与 `nori pkg`。
 
 | 目录 | 作用 |
 | --- | --- |
@@ -105,7 +105,7 @@ NORI_MODEL=... \
 ./target/debug/nori serve --static apps/nori-ui/dist
 ```
 
-打开 http://127.0.0.1:8787 。数据默认放在 `~/.nori`（`NORI_HOME` 可改）。除纯前端的 Markdown 插件外，Python 进程插件需要系统有 Python 3.11+。
+打开 http://127.0.0.1:8787 。数据默认放在 `~/.nori`（`NORI_HOME` 可改）。除纯前端的 Markdown 插件外，Python 进程插件需要系统有 Python（>= 3.9，推荐 3.11+），会自动避开 Windows 应用商店的 Python 占位桩程序，也可以用环境变量 `NORI_PYTHON` 指定 Python 解释器路径。
 
 启用 `providers` 后可以不设 `NORI_API_BASE` / `NORI_API_KEY` / `NORI_MODEL` 环境变量，直接在「设置 → 模型服务商」里添加服务商并拉取模型，再到「默认模型」分别为 Task 和 Manager 选模型。详见 [插件配置与全局 API](docs/runtime.md)。
 
@@ -132,9 +132,13 @@ nori pkg install hello-ui
 | --- | --- |
 | Linux | AppImage、deb、rpm（x86_64、aarch64） |
 | macOS | dmg（Apple Silicon、Intel） |
-| Windows | NSIS 安装包 exe、MSI（x86_64、ARM64） |
+| Windows | NSIS 安装包 exe（x86_64、ARM64）；MSI 仅 x86_64 |
 
-安装包未签名：macOS 首次打开需右键「打开」，Windows 会有 SmartScreen 提示。Python 插件仍需系统 Python 3.11+。桌面窗口没有工作目录，工具默认在用户主目录运行，可用 `NORI_WORKSPACE` 指定。
+macOS 包为 ad-hoc 签名（重签修复包内封条）且未经 Apple 公证，首次打开**不要再用右键「打开」**（macOS 15 起已移除该绕过方式），两种做法任选其一：
+1. 先正常双击打开一次被拦截后，进入「系统设置 → 隐私与安全性」，在安全性提示处点「仍要打开」（Open Anyway）并确认；
+2. 或在终端执行 `xattr -cr /Applications/Nori.app` 清除隔离属性后再打开。
+
+macOS 安装包按芯片区分：Apple Silicon（M 系列）选 `-arm64.dmg`（如 `Nori-0.3.0-pre.7-arm64.dmg`），Intel 芯片选 `-x64.dmg`。Windows x86_64 下载 `...-x64.exe`（另有 `.msi` 可选），ARM64 设备下载 `-arm64.exe`（仅 NSIS 安装包）；Windows 安装包未签名，SmartScreen 蓝色拦截页点「更多信息」→「仍要运行」即可。Python 插件需系统 Python >= 3.9（推荐 3.11+），会自动跳过 Windows 商店 Python 桩，可用 `NORI_PYTHON` 指定解释器。桌面窗口没有工作目录，工具默认在用户主目录运行，可用 `NORI_WORKSPACE` 指定。
 
 本地构建桌面版（不需要系统 WebKitGTK 开发库，只需要 Rust 工具链和 Node.js）：
 

@@ -44,6 +44,28 @@ jobs:
           PY
           done
 
+  cross-platform:
+    name: ${{ matrix.os }} check and clippy
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check nori-cli
+        run: cargo check -p nori-cli --all-targets --locked
+
+      - name: Lint nori-cli
+        run: cargo clippy -p nori-cli --all-targets --locked -- -D warnings
+
   ui:
     name: interface and markdown plugin
     runs-on: ubuntu-latest
