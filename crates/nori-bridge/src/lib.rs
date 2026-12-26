@@ -78,6 +78,7 @@ pub struct Inner {
     profile_lock: Mutex<()>,
     plugin_sync: Mutex<()>,
     bound_port: AtomicU16,
+    initial_ready: tokio::sync::watch::Sender<bool>,
     config: BridgeConfig,
     agent: Agent,
     plugins: PluginHost,
@@ -296,11 +297,13 @@ async fn build_state(config: BridgeConfig, sync_now: bool) -> Result<Shared, Bui
     let plugins = PluginHost::new(agent.plugins());
     let packages = PackageManager::open(&config.root).await?;
     let (plugin_events, _) = broadcast::channel(64);
+    let (initial_ready, _) = tokio::sync::watch::channel(false);
     let extensions = config.extensions.clone();
     let state: Shared = Arc::new(Inner {
         profile_lock: Mutex::new(()),
         plugin_sync: Mutex::new(()),
         bound_port: AtomicU16::new(port),
+        initial_ready,
         config,
         agent,
         plugins,
@@ -319,6 +322,7 @@ async fn build_state(config: BridgeConfig, sync_now: bool) -> Result<Shared, Bui
         let _guard = state.plugin_sync.lock().await;
         seed_bundled_plugins(&state).await;
         sync_plugins_inner(&state, &[]).await;
+        state.initial_ready.send_replace(true);
     }
     // Watchdog: revive enabled process plugins that crashed or whose pipes broke, instead of leaving
     // stale handles that fail every later call with broken-pipe errors.
@@ -508,14 +512,23 @@ extern "C" fn handle_shutdown_signal(_: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+fn restore_default_signals() {
+    // SIG_DFL == 0: a second Ctrl+C / SIGTERM immediately terminates via the default disposition.
+    unsafe {
+        signal(2, 0);
+        signal(15, 0);
+    }
+}
+
 async fn shutdown_signal() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
-    unsafe extern "C" {
-        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-    }
     unsafe {
-        signal(2, handle_shutdown_signal); // SIGINT (also Ctrl+C on Windows)
-        signal(15, handle_shutdown_signal); // SIGTERM
+        signal(2, handle_shutdown_signal as *const () as usize); // SIGINT (also Ctrl+C on Windows)
+        signal(15, handle_shutdown_signal as *const () as usize); // SIGTERM
     }
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     loop {
@@ -524,10 +537,27 @@ async fn shutdown_signal() {
             break;
         }
     }
+    restore_default_signals();
 }
 
 /// Serve until the process is asked to stop (SIGINT/SIGTERM), then stop all running plugins.
 pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_until(config, shutdown_signal()).await
+}
+
+/// Like [`serve`], but resolves with `shutdown` instead of OS signals (used by tests and embedders).
+#[doc(hidden)]
+pub async fn serve_with_shutdown<F>(config: BridgeConfig, shutdown: F) -> Result<(), BuildError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    serve_until(config, shutdown).await
+}
+
+async fn serve_until<F>(config: BridgeConfig, shutdown: F) -> Result<(), BuildError>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     // Bind before plugin seeding/sync so a port conflict fails fast and /api/health comes up without
     // waiting for slow plugin processes.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await?;
@@ -538,9 +568,17 @@ pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error
 
     let initial_state = state.clone();
     let initial_sync = tokio::spawn(async move {
-        let _guard = initial_state.plugin_sync.lock().await;
-        seed_bundled_plugins(&initial_state).await;
-        sync_plugins_inner(&initial_state, &[]).await;
+        {
+            let _guard = initial_state.plugin_sync.lock().await;
+            seed_bundled_plugins(&initial_state).await;
+            sync_plugins_inner(&initial_state, &[]).await;
+        }
+        // Mark ready even when individual plugins failed (their errors are in plugin_errors), and
+        // notify SSE subscribers so an already-open UI refreshes its plugin and model lists.
+        initial_state.initial_ready.send_replace(true);
+        let _ = initial_state
+            .plugin_events
+            .send(PluginEvent { changes: Vec::new() });
     });
 
     let watcher = state.clone();
@@ -577,19 +615,60 @@ pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error
         }
     });
 
+    let cancel = CancellationToken::new();
+    let signal_cancel = cancel.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown.await;
+        signal_cancel.cancel();
+    });
+    let drain_cancel = cancel.clone();
     let served = axum::serve(listener, router(state.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+        .with_graceful_shutdown(drain_cancel.cancelled_owned())
+        .into_future();
+    tokio::pin!(served);
+
+    let early = tokio::select! {
+        res = &mut served => Some(res),
+        _ = cancel.cancelled() => None,
+    };
     initial_sync.abort();
     watch_task.abort();
-    {
-        let _guard = state.plugin_sync.lock().await;
-        for id in state.plugins.running().await {
-            let _ = state.plugins.stop(&id).await;
-        }
+    signal_task.abort();
+
+    if early.is_none() {
+        // Never gate teardown on SSE streams ending: bound HTTP drain to 3s while stopping plugins
+        // concurrently. `plugin_sync` acquisition + stops are also capped so a stuck start can't
+        // keep `serve` from returning.
+        let stop_state = state.clone();
+        let stop_task = tokio::spawn(async move { stop_plugins(&stop_state).await });
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut served).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), stop_task).await;
+    } else {
+        let _ = tokio::time::timeout(Duration::from_secs(5), stop_plugins(&state)).await;
     }
-    served?;
+    if let Some(res) = early {
+        res?;
+    }
     Ok(())
+}
+
+async fn stop_plugins(state: &Shared) {
+    let _guard = state.plugin_sync.lock().await;
+    for id in state.plugins.running().await {
+        let _ = state.plugins.stop(&id).await;
+    }
+}
+
+async fn wait_initial_ready(state: &Inner) {
+    let mut rx = state.initial_ready.subscribe();
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 async fn health(State(state): State<Shared>) -> Json<Value> {
@@ -672,6 +751,7 @@ async fn session_model(
 }
 
 async fn settings(State(state): State<Shared>) -> Json<Value> {
+    wait_initial_ready(&state).await;
     let registry = state.agent.plugins();
     let registry = registry.read().await;
     Json(
@@ -1433,6 +1513,7 @@ async fn plugin_views(state: &Shared) -> Vec<PluginView> {
 }
 
 async fn list_plugins(State(state): State<Shared>) -> Json<Vec<PluginView>> {
+    wait_initial_ready(&state).await;
     Json(plugin_views(&state).await)
 }
 
@@ -2052,5 +2133,21 @@ mod history_replay_tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["settings.json"]);
+    }
+
+    #[test]
+    fn shutdown_restores_default_signal_dispositions() {
+        unsafe {
+            signal(2, handle_shutdown_signal as *const () as usize);
+            signal(15, handle_shutdown_signal as *const () as usize);
+            restore_default_signals();
+            // Reading the disposition back via signal() returns the previous handler (0 == SIG_DFL);
+            // no signal is ever sent to this test process.
+            let prev_int = signal(2, handle_shutdown_signal as *const () as usize);
+            let prev_term = signal(15, handle_shutdown_signal as *const () as usize);
+            restore_default_signals();
+            assert_eq!(prev_int, 0, "SIGINT was not reset to SIG_DFL");
+            assert_eq!(prev_term, 0, "SIGTERM was not reset to SIG_DFL");
+        }
     }
 }
