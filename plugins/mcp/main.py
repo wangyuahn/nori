@@ -77,34 +77,59 @@ def launch_command(config, env):
     if sys.platform == 'win32':
         resolved = shutil.which(command, path=env.get('PATH')) or command
         if resolved.lower().endswith(('.cmd', '.bat')):
-            comspec = env.get('COMSPEC') or os.environ.get('COMSPEC') or 'cmd.exe'
-            return comspec, ['/c', resolved] + args
-        return resolved, args
-    return command, args
+            # create_subprocess_shell passes the raw string to Popen(shell=True), which runs
+            # '<COMSPEC> /c "<cmdline>"'; cmd strips only the outer quote pair and list2cmdline
+            # never backslash-escapes the inner quotes.
+            return subprocess.list2cmdline([resolved] + args), True
+        return [resolved] + args, False
+    return [command] + args, False
 
 
-async def start_server(key, config, data_root, processes):
+async def reap_child(child):
+    try:
+        if child.returncode is None:
+            child.terminate()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(child.wait(), timeout=1.0)
+        return
+    except BaseException:
+        pass
+    if child.returncode is None:
+        try:
+            child.kill()
+        except Exception:
+            pass
+    try:
+        await asyncio.wait_for(child.wait(), timeout=1.0)
+    except BaseException:
+        pass
+
+
+async def start_server(key, config, data_root):
     env = {**os.environ, **(config.get('env') or {})}
     safe_key = re.sub('[^a-zA-Z0-9_.-]', '_', str(key)) or 'server'
     cwd = (data_root / 'mcp-cwd' / safe_key).resolve()
     cwd.mkdir(parents=True, exist_ok=True)
-    command, args = launch_command(config, env)
+    cmd, use_shell = launch_command(config, env)
     kwargs = dict(env=env, cwd=str(cwd), stdin=asyncio.subprocess.PIPE,
                   stdout=asyncio.subprocess.PIPE, limit=4_000_000)
     if sys.platform == 'win32':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-    child = await asyncio.create_subprocess_exec(command, *args, **kwargs)
-    processes.append(child)
-    server = Server(child)
+    child = None
     try:
+        if use_shell:
+            child = await asyncio.create_subprocess_shell(cmd, **kwargs)
+        else:
+            child = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+        server = Server(child)
         tools = await discover(server)
-    except Exception:
-        try:
-            child.terminate()
-        except Exception:
-            pass
+        return server, tools, child
+    except BaseException:
+        if child is not None:
+            await reap_child(child)
         raise
-    return server, tools
 
 
 async def main():
@@ -123,17 +148,37 @@ async def main():
     bindings = {}
     tools = []
     server_errors = {}
+    loop = asyncio.get_running_loop()
+    startup_deadline = loop.time() + 21.0
+
+    async def start_one(key, config):
+        budget = max(1.0, startup_deadline - loop.time())
+        try:
+            server, discovered, child = await asyncio.wait_for(start_server(key, config, data_root), timeout=budget)
+            return key, server, discovered, child, None
+        except Exception as exc:
+            message = f'startup timed out after {budget:.0f}s' if isinstance(exc, asyncio.TimeoutError) and not str(exc) else (str(exc) or type(exc).__name__)
+            return key, None, None, None, message
+
     try:
+        tasks = []
         for key, config in servers.items():
             if not isinstance(config, dict) or not config.get('command'):
                 server_errors[key] = 'invalid server config'
+                print(f'mcp: server {key} has invalid config', file=sys.stderr, flush=True)
                 continue
-            try:
-                server, discovered = await asyncio.wait_for(start_server(key, config, data_root, processes), timeout=24)
-            except Exception as exc:
-                server_errors[key] = str(exc) or type(exc).__name__
-                print(f'mcp: server {key} failed to start: {server_errors[key]}', file=sys.stderr, flush=True)
+            tasks.append(start_one(key, config))
+        results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+        for item in results:
+            if isinstance(item, BaseException):
+                print(f'mcp: unexpected startup error: {item}', file=sys.stderr, flush=True)
                 continue
+            key, server, discovered, child, error = item
+            if error is not None:
+                server_errors[key] = error
+                print(f'mcp: server {key} failed to start: {error}', file=sys.stderr, flush=True)
+                continue
+            processes.append(child)
             for tool in discovered:
                 if not isinstance(tool, dict) or not tool.get('name'):
                     continue
@@ -173,23 +218,9 @@ async def main():
                 sys.stdout.write(json.dumps(dict(reply, id=msg.get('id')), ensure_ascii=False) + '\n')
                 sys.stdout.flush()
     finally:
-        for child in processes:
-            if child.returncode is None:
-                try:
-                    child.terminate()
-                except Exception:
-                    pass
-        for child in processes:
-            if child.returncode is None:
-                try:
-                    await asyncio.wait_for(child.wait(), timeout=3)
-                except Exception:
-                    try:
-                        child.kill()
-                    except Exception:
-                        pass
+        if processes:
             try:
-                await asyncio.wait_for(child.wait(), timeout=3)
+                await asyncio.gather(*(reap_child(c) for c in processes), return_exceptions=True)
             except Exception:
                 pass
 

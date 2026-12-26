@@ -121,6 +121,17 @@ def load_state(sid, workspace=''):
             state.setdefault('next_seq', 0)
             if workspace and not state.get('workspace'):
                 state['workspace'] = workspace
+            open_turn = state.get('open')
+            if isinstance(open_turn, dict):
+                for field in ('files', 'pre_bash'):
+                    mapping = open_turn.get(field)
+                    if isinstance(mapping, dict):
+                        merged = {}
+                        for key, value in mapping.items():
+                            nk = norm_key(key)
+                            if nk not in merged:
+                                merged[nk] = value
+                        open_turn[field] = merged
             state_cache[sid] = state
             return state
         except Exception:
