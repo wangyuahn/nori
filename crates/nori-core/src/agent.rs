@@ -213,7 +213,7 @@ impl Agent {
             title: session.title.clone(),
             workspace: session.workspace.clone(),
         };
-        self.emit(&mut event, &mut ctx, &hooks).await?;
+        self.emit(&mut event, &mut ctx, &hooks, None).await?;
         // What a handler put into the new session's context is its first content.
         if ctx.has_insertions() {
             let mut context = ContextFile::open(self.contexts.clone(), session.id.clone()).await?;
@@ -246,7 +246,8 @@ impl Agent {
         if let Some(session) = session.as_mut()
             && session.status == SessionStatus::Running
             && !active
-            && let Ok(Some(_turn_lock)) = TurnFileLock::acquire(&self.contexts.session_dir(id))
+            && let Ok(Some(_turn_lock)) =
+                TurnFileLock::acquire(&self.contexts.session_dir(id)).await
         {
             session.status = SessionStatus::Failed;
             session.last_error = Some("The application stopped before this turn completed.".into());
@@ -335,7 +336,7 @@ impl Agent {
         let mut event = Event::SessionDeleted {
             session_id: id.clone(),
         };
-        self.emit(&mut event, &mut ctx, &hooks).await
+        self.emit(&mut event, &mut ctx, &hooks, None).await
     }
 
     /// Record that a session's turn failed outside the turn itself, so it is not left "running".
@@ -565,6 +566,7 @@ impl Agent {
         };
         let _turn_guard = lock.lock().await;
         let turn_file_lock = TurnFileLock::acquire(&self.contexts.session_dir(session_id))
+            .await
             .map_err(|error| CoreError::Storage(error.to_string()))?
             .ok_or_else(|| CoreError::Busy("session is being run in another process".into()))?;
         let mut session = self
@@ -616,7 +618,26 @@ impl Agent {
                 error: error.to_string(),
             },
         };
-        let _ = self.emit(&mut ended, &mut ctx, &hooks).await;
+        let ended_name = ended.name();
+        let closing = self.emit(&mut ended, &mut ctx, &hooks, None);
+        if tokio::time::timeout(std::time::Duration::from_millis(1500), closing)
+            .await
+            .is_err()
+        {
+            let _ = self
+                .contexts
+                .journal(
+                    &session.id,
+                    &crate::JournalEntry::new(
+                        "hook_failed",
+                        json!({
+                            "hook": ended_name,
+                            "error": "closing hooks timed out after 1500ms",
+                        }),
+                    ),
+                )
+                .await;
+        }
         self.flush_outside_turn(&mut ctx).await;
 
         let summary = match &result {
@@ -675,6 +696,7 @@ impl Agent {
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<TurnOutcome> {
         let mut context = ContextFile::open(self.contexts.clone(), session.id.clone()).await?;
+        let turn_result: CoreResult<TurnOutcome> = async {
         let hooks = self.all_hooks(session).await;
         let mut ctx = self.event_context(session, cancellation, events);
         let mut live_session = session.clone();
@@ -683,7 +705,8 @@ impl Agent {
             session_id: session.id.clone(),
             text,
         };
-        self.emit(&mut started, &mut ctx, &hooks).await?;
+        self.emit(&mut started, &mut ctx, &hooks, Some(cancellation))
+            .await?;
         let Event::TurnStarted { text, .. } = started else {
             return Err(CoreError::Plugin("the turn did not start".into()));
         };
@@ -732,7 +755,14 @@ impl Agent {
                 return finish_cancelled(&mut context, None).await;
             }
             if let Some(edit) = self
-                .adopt_edit(&mut context, "before the call", &hooks, &mut ctx, None)
+                .adopt_edit(
+                    &mut context,
+                    "before the call",
+                    &hooks,
+                    &mut ctx,
+                    None,
+                    cancellation,
+                )
                 .await?
             {
                 context.push(ContextItem::note_named(
@@ -778,7 +808,8 @@ impl Agent {
                     tools,
                 },
             };
-            self.emit(&mut before_model, &mut ctx, &hooks).await?;
+            self.emit(&mut before_model, &mut ctx, &hooks, Some(cancellation))
+                .await?;
             let Event::BeforeModel { request, .. } = before_model else {
                 return Err(CoreError::Plugin("the request was not prepared".into()));
             };
@@ -804,6 +835,9 @@ impl Agent {
             } = match step {
                 Ok(Some(reply)) => reply,
                 Ok(None) => continue,
+                Err(CoreError::Cancelled) => {
+                    return finish_cancelled(&mut context, None).await;
+                }
                 Err(error) => {
                     if context.edit_pending() && context.restore_last_good().await? {
                         let message = error.to_string();
@@ -838,7 +872,8 @@ impl Agent {
                 calls: calls.clone(),
                 usage,
             };
-            self.emit(&mut responded, &mut ctx, &hooks).await?;
+            self.emit(&mut responded, &mut ctx, &hooks, Some(cancellation))
+                .await?;
             let items_breakdown = breakdown_items_tokens(context.items());
             breakdown.user = items_breakdown.user;
             breakdown.reminders = items_breakdown.reminders;
@@ -876,7 +911,8 @@ impl Agent {
                 estimated,
                 breakdown,
             };
-            self.emit(&mut usage_event, &mut ctx, &hooks).await?;
+            self.emit(&mut usage_event, &mut ctx, &hooks, Some(cancellation))
+                .await?;
             if calls.is_empty() {
                 self.flush(&mut ctx, &mut context, None).await?;
                 context.save(true).await?;
@@ -892,7 +928,11 @@ impl Agent {
                     session_id: session.id.clone(),
                     call,
                 };
-                self.emit(&mut before_tool, &mut ctx, &hooks).await?;
+                self.emit(&mut before_tool, &mut ctx, &hooks, Some(cancellation))
+                    .await?;
+                if cancellation.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
                 let Event::BeforeTool { call, .. } = before_tool else {
                     return Err(CoreError::Plugin("the tool call was not prepared".into()));
                 };
@@ -934,7 +974,8 @@ impl Agent {
                     call: call.clone(),
                     result,
                 };
-                self.emit(&mut after_tool, &mut ctx, &hooks).await?;
+                self.emit(&mut after_tool, &mut ctx, &hooks, Some(cancellation))
+                    .await?;
                 let Event::AfterTool { mut result, .. } = after_tool else {
                     return Err(CoreError::Plugin("the tool result was not prepared".into()));
                 };
@@ -946,6 +987,7 @@ impl Agent {
                         &hooks,
                         &mut ctx,
                         Some((&call, &mut result)),
+                        cancellation,
                     )
                     .await?;
                 self.cap_result(&session.id, &call, &mut result).await;
@@ -1009,6 +1051,12 @@ impl Agent {
                 return Err(CoreError::MaxToolRounds(self.config.max_tool_rounds));
             }
         }
+        }
+        .await;
+        match turn_result {
+            Err(CoreError::Cancelled) => finish_cancelled(&mut context, None).await,
+            other => other,
+        }
     }
 
     /// One model call. `Ok(None)` means the request was refused and the context was put back in a state
@@ -1032,26 +1080,34 @@ impl Agent {
         cancellation: &CancellationToken,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<Option<ModelStep>> {
-        let mut stream = if let Some(path) = request
-            .model
-            .as_deref()
-            .and_then(|m| m.strip_prefix("plugin://"))
-        {
-            let (owner, _) = path
-                .split_once('/')
-                .ok_or_else(|| CoreError::Model("invalid plugin model".into()))?;
-            let provider = self
-                .plugins
-                .read()
-                .await
-                .model_providers()
-                .remove(owner)
-                .ok_or_else(|| {
-                    CoreError::Model(format!("模型服务商插件 {owner} 未启用，请重新选择模型"))
-                })?;
-            provider.stream(request).await?
-        } else {
-            self.model.stream(request).await?
+        let create_stream = async {
+            if let Some(path) = request
+                .model
+                .as_deref()
+                .and_then(|m| m.strip_prefix("plugin://"))
+            {
+                let (owner, _) = path
+                    .split_once('/')
+                    .ok_or_else(|| CoreError::Model("invalid plugin model".into()))?;
+                let provider = self
+                    .plugins
+                    .read()
+                    .await
+                    .model_providers()
+                    .remove(owner)
+                    .ok_or_else(|| {
+                        CoreError::Model(format!("模型服务商插件 {owner} 未启用，请重新选择模型"))
+                    })?;
+                provider.stream(request).await
+            } else {
+                self.model.stream(request).await
+            }
+        };
+        let mut stream = tokio::select! {
+            _ = cancellation.cancelled() => {
+                return Err(CoreError::Cancelled);
+            }
+            result = create_stream => result?,
         };
         let mut text = String::new();
         let mut reasoning = String::new();
@@ -1224,6 +1280,7 @@ impl Agent {
         hooks: &[Arc<dyn Hook>],
         ctx: &mut EventContext,
         tool: Option<(&ToolCall, &mut ToolResult)>,
+        cancellation: &CancellationToken,
     ) -> CoreResult<Option<ContextEdit>> {
         let Some(edit) = context.reload(when, tool).await? else {
             return Ok(None);
@@ -1232,7 +1289,8 @@ impl Agent {
             session_id: ctx.session_id.clone(),
             edit: edit.clone(),
         };
-        self.emit(&mut event, ctx, hooks).await?;
+        self.emit(&mut event, ctx, hooks, Some(cancellation))
+            .await?;
         ctx.emit(AgentEvent::ContextEdited {
             session_id: ctx.session_id.clone(),
             edit: edit.clone(),
@@ -1263,25 +1321,45 @@ impl Agent {
         event: &mut Event,
         ctx: &mut EventContext,
         hooks: &[Arc<dyn Hook>],
+        cancellation: Option<&CancellationToken>,
     ) -> CoreResult<()> {
         let name = event.name();
+        let cancellable =
+            cancellation.is_some() && !matches!(name, "turn_finished" | "turn_failed");
         for hook in hooks {
-            if let Err(error) = guard(name, hook.on_event(event, ctx)).await {
-                match name {
-                    "before_tool" => ctx.block_tool(format!("the check failed: {error}")),
-                    _ => {
-                        // The journal is diagnostic; a journal that cannot be written does not fail a turn.
-                        let _ = self
-                            .contexts
-                            .journal(
-                                &ctx.session_id,
-                                &crate::JournalEntry::new(
-                                    "hook_failed",
-                                    json!({ "hook": name, "error": error.to_string() }),
-                                ),
-                            )
-                            .await;
+            if let Some(token) = cancellation.filter(|_| cancellable)
+                && token.is_cancelled()
+            {
+                return Err(CoreError::Cancelled);
+            }
+            let result = match cancellation.filter(|_| cancellable) {
+                Some(token) => {
+                    tokio::select! {
+                        _ = token.cancelled() => Err(CoreError::Cancelled),
+                        result = guard(name, hook.on_event(event, ctx)) => result,
                     }
+                }
+                None => guard(name, hook.on_event(event, ctx)).await,
+            };
+            if let Err(error) = result {
+                match error {
+                    CoreError::Cancelled => return Err(CoreError::Cancelled),
+                    error => match name {
+                        "before_tool" => ctx.block_tool(format!("the check failed: {error}")),
+                        _ => {
+                            // The journal is diagnostic; a journal that cannot be written does not fail a turn.
+                            let _ = self
+                                .contexts
+                                .journal(
+                                    &ctx.session_id,
+                                    &crate::JournalEntry::new(
+                                        "hook_failed",
+                                        json!({ "hook": name, "error": error.to_string() }),
+                                    ),
+                                )
+                                .await;
+                        }
+                    },
                 }
             }
         }
@@ -1359,7 +1437,7 @@ struct TurnFileLock {
 }
 
 impl TurnFileLock {
-    fn acquire(session_dir: &std::path::Path) -> std::io::Result<Option<Self>> {
+    async fn acquire(session_dir: &std::path::Path) -> std::io::Result<Option<Self>> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1381,7 +1459,7 @@ impl TurnFileLock {
                     return Err(error);
                 }
                 if attempt + 1 < 10 {
-                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
                 }
             }
             Ok(None)
@@ -1470,6 +1548,7 @@ async fn guard<T>(
 ) -> CoreResult<T> {
     match AssertUnwindSafe(future).catch_unwind().await {
         Ok(Ok(value)) => Ok(value),
+        Ok(Err(CoreError::Cancelled)) => Err(CoreError::Cancelled),
         Ok(Err(error)) => Err(CoreError::Plugin(format!(
             "handler of `{name}` failed: {error}"
         ))),

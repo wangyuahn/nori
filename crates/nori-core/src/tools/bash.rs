@@ -81,7 +81,7 @@ impl Tool for BashTool {
             Ok(shell) => shell,
             Err(error) => {
                 return Ok(ToolResult::failure(format!(
-                    "bash: could not find a shell: {error}"
+                    "bash: could not find a shell: {error}. Do not retry bash on this machine; use read/write/edit/glob/grep for file operations instead."
                 )));
             }
         };
@@ -140,6 +140,11 @@ impl Tool for BashTool {
                     None => {
                         channel_open = false;
                         flush_utf8(&context, &mut utf8_pending);
+                        if exit_status.is_none()
+                            && let Ok(Some(status)) = child.try_wait()
+                        {
+                            exit_status = Some(status);
+                        }
                     }
                 },
                 _ = exit_tick.tick(), if exit_status.is_none() => {
@@ -150,12 +155,13 @@ impl Tool for BashTool {
                     }
                 }
                 _ = &mut deadline, if exit_status.is_none() => {
-                    terminate_sync(&mut child, pid);
+                    terminate(&mut child, pid).await;
                     timed_out = true;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     break;
                 }
                 _ = context.cancellation.cancelled() => {
-                    terminate_sync(&mut child, pid);
+                    terminate(&mut child, pid).await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     drain_remaining(&mut chunk_rx, &context, &mut utf8_pending, &mut output);
                     let _ = save_output(&context, &output.to_bytes()).await;
@@ -171,12 +177,12 @@ impl Tool for BashTool {
             tokio::select! {
                 status = child.wait() => exit_status = status.ok(),
                 _ = &mut deadline => {
-                    terminate_sync(&mut child, pid);
+                    terminate(&mut child, pid).await;
                     timed_out = true;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 }
                 _ = context.cancellation.cancelled() => {
-                    terminate_sync(&mut child, pid);
+                    terminate(&mut child, pid).await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     drain_remaining(&mut chunk_rx, &context, &mut utf8_pending, &mut output);
                     let _ = save_output(&context, &output.to_bytes()).await;
@@ -377,7 +383,7 @@ async fn pump(
     }
 }
 
-fn terminate_sync(child: &mut tokio::process::Child, pid: Option<u32>) {
+async fn terminate(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         // SAFETY: the child was started in its own process group, so the id is a valid group id.
@@ -385,22 +391,21 @@ fn terminate_sync(child: &mut tokio::process::Child, pid: Option<u32>) {
     }
     #[cfg(windows)]
     if let Some(pid) = pid {
-        spawn_taskkill(pid);
+        // Keep the root shell alive until taskkill finishes enumerating the tree, or grandchildren
+        // are orphaned before they can be found.
+        let pid = pid.to_string();
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", pid.as_str(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(mut taskkill) = cmd.spawn() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), taskkill.wait()).await;
+        }
     }
     let _ = child.start_kill();
-}
-
-#[cfg(windows)]
-fn spawn_taskkill(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    let pid = pid.to_string();
-    let mut cmd = std::process::Command::new("taskkill");
-    cmd.args(["/PID", pid.as_str(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000);
-    let _ = cmd.spawn();
 }
 
 pub(crate) fn find_shell() -> io::Result<PathBuf> {

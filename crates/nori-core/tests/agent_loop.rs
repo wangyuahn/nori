@@ -2090,3 +2090,226 @@ async fn deleting_session_kills_its_running_background_tasks() {
     assert!(stopped, "background task kept running after session delete");
     assert!(agent.get_session(&session.id).await.unwrap().is_none());
 }
+
+struct SlowHook {
+    event: &'static str,
+    started: Arc<tokio::sync::Notify>,
+    finished_sleep: Arc<std::sync::atomic::AtomicBool>,
+    return_cancelled: bool,
+}
+
+#[async_trait]
+impl Hook for SlowHook {
+    async fn on_event(&self, event: &mut Event, ctx: &mut EventContext) -> CoreResult<()> {
+        if event.name() == self.event {
+            self.started.notify_one();
+            if self.return_cancelled {
+                ctx.cancellation.cancel();
+                return Err(CoreError::Cancelled);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            self.finished_sleep
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn slow_before_tool_hook_is_interrupted_by_turn_cancellation() {
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        tool_call("call-slow-hook", "echo"),
+        ModelEvent::Finished,
+    ])]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finished_sleep = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agent = Arc::new(
+        Agent::builder(
+            model.clone(),
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .plugin(Arc::new(EchoPlugin))
+        .unwrap()
+        .hook(Arc::new(SlowHook {
+            event: "before_tool",
+            started: started.clone(),
+            finished_sleep: finished_sleep.clone(),
+            return_cancelled: false,
+        }))
+        .build(),
+    );
+    let session = agent
+        .create_session("slow-hook-cancel", dir.path())
+        .await
+        .unwrap();
+    let cancellation = CancellationToken::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = {
+        let agent = agent.clone();
+        let id = session.id.clone();
+        let token = cancellation.clone();
+        tokio::spawn(async move { agent.send_user_message(&id, "go", token, tx).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("before_tool hook never started");
+    let cancel_at = tokio::time::Instant::now();
+    cancellation.cancel();
+
+    let outcome = tokio::time::timeout(Duration::from_millis(2500), handle)
+        .await
+        .expect("turn did not cancel promptly through a slow before_tool hook")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(cancel_at.elapsed() < Duration::from_millis(2500));
+    assert!(!finished_sleep.load(std::sync::atomic::Ordering::SeqCst));
+
+    let stored = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_ne!(stored.status, SessionStatus::Running);
+    assert_eq!(stored.status, SessionStatus::Idle);
+    let on_disk = JsonSessionStore::new(dir.path())
+        .load(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(on_disk.status, SessionStatus::Running);
+
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::ToolStarted { .. }))
+    );
+    let items = transcript(dir.path(), &session.id);
+    let result = items
+        .iter()
+        .find(|item| item.tool_call_id.as_deref() == Some("call-slow-hook"))
+        .expect("open tool call was not paired");
+    assert!(result.content.contains("did not run"), "{}", result.content);
+    assert_eq!(model.requests.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn slow_turn_finished_hook_is_bounded_and_ui_still_receives_turn_finished() {
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        ModelEvent::TextDelta("done".into()),
+        ModelEvent::Finished,
+    ])]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finished_sleep = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agent = Arc::new(
+        Agent::builder(
+            model,
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .hook(Arc::new(SlowHook {
+            event: "turn_finished",
+            started: started.clone(),
+            finished_sleep: finished_sleep.clone(),
+            return_cancelled: false,
+        }))
+        .build(),
+    );
+    let session = agent
+        .create_session("slow-closing-hook", dir.path())
+        .await
+        .unwrap();
+    let cancellation = CancellationToken::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let handle = {
+        let agent = agent.clone();
+        let id = session.id.clone();
+        let token = cancellation.clone();
+        tokio::spawn(async move { agent.send_user_message(&id, "go", token, tx).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("turn_finished hook never started");
+    let started_at = tokio::time::Instant::now();
+    cancellation.cancel();
+
+    let outcome = tokio::time::timeout(Duration::from_millis(2500), handle)
+        .await
+        .expect("closing turn_finished hook was not bounded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let elapsed = started_at.elapsed();
+    assert!(elapsed >= Duration::from_millis(1400), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+    assert!(!finished_sleep.load(std::sync::atomic::Ordering::SeqCst));
+
+    let on_disk = JsonSessionStore::new(dir.path())
+        .load(&session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(on_disk.status, SessionStatus::Running);
+    let mut ui_finished = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(
+            event,
+            AgentEvent::TurnFinished {
+                outcome: TurnOutcome::Completed,
+                ..
+            }
+        ) {
+            ui_finished = true;
+        }
+    }
+    assert!(ui_finished, "frontend never received TurnFinished");
+}
+
+#[tokio::test]
+async fn hook_returning_cancelled_is_not_downgraded_to_a_blocked_tool() {
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        tool_call("call-hook-cancel", "echo"),
+        ModelEvent::Finished,
+    ])]));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .plugin(Arc::new(EchoPlugin))
+    .unwrap()
+    .hook(Arc::new(SlowHook {
+        event: "before_tool",
+        started: Arc::new(tokio::sync::Notify::new()),
+        finished_sleep: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        return_cancelled: true,
+    }))
+    .build();
+    let session = agent
+        .create_session("hook-cancel", dir.path())
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.send_user_message(&session.id, "go", CancellationToken::new(), tx),
+    )
+    .await
+    .expect("turn hung")
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(
+        !std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::ToolStarted { .. }))
+    );
+    let stored = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, SessionStatus::Idle);
+}

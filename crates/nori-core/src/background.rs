@@ -335,6 +335,10 @@ impl Tool for BackgroundRunTool {
             });
         }
         let label = optional_string(&arguments, "description")?;
+        let shell = crate::tools::BashTool::shell_path().map_err(|error| CoreError::Tool {
+            tool: "bash_background".into(),
+            message: format!("could not find a shell: {error}"),
+        })?;
         let id = format!(
             "bg_{}",
             &uuid::Uuid::new_v4().to_string().replace('-', "")[..10]
@@ -380,10 +384,6 @@ impl Tool for BackgroundRunTool {
             bytes: log_bytes.clone(),
         });
 
-        let shell = crate::tools::BashTool::shell_path().map_err(|error| CoreError::Tool {
-            tool: "bash_background".into(),
-            message: format!("could not find a shell: {error}"),
-        })?;
         let mut cmd = Command::new(shell);
         cmd.arg("-c")
             .arg(&command)
