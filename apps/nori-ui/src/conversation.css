@@ -36,7 +36,7 @@
 .attachment-chip span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .attachment-chip button {display:grid;place-items:center;width:20px;height:20px;border-radius:4px;}
 .attachment-chip.with-preview {position:relative;padding:0;border-radius:9px;overflow:visible;}
-.attachment-chip.with-preview .attachment-preview {display:block;line-height:0;padding:0;border:0;background:none;border-radius:8px;}
+.attachment-chip.with-preview .attachment-preview {display:block;width:auto;height:auto;line-height:0;padding:0;border:0;background:none;border-radius:8px;}
 .attachment-chip.with-preview .attachment-preview img {display:block;max-width:min(180px,45vw);max-height:96px;object-fit:cover;border-radius:8px;}
 .attachment-chip.with-preview > .attachment-remove {position:absolute;top:4px;right:4px;width:22px;height:22px;border-radius:50%;background:#000a;color:#fff;}
 .attachment-chip.with-preview > .attachment-remove:hover {background:#000c;}
