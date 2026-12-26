@@ -39861,6 +39861,11 @@ var styles2 = `
   .nori-markdown .hljs-emphasis { font-style: italic; }
   .nori-markdown .hljs-strong { font-weight: 700; }
   .nori-markdown .hljs-link { text-decoration: underline; }
+
+  /* Thinking blocks inside work groups: keep markdown compact and code blocks horizontally scrollable. */
+  .thinking-markdown { font-size: 12.5px; line-height: 1.7; }
+  .work-row-detail .thinking-markdown pre { white-space: pre; max-height: 320px; overflow: auto; font-size: 12px; }
+  .thinking-markdown :is(ul, ol) { margin: .35em 0; }
 `;
 
 // src/generated/katex-css.js
@@ -39900,8 +39905,8 @@ function patchChildren(target, newNodes) {
   while (target.childNodes.length > newNodes.length) target.removeChild(target.lastChild);
   while (target.childNodes.length < newNodes.length) target.appendChild(newNodes[target.childNodes.length].cloneNode(true));
 }
-var Reply = react_default.memo(function Reply2({ text: text3, live }) {
-  const html = useMemo(() => md.render(text3), [text3]);
+var MarkdownBody = react_default.memo(function MarkdownBody2({ text: text3, live, className }) {
+  const html = useMemo(() => md.render(text3 || ""), [text3]);
   const ref = useRef(null);
   useLayoutEffect(() => {
     const el = ref.current;
@@ -39910,10 +39915,27 @@ var Reply = react_default.memo(function Reply2({ text: text3, live }) {
     tpl.innerHTML = html;
     patchChildren(el, Array.from(tpl.content.childNodes));
   }, [html]);
-  return /* @__PURE__ */ react_default.createElement("article", { className: "message message-agent" }, /* @__PURE__ */ react_default.createElement("div", { ref, className: `capsule nori-markdown${live ? " streaming" : ""}` }));
+  return /* @__PURE__ */ react_default.createElement("div", { ref, className: `nori-markdown${className ? ` ${className}` : ""}${live ? " streaming" : ""}` });
+});
+var Reply = react_default.memo(function Reply2({ text: text3, live }) {
+  return /* @__PURE__ */ react_default.createElement("article", { className: "message message-agent" }, /* @__PURE__ */ react_default.createElement(MarkdownBody, { text: text3, live, className: "capsule" }));
+});
+function SparklesIcon() {
+  return /* @__PURE__ */ react_default.createElement("svg", { width: "13", height: "13", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" }, /* @__PURE__ */ react_default.createElement("path", { d: "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" }));
+}
+function SpinnerIcon() {
+  return /* @__PURE__ */ react_default.createElement("svg", { className: "spin", width: "13", height: "13", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round" }, /* @__PURE__ */ react_default.createElement("path", { d: "M21 12a9 9 0 1 1-6.219-8.56" }));
+}
+function ChevronIcon() {
+  return /* @__PURE__ */ react_default.createElement("svg", { className: "work-row-chevron", width: "13", height: "13", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round" }, /* @__PURE__ */ react_default.createElement("path", { d: "m9 18 6-6-6-6" }));
+}
+var Thinking = react_default.memo(function Thinking2({ text: text3, live }) {
+  const source2 = typeof text3 === "string" ? text3 : "";
+  const headline = source2.replace(/\s+/g, " ").trim().slice(0, 200) || "\u601D\u8003\u8FC7\u7A0B";
+  return /* @__PURE__ */ react_default.createElement("details", { className: `work-row thinking${live ? " running" : ""}`, open: live }, /* @__PURE__ */ react_default.createElement("summary", null, /* @__PURE__ */ react_default.createElement("span", { className: "work-row-icon" }, live ? /* @__PURE__ */ react_default.createElement(SpinnerIcon, null) : /* @__PURE__ */ react_default.createElement(SparklesIcon, null)), /* @__PURE__ */ react_default.createElement("span", { className: "work-row-headline" }, headline), /* @__PURE__ */ react_default.createElement(ChevronIcon, null)), /* @__PURE__ */ react_default.createElement("div", { className: "work-row-detail" }, /* @__PURE__ */ react_default.createElement(MarkdownBody, { text: source2, live, className: "thinking-markdown" })));
 });
 var index_default = {
-  manifest: { id: "markdown", name: "Markdown", version: "0.2.0", description: "\u4EE5 Markdown \u663E\u793A Nori \u7684\u56DE\u590D\uFF1A\u516C\u5F0F\u3001\u4EE3\u7801\u9AD8\u4EAE\u3001\u8868\u683C\u3001\u4EFB\u52A1\u5217\u8868\u3001\u811A\u6CE8" },
+  manifest: { id: "markdown", name: "Markdown", version: "0.2.1", description: "\u4EE5 Markdown \u663E\u793A Nori \u7684\u56DE\u590D\u4E0E\u601D\u8003\uFF1A\u516C\u5F0F\u3001\u4EE3\u7801\u9AD8\u4EAE\u3001\u8868\u683C\u3001\u4EFB\u52A1\u5217\u8868\u3001\u811A\u6CE8" },
   activate(host) {
     host.ui.registerSlot("workspace", () => /* @__PURE__ */ react_default.createElement("style", null, katex_css_default, styles2));
     host.ui.registerRenderer({
@@ -39921,6 +39943,14 @@ var index_default = {
       priority: 110,
       match: (item, view) => item.role === "assistant" && !view.call && view.reasoning === void 0 && Boolean(item.content),
       render: ({ item, live }) => /* @__PURE__ */ react_default.createElement(Reply, { text: item.content, live })
+    });
+    host.ui.registerRenderer({
+      id: "markdown-thinking",
+      priority: 110,
+      placement: "work",
+      work: { kind: "thinking", label: "\u6BB5\u601D\u8003" },
+      match: (item, view) => item.role === "assistant" && view.reasoning !== void 0,
+      render: ({ reasoning, live }) => /* @__PURE__ */ react_default.createElement(Thinking, { text: reasoning, live })
     });
   }
 };

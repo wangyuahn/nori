@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { Braces, CircleAlert, Check, FileJson, RefreshCw, Save } from 'lucide-react';
+import { Braces, CircleAlert, Check, FileJson, RefreshCw, Save, WrapText } from 'lucide-react';
 import type { AgentApi, ContextItem } from '../plugin-api';
 
 export interface ContextPanelProps {
@@ -18,13 +18,16 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const dirty = text !== loaded;
+  const [wrap, setWrap] = useState(true);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const lines = text.split('\n');
 
   useLayoutEffect(() => {
-    if (ready && editorRef.current) {
-      editorRef.current.scrollTop = editorRef.current.scrollHeight;
-    }
-  }, [ready, sessionId]);
+    if (!ready) return;
+    if (wrap && shellRef.current) shellRef.current.scrollTop = shellRef.current.scrollHeight;
+    else if (editorRef.current) editorRef.current.scrollTop = editorRef.current.scrollHeight;
+  }, [ready, sessionId, wrap]);
 
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -110,6 +113,7 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
       <span className="panel-path" title={path}>{path}</span>
       <div className="panel-actions">
         <span className="panel-stat">{dirty ? '未保存' : `${count} 条 · ${text.length} 字符`}</span>
+        <button className={`btn-icon${wrap ? ' active' : ''}`} onClick={() => setWrap(v => !v)} disabled={!ready || busy} aria-label={wrap ? '关闭自动换行' : '开启自动换行'} aria-pressed={wrap} title={wrap ? '自动换行已开启（点击关闭）' : '自动换行已关闭（点击开启）'}><WrapText size={16}/></button>
         <button className="btn-icon" onClick={format} disabled={!ready || busy} aria-label="格式化" title="格式化"><Braces size={16}/></button>
         <button className="btn-icon" onClick={() => { if (!dirty || window.confirm('放弃修改并重新读取？')) void load(); }} disabled={busy} aria-label="重新读取" title="重新读取"><RefreshCw size={15}/></button>
         <button className="btn primary" onClick={() => void save()} disabled={!ready || !dirty || busy}><Save size={15}/>保存</button>
@@ -120,15 +124,33 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
       <span>{notice.text}</span>
     </div>}
     {sessionId && ready
-      ? <textarea
-        ref={editorRef}
-        className="context-editor"
-        aria-label="上下文文件内容"
-        spellCheck={false}
-        wrap="off"
-        value={text}
-        onChange={event => { setNotice(null); setText(event.target.value); }}
-      />
+      ? wrap
+        ? <div className="context-editor-shell" ref={shellRef}>
+          <div className="context-editor-grid">
+            <div className="context-backdrop" aria-hidden="true">
+              {lines.map((line, i) => <div className="cl-line" key={i}><span className="cl-gutter">{i + 1}</span><span className="cl-body">{line.length ? line : ' '}</span></div>)}
+              <div className="cl-line cl-spacer"><span className="cl-gutter"/><span className="cl-body"> </span></div>
+            </div>
+            <textarea
+              ref={editorRef}
+              className="context-overlay-input"
+              aria-label="上下文文件内容"
+              spellCheck={false}
+              wrap="soft"
+              value={text}
+              onChange={event => { setNotice(null); setText(event.target.value); }}
+            />
+          </div>
+        </div>
+        : <textarea
+          ref={editorRef}
+          className="context-editor"
+          aria-label="上下文文件内容"
+          spellCheck={false}
+          wrap="off"
+          value={text}
+          onChange={event => { setNotice(null); setText(event.target.value); }}
+        />
       : <div className="panel-empty"><FileJson size={28}/>{sessionId ? notice ? '读取失败' : '加载中…' : '还没有会话上下文'}</div>}
   </section>;
 }

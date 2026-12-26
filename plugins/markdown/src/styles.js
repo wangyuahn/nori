@@ -71,4 +71,9 @@ export const styles = `
   .nori-markdown .hljs-emphasis { font-style: italic; }
   .nori-markdown .hljs-strong { font-weight: 700; }
   .nori-markdown .hljs-link { text-decoration: underline; }
+
+  /* Thinking blocks inside work groups: keep markdown compact and code blocks horizontally scrollable. */
+  .thinking-markdown { font-size: 12.5px; line-height: 1.7; }
+  .work-row-detail .thinking-markdown pre { white-space: pre; max-height: 320px; overflow: auto; font-size: 12px; }
+  .thinking-markdown :is(ul, ol) { margin: .35em 0; }
 `;
