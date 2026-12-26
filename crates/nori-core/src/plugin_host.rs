@@ -153,12 +153,33 @@ impl PluginHost {
             .collect()
     }
 
-    pub async fn stop_all(&self) {
+    /// Ids of all plugins currently tracked by the host, whether alive or dead.
+    pub async fn tracked_ids(&self) -> Vec<String> {
         let mut ids: std::collections::BTreeSet<String> =
             self.handles.lock().await.keys().cloned().collect();
         ids.extend(self.running.lock().await.keys().cloned());
-        for id in ids {
-            let _ = self.stop(&id).await;
+        ids.into_iter().collect()
+    }
+
+    pub async fn stop_all(&self) {
+        let ids = self.tracked_ids().await;
+        let handles: Vec<Arc<ProcessPlugin>> = {
+            let mut map = self.handles.lock().await;
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        self.running.lock().await.clear();
+        {
+            let mut registry = self.registry.write().await;
+            for id in &ids {
+                registry.unregister(id);
+            }
         }
+        let mut tasks = tokio::task::JoinSet::new();
+        for handle in handles {
+            tasks.spawn(async move {
+                handle.shutdown().await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
     }
 }

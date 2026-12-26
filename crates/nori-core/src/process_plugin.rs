@@ -67,6 +67,8 @@ fn lock_map(map: &PendingMap) -> std::sync::MutexGuard<'_, HashMap<String, Pendi
 
 struct Channel {
     child: Arc<Mutex<Child>>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
     stdin_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     pending: PendingMap,
     next_id: AtomicU64,
@@ -82,9 +84,20 @@ impl Channel {
         }
     }
 
+    #[cfg(unix)]
+    fn kill_group(&self) {
+        if let Some(pgid) = self.pgid {
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
     async fn note_timeout(&self) {
         if self.timeouts.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
             self.alive.store(false, Ordering::Relaxed);
+            #[cfg(unix)]
+            self.kill_group();
             if let Ok(mut child) = self.child.try_lock() {
                 let _ = child.start_kill();
             } else {
@@ -97,6 +110,8 @@ impl Channel {
     async fn kill_and_reap(&self, deadline: tokio::time::Instant) {
         self.alive.store(false, Ordering::Relaxed);
         self.close_stdin();
+        #[cfg(unix)]
+        self.kill_group();
         #[cfg(windows)]
         {
             let pid = self.child.lock().await.id();
@@ -112,12 +127,6 @@ impl Channel {
             }
         }
         let mut child = self.child.lock().await;
-        #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            unsafe {
-                libc::killpg(pid as i32, libc::SIGKILL);
-            }
-        }
         let _ = child.start_kill();
         let _ = tokio::time::timeout_at(deadline, child.wait()).await;
     }
@@ -271,8 +280,12 @@ impl ProcessPlugin {
             drop(stdin);
         });
 
+        #[cfg(unix)]
+        let pgid = child.id().map(|id| id as i32);
         let channel = Arc::new(Channel {
             child: Arc::new(Mutex::new(child)),
+            #[cfg(unix)]
+            pgid,
             stdin_tx: StdMutex::new(Some(stdin_tx)),
             pending,
             next_id: AtomicU64::new(1),
@@ -310,13 +323,19 @@ impl ProcessPlugin {
         };
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         for tool in described["tools"].as_array().into_iter().flatten() {
-            let name = tool["name"]
+            let Some(name) = tool["name"]
                 .as_str()
                 .filter(|name| !name.trim().is_empty())
-                .ok_or_else(|| {
-                    CoreError::Plugin(format!("plugin `{}` has a tool without a name", spec.id))
-                })?
-                .to_owned();
+            else {
+                channel
+                    .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                    .await;
+                return Err(CoreError::Plugin(format!(
+                    "plugin `{}` has a tool without a name",
+                    spec.id
+                )));
+            };
+            let name = name.to_owned();
             tools.push(Arc::new(ProcessTool {
                 name,
                 description: tool["description"].as_str().unwrap_or_default().to_owned(),
@@ -348,13 +367,22 @@ impl ProcessPlugin {
                 !section.name.trim().is_empty() && !section.text.trim().is_empty()
             })
             .collect();
+        let profile = match described
+            .get("profile")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+        {
+            Ok(profile) => profile,
+            Err(error) => {
+                channel
+                    .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                    .await;
+                return Err(CoreError::Plugin(format!("invalid profile: {error}")));
+            }
+        };
         Ok(Arc::new(Self {
             provider: described["model_provider"] == true,
-            profile: described
-                .get("profile")
-                .map(|value| serde_json::from_value(value.clone()))
-                .transpose()
-                .map_err(|e| CoreError::Plugin(format!("invalid profile: {e}")))?,
+            profile,
             hooks_global: described["hooks_global"] == true,
             spec,
             python,
@@ -379,12 +407,16 @@ impl ProcessPlugin {
         {
             let mut child = self.channel.child.lock().await;
             if matches!(child.try_wait(), Ok(Some(_))) {
+                #[cfg(unix)]
+                self.channel.kill_group();
                 return;
             }
             if tokio::time::timeout(Duration::from_millis(1200), child.wait())
                 .await
                 .is_ok()
             {
+                #[cfg(unix)]
+                self.channel.kill_group();
                 return;
             }
         }

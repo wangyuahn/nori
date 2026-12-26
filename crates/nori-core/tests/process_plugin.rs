@@ -890,11 +890,13 @@ async fn dead_plugin_filtered_from_running_but_reported_dead_until_stopped() {
     .expect("killed plugin should show up in dead_running");
     assert!(host.running().await.is_empty());
     assert_eq!(host.dead_running().await, ["pidplug"]);
+    assert_eq!(host.tracked_ids().await, ["pidplug"]);
     assert!(registry.read().await.plugin("pidplug").is_some());
 
     host.stop_all().await;
     assert!(host.dead_running().await.is_empty());
     assert!(host.running().await.is_empty());
+    assert!(host.tracked_ids().await.is_empty());
     assert!(registry.read().await.plugin("pidplug").is_none());
     assert!(registry.read().await.hooks().is_empty());
 }
@@ -1227,4 +1229,138 @@ async fn model_stream_write_failure_surfaces_child_error_frame_or_clear_message(
         }
         other => panic!("expected fallback Model error, got {other:?}"),
     }
+}
+
+#[cfg(unix)]
+async fn assert_pids_gone(pids: &[i32]) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while pids.iter().any(|&pid| pid_alive(pid)) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected pids {pids:?} to be dead and reaped"));
+}
+
+#[cfg(unix)]
+const LINGER_GROUP_SCRIPT: &str = r#"
+import json, os, pathlib, subprocess, sys, time
+root = pathlib.Path(sys.argv[1])
+grandchild = subprocess.Popen(["sleep", "30"])
+(root / f"linger-pids-{os.environ['NORI_PLUGIN_ID']}.txt").write_text(f"{os.getpid()}\n{grandchild.pid}\n")
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [], "hooks": ["before_tool"]})
+# Refuse to exit on stdin EOF: forces the 1.2s grace timeout and group kill.
+while True:
+    time.sleep(0.5)
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_all_runs_concurrently_and_kills_lingering_plugin_groups() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("linger");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), LINGER_GROUP_SCRIPT).unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry.clone());
+    let mut expected_pids = Vec::new();
+    for index in 0..3 {
+        let id = format!("linger_{index}");
+        let mut plugin_spec = spec(&plugin_dir);
+        plugin_spec.id = id.clone();
+        plugin_spec.command = vec![
+            "python3".into(),
+            "plugin.py".into(),
+            dir.path().display().to_string(),
+        ];
+        host.start(plugin_spec).await.unwrap();
+        let content =
+            std::fs::read_to_string(dir.path().join(format!("linger-pids-{id}.txt"))).unwrap();
+        for line in content.lines() {
+            expected_pids.push(line.trim().parse::<i32>().unwrap());
+        }
+    }
+    assert_eq!(host.tracked_ids().await.len(), 3);
+    assert!(!registry.read().await.hooks().is_empty());
+
+    let started = std::time::Instant::now();
+    host.stop_all().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1000)
+            && elapsed < std::time::Duration::from_millis(2500),
+        "3 stubborn plugins should stop concurrently in ~1.2s, took {elapsed:?}"
+    );
+    assert!(host.tracked_ids().await.is_empty());
+    assert!(host.running().await.is_empty());
+    assert!(host.dead_running().await.is_empty());
+    assert!(registry.read().await.hooks().is_empty());
+    assert!(registry.read().await.tools().is_empty());
+    assert_pids_gone(&expected_pids).await;
+}
+
+#[cfg(unix)]
+const EXIT_ON_EOF_GROUP_SCRIPT: &str = r#"
+import json, os, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+grandchild = subprocess.Popen(["sleep", "30"])
+(root / "eof-group-pids.txt").write_text(f"{os.getpid()}\n{grandchild.pid}\n")
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [], "hooks": []})
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn graceful_eof_exit_also_kills_leftover_process_group_grandchildren() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("eofgroup");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), EXIT_ON_EOF_GROUP_SCRIPT).unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry);
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "eofgroup".into();
+    plugin_spec.command = vec![
+        "python3".into(),
+        "plugin.py".into(),
+        dir.path().display().to_string(),
+    ];
+    host.start(plugin_spec).await.unwrap();
+    let pids: Vec<i32> = std::fs::read_to_string(dir.path().join("eof-group-pids.txt"))
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    assert!(pids.iter().all(|&pid| pid_alive(pid)));
+
+    let started = std::time::Instant::now();
+    assert!(host.stop("eofgroup").await.unwrap());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "main plugin should exit cleanly on stdin EOF without force timeout"
+    );
+    assert_pids_gone(&pids).await;
 }
