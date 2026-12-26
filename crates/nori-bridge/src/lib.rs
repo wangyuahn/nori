@@ -896,25 +896,22 @@ async fn send_message(
     let cleanup = state.clone();
     let finished = tokio::spawn(async move {
         let mut reply = String::new();
-        while let Some(event) = rx.recv().await {
-            if wait {
-                match &event {
-                    AgentEvent::TextDelta { text, .. } => reply.push_str(text),
-                    AgentEvent::ToolStarted { .. } => reply.clear(),
-                    _ => (),
-                }
+        let mut turn = turn;
+        // Stop waiting for the turn as soon as the turn itself finishes; a tool or hook that leaked an
+        // event sender clone must never keep the session marked "turn running" forever.
+        let outcome = loop {
+            tokio::select! {
+                res = &mut turn => break res,
+                maybe = rx.recv() => match maybe {
+                    Some(event) => forward_turn_event(&cleanup, &id, &events, event, &mut reply, wait).await,
+                    None => break (&mut turn).await,
+                },
             }
-            // Broadcast and record under one lock, so a stream that opens at any moment sees every
-            // event exactly once: either replayed from the history or live, never both.
-            let mut history = cleanup.history.lock().await;
-            for extension in &cleanup.extensions {
-                extension.on_event(&event);
-            }
-            let _ = events.send(event.clone());
-            let entries = history.entry(id.clone()).or_default();
-            push_history(entries, event);
+        };
+        // Flush events queued before the turn ended (including TurnFinished) before clearing replay state.
+        while let Ok(event) = rx.try_recv() {
+            forward_turn_event(&cleanup, &id, &events, event, &mut reply, wait).await;
         }
-        let outcome = turn.await;
         if let Err(join) = &outcome {
             // The turn's own errors are reported as events; reaching here means the task itself died.
             let error = format!("the turn stopped unexpectedly: {join}");
@@ -1032,6 +1029,32 @@ async fn session_events(
             .map(Ok::<_, Infallible>),
     );
     Ok(Sse::new(replay.chain(live)).keep_alive(axum::response::sse::KeepAlive::default()))
+}
+
+async fn forward_turn_event(
+    cleanup: &Inner,
+    id: &SessionId,
+    broadcast_tx: &tokio::sync::broadcast::Sender<AgentEvent>,
+    event: AgentEvent,
+    reply: &mut String,
+    wait: bool,
+) {
+    if wait {
+        match &event {
+            AgentEvent::TextDelta { text, .. } => reply.push_str(text),
+            AgentEvent::ToolStarted { .. } => reply.clear(),
+            _ => (),
+        }
+    }
+    // Broadcast and record under one lock, so a stream that opens at any moment sees every
+    // event exactly once: either replayed from the history or live, never both.
+    let mut history = cleanup.history.lock().await;
+    for extension in &cleanup.extensions {
+        extension.on_event(&event);
+    }
+    let _ = broadcast_tx.send(event.clone());
+    let entries = history.entry(id.clone()).or_default();
+    push_history(entries, event);
 }
 
 async fn list_background() -> Json<Vec<nori_core::background::BackgroundTaskInfo>> {

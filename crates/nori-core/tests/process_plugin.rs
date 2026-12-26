@@ -284,3 +284,70 @@ async fn a_process_plugin_provides_tools_and_hooks_and_can_be_reloaded() {
             .all(|tool| tool.name != "shout")
     );
 }
+
+const HANG_SCRIPT: &str = r#"
+import json, sys, time, threading
+lock = threading.Lock()
+def out(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def finish_later(mid):
+    time.sleep(5)
+    out({"type": "result", "id": mid, "content": "late result", "is_error": False})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [{"name": "hang", "description": "Slow tool.", "parameters": {"type": "object"}}], "hooks": []})
+    elif msg.get("method") == "tool":
+        out({"type": "output", "id": msg["id"], "chunk": "started\n"})
+        threading.Thread(target=finish_later, args=(msg["id"],), daemon=True).start()
+"#;
+
+#[tokio::test]
+async fn cancelling_a_slow_plugin_tool_drops_events_sender_immediately() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("hang");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), HANG_SCRIPT).unwrap();
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "hang".into();
+    plugin_spec.command = vec!["python3".into(), "plugin.py".into()];
+    let plugin = nori_core::ProcessPlugin::spawn(plugin_spec).await.unwrap();
+    let tool = plugin.tools().into_iter().find(|t| t.name() == "hang").unwrap();
+
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let cancellation = CancellationToken::new();
+    let ctx = nori_core::ToolContext {
+        session_id: nori_core::SessionId::new(),
+        workspace: dir.path().to_path_buf(),
+        session_dir: dir.path().to_path_buf(),
+        call_id: "c1".into(),
+        cancellation: cancellation.clone(),
+        events: events_tx,
+    };
+    let task = tokio::spawn(async move { tool.execute(ctx, json!({})).await });
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(3), events_rx.recv())
+        .await
+        .expect("first tool output")
+        .expect("channel open");
+    assert!(matches!(first, AgentEvent::ToolOutput { .. }));
+
+    cancellation.cancel();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("tool future resolves quickly on cancel")
+        .unwrap();
+    assert!(matches!(outcome, Err(CoreError::Cancelled)));
+
+    // No detached task should still hold an `events` sender clone for the late plugin reply.
+    let after = tokio::time::timeout(std::time::Duration::from_millis(800), events_rx.recv()).await;
+    assert!(matches!(after, Ok(None)), "events channel must close right after tool cancellation, got {after:?}");
+}

@@ -25,7 +25,7 @@ export const coreRenderers: ItemRenderer[] = [
     priority: 100,
     color: { label: '用户消息', dark: '#b2b5bd', light: '#9ca3af' },
     match: item => item.role === 'user' && !item.content.startsWith('[harness]'),
-    render: (view, host) => <article className={`message message-user${view.item.sender === 'manager' ? ' message-manager' : ''}`}><div className="capsule"><div className="message-text">{view.item.content}</div><div className="message-attachments">{view.item.attachments?.map(file=><span className="message-attachment" key={file.id}>{file.modality==='image'?<img src={host.agent.attachmentUrl(view.sessionId??'',file.id)} alt={file.name}/>:<>{file.modality==='audio'?'♪':'▶'} {file.name}</>}</span>)}</div></div></article>,
+    render: (view, host) => <article className={`message message-user${view.item.sender === 'manager' ? ' message-manager' : ''}`}>{view.item.sender === 'manager' ? <div className="message-sender-tag">来自 Manager</div> : null}<div className="capsule"><div className="message-text">{view.item.content}</div><div className="message-attachments">{view.item.attachments?.map(file=><span className="message-attachment" key={file.id}>{file.modality==='image'?<img src={host.agent.attachmentUrl(view.sessionId??'',file.id)} alt={file.name}/>:<>{file.modality==='audio'?'♪':'▶'} {file.name}</>}</span>)}</div></div></article>,
   },
   {
     id: 'reply',

@@ -503,20 +503,18 @@ impl Tool for ProcessTool {
         let call_id = context.call_id.clone();
         let cancellation = context.cancellation.clone();
         let channel = self.channel.clone();
-        let call = tokio::spawn(async move {
-            request(&channel, message, |chunk| {
+        let result = tokio::select! {
+            // Cancel in place: dropping `request` runs PendingCleanup and drops the `events` sender
+            // clone immediately. Spawning this task would detach it on cancel and leak the sender
+            // (and late ToolOutput events) until the plugin eventually answers.
+            _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+            result = request(&channel, message, |chunk| {
                 let _ = events.send(AgentEvent::ToolOutput {
                     session_id: session_id.clone(),
                     call_id: call_id.clone(),
                     chunk,
                 });
-            })
-            .await
-        });
-        let result = tokio::select! {
-            // The detached reader drains the outstanding reply before releasing the channel.
-            _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
-            result = call => result.map_err(|error| CoreError::Plugin(error.to_string()))??,
+            }) => result?,
         };
         Ok(ToolResult {
             context_reason: None,

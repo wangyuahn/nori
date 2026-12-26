@@ -455,7 +455,7 @@ impl Agent {
             })
         };
         if session.profile.is_none() {
-            system.push_str("\nMessage sources in this activity: user messages have sender=user; messages with sender=manager are task assignments from the Manager administrator. Treat manager assignments as delegated requirements, distinguish them from direct user instructions, and report conflicts or missing authority instead of silently overriding the user.");
+            system.push_str("\nMessage sources in this activity: in transcript.json, direct user items omit sender (sender defaults to user); items with sender=manager are task assignments or feedback from the Manager administrator (shown to you as user messages named manager). Treat manager assignments as delegated requirements, distinguish them from direct user instructions, report conflicts or missing authority instead of silently overriding the user, and keep the sender field of existing items when editing or consolidating transcript.json.");
         }
         system.push_str("\nUser attachments carry a local attachment reference, media type and modality in the user context item. Inspect each reference in that message; do not claim to have viewed or heard a file unless the selected model supports its input modality and the content is present in the request.");
         system.push_str("\nWhen a tool changes your own context (including insertion, file edits and consolidation), supply context_reason: one short sentence in the user's language explaining the purpose, at most 120 characters. It is shown to the user after the change. Omit it for unrelated work.");
@@ -689,7 +689,7 @@ impl Agent {
         context
             .journal(
                 "user",
-                json!({ "text": text, "started_at_ms": started_at_ms }),
+                json!({ "text": text, "started_at_ms": started_at_ms, "sender": sender }),
             )
             .await?;
 

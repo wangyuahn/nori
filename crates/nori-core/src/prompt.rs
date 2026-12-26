@@ -51,7 +51,7 @@ impl PromptBuilder for DefaultPrompt {
              focused on the work. At milestones and whenever the context grows, actively consolidate the \
              file: replace stale history and bulky outputs with verified facts, user constraints, paths, \
              decisions, progress, open questions and next steps. Preserve the latest request and keep \
-             tool calls with their matching results. Never invent missing facts.\n\n\
+             tool calls with their matching results. Never invent missing facts. Preserve each message's sender field when editing the file: items with sender=\"manager\" are task assignments from Manager and must not be rewritten as plain user messages.\n\n\
              After each tool round of the current turn the framework appends one line with the tool-round number and the size of the context. \
              When the task is done, reply without calling a tool: that reply ends the turn, so say what was \
              produced and where.",
