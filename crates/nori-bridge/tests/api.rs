@@ -385,3 +385,38 @@ async fn saving_context_broadcasts_context_edited_to_event_subscribers() {
     .unwrap_or(false);
     assert!(received, "expected a context_edited SSE event after PUT /context");
 }
+
+#[tokio::test]
+async fn retry_plugins_returns_plugin_views() {
+    let (dir, state) = state().await;
+    let pdir = dir.path().join("demo-plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.toml"),
+        b"id = \"demo-plugin\"\nname = \"demo-plugin\"\nversion = \"0.1.0\"\ndescription = \"retry test\"\n",
+    )
+    .unwrap();
+
+    let (status, linked) = call(
+        &state,
+        "POST",
+        "/api/plugins/link",
+        Some(json!({ "path": pdir })),
+    )
+    .await;
+    assert_eq!(status, 200, "{linked}");
+
+    let (status, retried) = call(&state, "POST", "/api/plugins/retry", None).await;
+    assert_eq!(status, 200, "{retried}");
+    let items = retried.as_array().expect("retry returns a JSON array");
+    assert!(!items.is_empty());
+    for item in items {
+        assert!(item.get("id").is_some(), "{item}");
+        assert!(item.get("enabled").is_some(), "{item}");
+        assert!(item.get("running").is_some(), "{item}");
+    }
+
+    let (status, listed) = call(&state, "GET", "/api/plugins", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(retried, listed);
+}
