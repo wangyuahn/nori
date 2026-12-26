@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "nori-bridge"
-version = "0.3.0-pre.6"
+version = "0.3.0-pre.7"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "nori-cli"
-version = "0.3.0-pre.6"
+version = "0.3.0-pre.7"
 dependencies = [
  "nori-bridge",
  "nori-core",
@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "nori-core"
-version = "0.3.0-pre.6"
+version = "0.3.0-pre.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "nori-pkg"
-version = "0.3.0-pre.6"
+version = "0.3.0-pre.7"
 dependencies = [
  "flate2",
  "reqwest",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "nori-plugin"
-version = "0.3.0-pre.6"
+version = "0.3.0-pre.7"
 dependencies = [
  "async-trait",
  "serde",

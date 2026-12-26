@@ -301,6 +301,39 @@ pub async fn build(config: BridgeConfig) -> Result<Shared, BuildError> {
     }
     seed_bundled_plugins(&state).await;
     sync_plugins(&state, &[]).await;
+    // Watchdog: revive enabled process plugins that crashed or whose pipes broke, instead of leaving
+    // stale handles that fail every later call with broken-pipe errors.
+    let weak_state = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        let mut last_attempt: std::collections::HashMap<String, std::time::Instant> = std::collections::HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let Some(state) = weak_state.upgrade() else { break; };
+            let dead = state.plugins.dead_running().await;
+            if dead.is_empty() {
+                continue;
+            }
+            let enabled: std::collections::BTreeSet<String> = state
+                .packages
+                .list()
+                .await
+                .into_iter()
+                .filter(|package| package.enabled)
+                .map(|package| package.id)
+                .collect();
+            let now = std::time::Instant::now();
+            for id in dead {
+                if !enabled.contains(&id) {
+                    continue;
+                }
+                if last_attempt.get(&id).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(15)) {
+                    continue;
+                }
+                last_attempt.insert(id.clone(), now);
+                sync_plugins(&state, std::slice::from_ref(&id)).await;
+            }
+        }
+    });
     Ok(state)
 }
 
@@ -1316,11 +1349,28 @@ async fn install_plugins(
     State(state): State<Shared>,
     ApiJson(body): ApiJson<Specs>,
 ) -> Result<Json<nori_pkg::InstallReport>, ApiError> {
-    let report = state
+    // Stop any currently running package that this install may overwrite first: on Windows a
+    // running plugin's working directory cannot be removed or replaced by `install`.
+    let mut overwrite_ids = Vec::new();
+    for spec in &body.specs {
+        let local = spec.strip_prefix("path:").unwrap_or(spec);
+        if spec.starts_with("path:") || local.contains('/') || local.contains('\\') || local.starts_with('.') {
+            let dir = PathBuf::from(local);
+            let dir = if dir.is_absolute() { dir } else { state.config.workspace.join(dir) };
+            if let Ok(manifest) = Manifest::read(&dir).await {
+                overwrite_ids.push(manifest.id);
+            }
+        }
+    }
+    for id in overwrite_ids {
+        let _ = state.plugins.stop(&id).await;
+    }
+    let installed = state
         .packages
         .install(&body.specs, &state.config.workspace)
-        .await?;
+        .await;
     sync_plugins(&state, &[]).await;
+    let report = installed?;
     let _ = state.plugin_events.send(PluginEvent {
         changes: Vec::new(),
     });

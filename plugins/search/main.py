@@ -7,6 +7,15 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
+
+# Keep line-protocol stdio on UTF-8 regardless of OS locale (Chinese Windows defaults to GBK).
+for _s in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        if hasattr(_s, 'reconfigure'):
+            _s.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 def search(args):
     query = args['query'].strip()
     if not query or len(query) > 500:

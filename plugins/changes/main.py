@@ -1,3 +1,13 @@
+import sys
+
+# Keep line-protocol stdio on UTF-8 regardless of OS locale (Chinese Windows defaults to GBK).
+for _s in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        if hasattr(_s, 'reconfigure'):
+            _s.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 """Per-turn change preview: snapshot file baselines during a turn and freeze its diff when it ends.
 
 Cards live after each agent turn in the conversation, showing only the changes made in that turn;

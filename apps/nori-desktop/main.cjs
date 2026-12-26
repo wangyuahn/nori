@@ -73,6 +73,12 @@ async function startServer() {
   const root = process.env.NORI_HOME || path.join(os.homedir(), '.nori');
   const workspace = process.env.NORI_WORKSPACE || os.homedir();
   const logs = [];
+  const logDir = path.join(root, 'logs');
+  try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
+  const logFile = path.join(logDir, 'server.log');
+  try { if (fs.existsSync(logFile) && fs.statSync(logFile).size > 5 * 1024 * 1024) fs.renameSync(logFile, logFile + '.1'); } catch {}
+  const logStream = fs.createWriteStream(logFile, { flags: 'a' });
+  logStream.write(`\n=== Nori server starting at ${new Date().toISOString()} ===\n`);
   const child = spawn(serverBin, [
     'serve', '--root', root, '--workspace', workspace, '--static', uiDir, '--port', String(port),
   ], {
@@ -85,8 +91,10 @@ async function startServer() {
     const text = chunk.toString();
     logs.push(text);
     if (logs.length > 80) logs.shift();
+    logStream.write(chunk);
     process.stdout.write(chunk);
   };
+  child.on('exit', () => { try { logStream.end(); } catch {} });
   child.stdout.on('data', capture);
   child.stderr.on('data', capture);
   child.on('exit', code => {

@@ -1,3 +1,13 @@
+import sys
+
+# Keep line-protocol stdio on UTF-8 regardless of OS locale (Chinese Windows defaults to GBK).
+for _s in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        if hasattr(_s, 'reconfigure'):
+            _s.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 """Provider configuration stays outside the plugin package and browser storage."""
 import json
 import os
@@ -21,12 +31,12 @@ MODALITIES = ('text', 'image', 'audio', 'video')
 
 
 def load():
-    return json.loads(STORE.read_text()) if STORE.exists() else {}
+    return json.loads(STORE.read_text(encoding='utf-8')) if STORE.exists() else {}
 
 
 def commit(config):
     STORE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.NamedTemporaryFile(mode='w', dir=STORE.parent, delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=STORE.parent, delete=False) as tmp:
         json.dump(config, tmp, ensure_ascii=False, indent=2)
     os.replace(tmp.name, STORE)
 
@@ -223,8 +233,11 @@ if __name__ == '__main__':
             output({'error':str(exc) if isinstance(exc, ValueError) else '服务商响应异常：' + type(exc).__name__})
     else:
         for line in sys.stdin:
-            msg = json.loads(line)
+            msg = {}
             try:
+                msg = json.loads(line)
+                if not isinstance(msg, dict):
+                    continue
                 if msg['type']=='describe':
                     output(dict(type='describe',model_provider=True))
                 elif msg.get('method')=='provider_config':

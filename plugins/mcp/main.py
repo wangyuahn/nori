@@ -1,3 +1,13 @@
+import sys
+
+# Keep line-protocol stdio on UTF-8 regardless of OS locale (Chinese Windows defaults to GBK).
+for _s in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        if hasattr(_s, 'reconfigure'):
+            _s.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 """Expose tools from explicitly configured local MCP servers. No shell expansion."""
 import asyncio
 import json

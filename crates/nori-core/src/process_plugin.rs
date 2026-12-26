@@ -20,7 +20,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -71,6 +71,7 @@ struct Channel {
     stdin: Mutex<ChildStdin>,
     pending: PendingMap,
     next_id: AtomicU64,
+    alive: Arc<AtomicBool>,
 }
 
 pub struct ProcessPlugin {
@@ -89,13 +90,18 @@ pub struct ProcessPlugin {
 impl ProcessPlugin {
     /// Start the process and ask it what it provides.
     pub async fn spawn(spec: ProcessPluginSpec) -> CoreResult<Arc<dyn Plugin>> {
+        Ok(Self::spawn_handle(spec).await?)
+    }
+
+    pub(crate) async fn spawn_handle(spec: ProcessPluginSpec) -> CoreResult<Arc<Self>> {
         let program = spec
             .command
             .first()
             .filter(|program| !program.trim().is_empty())
             .ok_or_else(|| CoreError::Plugin(format!("plugin `{}` has no command", spec.id)))?;
         let program = resolve_program(&spec.dir, program);
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(&spec.command[1..])
             .current_dir(&spec.dir)
             .env("NORI_PLUGIN_ID", &spec.id)
@@ -103,11 +109,15 @@ impl ProcessPlugin {
             .env("NORI_PLUGIN_DIR", &spec.dir)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .envs(&spec.env)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console popups or console-close signals.
+        let mut child = command.spawn()
             .map_err(|error| {
                 CoreError::Plugin(format!("plugin `{}` did not start: {error}", spec.id))
             })?;
@@ -121,6 +131,8 @@ impl ProcessPlugin {
             .ok_or_else(|| CoreError::Plugin("plugin stdout is missing".into()))?;
         let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
         let reader_pending = pending.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = alive.clone();
         tokio::spawn(async move {
             let mut stdout = BufReader::new(stdout);
             loop {
@@ -155,6 +167,7 @@ impl ProcessPlugin {
                     }
                 }
             }
+            reader_alive.store(false, Ordering::Relaxed);
             lock_map(&reader_pending).clear();
         });
         let channel = Arc::new(Channel {
@@ -162,6 +175,7 @@ impl ProcessPlugin {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
+            alive,
         });
 
         let described = tokio::time::timeout(
@@ -236,6 +250,10 @@ impl ProcessPlugin {
             prompts,
             catalog: Arc::new(tokio::sync::Mutex::new(None)),
         }))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.channel.alive.load(Ordering::Relaxed)
     }
 }
 
@@ -321,17 +339,21 @@ impl crate::Model for ProcessProvider {
     async fn stream(&self, request: crate::ModelRequest) -> CoreResult<crate::ModelEventStream> {
         // One cancellable worker per stream: simultaneous activities must not lock the config channel.
         let spec = &self.spec;
-        let mut child = Command::new(resolve_program(&spec.dir, &spec.command[0]))
-            .args(&spec.command[1..])
+        let mut pcmd = Command::new(resolve_program(&spec.dir, &spec.command[0]));
+        pcmd.args(&spec.command[1..])
             .arg("--model-stream")
             .current_dir(&spec.dir)
             .envs(&spec.env)
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
             .env("NORI_PLUGIN_ID", &spec.id)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
+            .stdout(Stdio::piped());
+        #[cfg(windows)]
+        pcmd.creation_flags(0x0800_0000);
+        let mut child = pcmd.spawn()
             .map_err(|e| CoreError::Model(e.to_string()))?;
         let payload = serde_json::to_vec(&request).map_err(|e| CoreError::Model(e.to_string()))?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -454,11 +476,11 @@ async fn request(
         stdin
             .write_all(&line)
             .await
-            .map_err(|error| CoreError::Plugin(format!("plugin is not accepting input: {error}")))?;
+            .map_err(|error| { channel.alive.store(false, Ordering::Relaxed); CoreError::Plugin(format!("plugin is not accepting input: {error}")) })?;
         stdin
             .flush()
             .await
-            .map_err(|error| CoreError::Plugin(format!("plugin is not accepting input: {error}")))?;
+            .map_err(|error| { channel.alive.store(false, Ordering::Relaxed); CoreError::Plugin(format!("plugin is not accepting input: {error}")) })?;
     }
     while let Some(value) = rx.recv().await {
         match value["type"].as_str() {
@@ -480,6 +502,7 @@ async fn request(
             _ => {}
         }
     }
+    channel.alive.store(false, Ordering::Relaxed);
     Err(CoreError::Plugin("the plugin process exited".into()))
 }
 

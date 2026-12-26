@@ -10,6 +10,7 @@ use crate::{CoreResult, PluginRegistry, ProcessPlugin, ProcessPluginSpec};
 pub struct PluginHost {
     registry: Arc<RwLock<PluginRegistry>>,
     running: Mutex<BTreeMap<String, ProcessPluginSpec>>,
+    handles: Mutex<BTreeMap<String, Arc<ProcessPlugin>>>,
 }
 
 impl PluginHost {
@@ -17,6 +18,7 @@ impl PluginHost {
         Self {
             registry,
             running: Mutex::new(BTreeMap::new()),
+            handles: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -27,14 +29,16 @@ impl PluginHost {
     /// Start a plugin, replacing a running one with the same id.
     pub async fn start(&self, spec: ProcessPluginSpec) -> CoreResult<()> {
         // Keep the live registration until the replacement has completed describe.
-        let plugin = ProcessPlugin::spawn(spec.clone()).await?;
-        self.registry.write().await.replace(plugin)?;
+        let plugin = ProcessPlugin::spawn_handle(spec.clone()).await?;
+        self.registry.write().await.replace(plugin.clone())?;
+        self.handles.lock().await.insert(spec.id.clone(), plugin);
         self.running.lock().await.insert(spec.id.clone(), spec);
         Ok(())
     }
 
     pub async fn stop(&self, id: &str) -> CoreResult<bool> {
         let removed = self.running.lock().await.remove(id).is_some();
+        self.handles.lock().await.remove(id);
         self.registry.write().await.unregister(id);
         Ok(removed)
     }
@@ -73,6 +77,17 @@ impl PluginHost {
 
     pub async fn running(&self) -> Vec<String> {
         self.running.lock().await.keys().cloned().collect()
+    }
+
+    /// Ids of running entries whose child process has exited or closed its pipe.
+    pub async fn dead_running(&self) -> Vec<String> {
+        let handles = self.handles.lock().await;
+        let running = self.running.lock().await;
+        running
+            .keys()
+            .filter(|id| handles.get(*id).is_some_and(|handle| !handle.is_alive()))
+            .cloned()
+            .collect()
     }
 
     pub async fn stop_all(&self) {
