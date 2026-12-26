@@ -389,11 +389,36 @@ pub(crate) async fn write_private_atomic(path: &Path, raw: &[u8]) -> std::io::Re
         let _ = fs::remove_file(&temp).await;
         return Err(error);
     }
-    if let Err(error) = fs::rename(&temp, path).await {
+    if let Err(error) = rename_replace_retry(&temp, path).await {
         let _ = fs::remove_file(&temp).await;
         return Err(error);
     }
     Ok(())
+}
+
+async fn rename_replace_retry(temp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, dest).await
+    }
+    #[cfg(windows)]
+    {
+        let started = std::time::Instant::now();
+        let mut delay_ms = 25u64;
+        loop {
+            match fs::rename(temp, dest).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let retryable = matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183));
+                    if !retryable || started.elapsed() >= std::time::Duration::from_secs(2) {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    delay_ms = (delay_ms + 25).min(250);
+                }
+            }
+        }
+    }
 }
 
 async fn write_atomic(path: &Path, raw: &[u8]) -> CoreResult<()> {
@@ -825,5 +850,49 @@ mod tests {
         assert!(context.open_tool_calls().is_empty());
         assert_eq!(context.items()[2].tool_call_id.as_deref(), Some("b"));
         assert!(context.items()[2].is_error);
+    }
+
+    #[tokio::test]
+    async fn concurrent_atomic_writes_and_reads_leave_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("nori-atomic-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("transcript.json");
+        write_private_atomic(&target, b"initial").await.unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let target = target.clone();
+            handles.push(tokio::spawn(async move {
+                for _ in 0..400 {
+                    let raw = fs::read(&target).await.unwrap();
+                    assert!(!raw.is_empty());
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        for writer in 0..4 {
+            let target = target.clone();
+            handles.push(tokio::spawn(async move {
+                for round in 0..200 {
+                    let payload = format!("writer-{writer}-round-{round}-{}", "x".repeat(round % 64));
+                    write_private_atomic(&target, payload.as_bytes()).await.unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let mut entries = fs::read_dir(&dir).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !(name.starts_with('.') && name.ends_with(".tmp")),
+                "leftover temp file: {name}"
+            );
+        }
+        assert!(fs::metadata(&target).await.unwrap().is_file());
+        fs::remove_dir_all(&dir).await.unwrap();
     }
 }
