@@ -8,3 +8,4 @@ __pycache__/
 plugins/markdown/src/generated/
 apps/nori-desktop/release/
 apps/nori-desktop/server/
+apps/nori-desktop/bundled-plugins/

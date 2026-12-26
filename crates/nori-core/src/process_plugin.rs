@@ -16,7 +16,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex as StdMutex,
@@ -94,17 +94,14 @@ impl ProcessPlugin {
             .first()
             .filter(|program| !program.trim().is_empty())
             .ok_or_else(|| CoreError::Plugin(format!("plugin `{}` has no command", spec.id)))?;
-        let program = if spec.command[0].contains('/') {
-            spec.dir.join(program)
-        } else {
-            PathBuf::from(program)
-        };
+        let program = resolve_program(&spec.dir, program);
         let mut child = Command::new(program)
             .args(&spec.command[1..])
             .current_dir(&spec.dir)
             .env("NORI_PLUGIN_ID", &spec.id)
             .env("NORI_PLUGIN_VERSION", &spec.version)
             .env("NORI_PLUGIN_DIR", &spec.dir)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .envs(&spec.env)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -324,11 +321,12 @@ impl crate::Model for ProcessProvider {
     async fn stream(&self, request: crate::ModelRequest) -> CoreResult<crate::ModelEventStream> {
         // One cancellable worker per stream: simultaneous activities must not lock the config channel.
         let spec = &self.spec;
-        let mut child = Command::new(&spec.command[0])
+        let mut child = Command::new(resolve_program(&spec.dir, &spec.command[0]))
             .args(&spec.command[1..])
             .arg("--model-stream")
             .current_dir(&spec.dir)
             .envs(&spec.env)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("NORI_PLUGIN_ID", &spec.id)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -402,6 +400,25 @@ impl crate::Model for ProcessProvider {
             .and_then(|entry| entry["context"].as_u64())
             .filter(|window| *window > 0)
     }
+}
+
+fn command_on_path(name: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|dir| {
+        dir.join(name).is_file() || (cfg!(windows) && dir.join(format!("{name}.exe")).is_file())
+    })
+}
+
+/// Resolves a plugin entry program. Windows' official Python often installs `python` without a
+/// `python3` alias on PATH; fall back to `python` rather than failing to launch every plugin.
+fn resolve_program(dir: &Path, program: &str) -> PathBuf {
+    if program.contains('/') || program.contains('\\') {
+        return dir.join(program);
+    }
+    if program == "python3" && !command_on_path("python3") && command_on_path("python") {
+        return PathBuf::from("python");
+    }
+    PathBuf::from(program)
 }
 
 struct PendingCleanup(PendingMap, String);

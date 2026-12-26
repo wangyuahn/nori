@@ -31,7 +31,10 @@ function serverPaths() {
   const uiDir = process.env.NORI_UI_DIR || (app.isPackaged
     ? path.join(process.resourcesPath, 'ui')
     : path.resolve(__dirname, '../nori-ui/dist'));
-  return { serverBin, uiDir };
+  const pluginsDir = process.env.NORI_BUNDLED_PLUGINS || (app.isPackaged
+    ? path.join(process.resourcesPath, 'plugins')
+    : path.resolve(__dirname, 'bundled-plugins'));
+  return { serverBin, uiDir, pluginsDir };
 }
 
 function waitForServer(port, child, logs) {
@@ -66,14 +69,14 @@ function waitForServer(port, child, logs) {
 
 async function startServer() {
   const port = await freePort();
-  const { serverBin, uiDir } = serverPaths();
+  const { serverBin, uiDir, pluginsDir } = serverPaths();
   const root = process.env.NORI_HOME || path.join(os.homedir(), '.nori');
   const workspace = process.env.NORI_WORKSPACE || os.homedir();
   const logs = [];
   const child = spawn(serverBin, [
     'serve', '--root', root, '--workspace', workspace, '--static', uiDir, '--port', String(port),
   ], {
-    env: { ...process.env, NORI_HOME: root, NORI_WORKSPACE: workspace },
+    env: { ...process.env, NORI_HOME: root, NORI_WORKSPACE: workspace, ...(fs.existsSync(pluginsDir) ? { NORI_BUNDLED_PLUGINS: pluginsDir } : {}) },
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   });

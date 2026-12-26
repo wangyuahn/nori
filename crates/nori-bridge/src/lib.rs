@@ -299,8 +299,80 @@ pub async fn build(config: BridgeConfig) -> Result<Shared, BuildError> {
     for extension in &state.extensions {
         extension.on_start(&state);
     }
+    seed_bundled_plugins(&state).await;
     sync_plugins(&state, &[]).await;
     Ok(state)
+}
+
+/// Install plugins shipped inside a desktop/CLI bundle into the user's package store on first run.
+/// Triggered by `NORI_BUNDLED_PLUGINS` pointing at a directory of `<id>/plugin.toml` folders. Installs
+/// by copying (never symlinks, which fail without privileges on Windows), skips plugins the user has
+/// already installed or previously uninstalled from the bundle, and never fails server startup.
+async fn seed_bundled_plugins(state: &Shared) {
+    let Some(dir) = std::env::var_os("NORI_BUNDLED_PLUGINS").map(PathBuf::from) else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    let marker_path = state.packages.root().join("bundled-seeded.json");
+    let mut seeded: Vec<String> = match tokio::fs::read(&marker_path).await {
+        Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let mut entries: Vec<PathBuf> = Vec::new();
+    match tokio::fs::read_dir(&dir).await {
+        Ok(mut rd) => loop {
+            match rd.next_entry().await {
+                Ok(Some(entry)) => {
+                    if entry.path().is_dir() {
+                        entries.push(entry.path());
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("bundled plugins directory read stopped: {error}");
+                    break;
+                }
+            }
+        },
+        Err(error) => {
+            eprintln!("cannot read bundled plugins dir {}: {error}", dir.display());
+            return;
+        }
+    }
+    entries.sort();
+    let mut changed = false;
+    for entry in entries {
+        if !entry.join("plugin.toml").is_file() {
+            continue;
+        }
+        let Ok(manifest) = Manifest::read(&entry).await else {
+            continue;
+        };
+        let id = manifest.id;
+        if seeded.iter().any(|s| s == &id) || state.packages.get(&id).await.is_some() {
+            continue;
+        }
+        let spec = format!("path:{}", entry.display());
+        match state.packages.install(&[spec], &dir).await {
+            Ok(_) => {
+                seeded.push(id);
+                changed = true;
+            }
+            Err(error) => eprintln!("failed to install bundled plugin `{id}`: {error}"),
+        }
+    }
+    if changed {
+        match serde_json::to_vec(&seeded) {
+            Ok(bytes) => {
+                if let Err(error) = tokio::fs::write(&marker_path, bytes).await {
+                    eprintln!("cannot write bundled-seeded marker: {error}");
+                }
+            }
+            Err(error) => eprintln!("cannot encode bundled-seeded marker: {error}"),
+        }
+    }
 }
 
 pub fn router(state: Shared) -> Router {

@@ -1,4 +1,5 @@
 appId: dev.nori.desktop
+beforePack: scripts/bundle-plugins.cjs
 productName: Nori
 npmRebuild: false
 nodeGypRebuild: false
@@ -18,6 +19,8 @@ extraResources:
     to: server
   - from: ../nori-ui/dist
     to: ui
+  - from: bundled-plugins
+    to: plugins
 
 linux:
   syncDesktopName: true
