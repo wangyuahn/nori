@@ -430,7 +430,7 @@ export function NoriApp() {
       <button className="btn-icon small" type="button" aria-label="关闭提示" onClick={() => setNotice('')}><X size={13}/></button>
     </div>}
     <div className="workspace">
-      <header className="top-bar">
+      <header className="top-bar" data-drag-region="true">
         <button className="brand" title="对话" onClick={()=>navigate(HOME_ROUTE)}><img src="/nori.png" alt="Nori"/><span>Nori</span></button>
         <i className="status-dot" title={offline?'服务已断开':working?'处理中':'已连接'} data-status={offline?'failed':working?'running':'ready'}/>
         {Object.entries(runtime?.profiles??{}).map(([id,p])=><button key={id} className="profile-tab" aria-pressed={home && current?.profile===id} onClick={()=>void openProfile(id,p.label)}>{p.label}</button>)}

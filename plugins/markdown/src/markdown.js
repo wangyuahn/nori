@@ -2,8 +2,8 @@
  * The Markdown engine of the plugin: CommonMark, plus GitHub's tables, task lists, strikethrough and
  * autolinks, footnotes, highlighted code, and LaTeX formulas in every delimiter a model writes them in.
  *
- * Model output is untrusted, so raw HTML stays off, links open in a new tab, and an image is drawn as
- * a link instead of being fetched on its own.
+ * Model output is untrusted, so raw HTML stays off, only http(s)/mailto links open in a new tab, and an
+ * http(s) image is drawn as a link instead of being fetched on its own.
  */
 import MarkdownIt from 'markdown-it';
 import footnote from 'markdown-it-footnote';
@@ -207,15 +207,13 @@ function aloneOnItsLines(source, start, end) {
 }
 
 const SAFE_LINK_PREFIX = /^(?:https?:\/\/|mailto:)/i;
-const LINK_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
-const WINDOWS_DRIVE = /^[a-z]:[\\/]/i;
 
 function isAllowedLink(href) {
   const value = (href ?? '').trim();
-  return SAFE_LINK_PREFIX.test(value) || (!LINK_SCHEME.test(value) && !WINDOWS_DRIVE.test(value));
+  return SAFE_LINK_PREFIX.test(value) || value.startsWith('#');
 }
 
-/** Links to local or OS protocols become plain spans; both ends must change so tags stay paired. */
+/** Only http(s), mailto and in-page #anchors stay links; other targets become paired spans. */
 function linkWhitelist(state) {
   const visit = tokens => {
     const openLinks = [];
@@ -284,11 +282,11 @@ export function createMarkdown() {
   md.renderer.rules.math_inline = (tokens, index) => renderMath(tokens[index].content, tokens[index].meta.display);
   md.renderer.rules.math_block = (tokens, index) => `${renderMath(tokens[index].content, true)}\n`;
 
-  // The reply is not part of the page: a link leaves it, and an image is a link, so nothing is fetched
-  // until the reader chooses to.
+  // The reply is not part of the page: web and mail links leave it, in-page anchors stay put, and an
+  // http(s) image is a link instead of being fetched until the reader chooses to.
   md.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
     const token = tokens[index];
-    if (token.tag === 'a') {
+    if (token.tag === 'a' && SAFE_LINK_PREFIX.test((token.attrGet('href') ?? '').trim())) {
       token.attrSet('target', '_blank');
       token.attrSet('rel', 'noopener noreferrer');
     }
@@ -298,7 +296,10 @@ export function createMarkdown() {
     const token = tokens[index];
     const source = token.attrGet('src') ?? '';
     const label = token.content || token.attrGet('title') || source;
-    return `<a class="md-image" href="${escapeHtml(source)}" target="_blank" rel="noreferrer">${escapeHtml(label)}</a>`;
+    if (/^https?:\/\//i.test(source.trim())) {
+      return `<a class="md-image" href="${escapeHtml(source)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`;
+    }
+    return `<span class="md-image">${escapeHtml(label)}</span>`;
   };
 
   // A wide table scrolls on its own instead of stretching the whole reply.

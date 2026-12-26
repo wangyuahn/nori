@@ -77,7 +77,13 @@ export function PythonRuntimeBanner() {
       }
     } catch (error) {
       if (!mountedRef.current) return;
-      setFeedback({ kind: 'error', text: `重新检测失败：${error instanceof Error ? error.message : String(error)}` });
+      const isTimeout = error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
+      setFeedback({
+        kind: 'error',
+        text: isTimeout
+          ? '重新检测超时，请确认 Python 已正确安装后重试'
+          : `重新检测失败：${error instanceof Error ? error.message : String(error)}`,
+      });
     } finally {
       if (mountedRef.current) setBusy(false);
     }
