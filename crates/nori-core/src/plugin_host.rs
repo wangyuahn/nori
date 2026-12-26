@@ -11,6 +11,7 @@ pub struct PluginHost {
     registry: Arc<RwLock<PluginRegistry>>,
     running: Mutex<BTreeMap<String, ProcessPluginSpec>>,
     handles: Mutex<BTreeMap<String, Arc<ProcessPlugin>>>,
+    lifecycle: Mutex<()>,
 }
 
 impl PluginHost {
@@ -19,6 +20,7 @@ impl PluginHost {
             registry,
             running: Mutex::new(BTreeMap::new()),
             handles: Mutex::new(BTreeMap::new()),
+            lifecycle: Mutex::new(()),
         }
     }
 
@@ -28,19 +30,34 @@ impl PluginHost {
 
     /// Start a plugin, replacing a running one with the same id.
     pub async fn start(&self, spec: ProcessPluginSpec) -> CoreResult<()> {
-        // Keep the live registration until the replacement has completed describe.
-        let plugin = ProcessPlugin::spawn_handle(spec.clone()).await?;
-        self.registry.write().await.replace(plugin.clone())?;
+        let _guard = self.lifecycle.lock().await;
+        // Stop the old process before spawning so it releases package directory locks on Windows.
+        let old = self.handles.lock().await.get(&spec.id).cloned();
+        if let Some(old) = &old {
+            old.shutdown().await;
+        }
+        let plugin = match ProcessPlugin::spawn_handle(spec.clone()).await {
+            Ok(plugin) => plugin,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = self.registry.write().await.replace(plugin.clone()) {
+            plugin.shutdown().await;
+            return Err(error);
+        }
         self.handles.lock().await.insert(spec.id.clone(), plugin);
         self.running.lock().await.insert(spec.id.clone(), spec);
         Ok(())
     }
 
     pub async fn stop(&self, id: &str) -> CoreResult<bool> {
+        let _guard = self.lifecycle.lock().await;
+        let handle = self.handles.lock().await.remove(id);
         let removed = self.running.lock().await.remove(id).is_some();
-        self.handles.lock().await.remove(id);
         self.registry.write().await.unregister(id);
-        Ok(removed)
+        if let Some(handle) = &handle {
+            handle.shutdown().await;
+        }
+        Ok(removed || handle.is_some())
     }
 
     pub async fn restart(&self, id: &str) -> CoreResult<()> {

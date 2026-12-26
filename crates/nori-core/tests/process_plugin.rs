@@ -351,3 +351,318 @@ async fn cancelling_a_slow_plugin_tool_drops_events_sender_immediately() {
     let after = tokio::time::timeout(std::time::Duration::from_millis(800), events_rx.recv()).await;
     assert!(matches!(after, Ok(None)), "events channel must close right after tool cancellation, got {after:?}");
 }
+
+const BIG_SCRIPT: &str = r#"
+import json, sys, time, threading
+lock = threading.Lock()
+def out(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def handle(msg):
+    args = msg.get("arguments", {})
+    time.sleep(args.get("sleep", 0))
+    text = args.get("text", "")
+    out({"type": "result", "id": msg["id"], "content": "%s|%d|%s" % (args.get("tag", ""), len(text), text[-16:])})
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [{"name": "big_echo", "description": "Echo metadata.", "parameters": {"type": "object"}}], "hooks": []})
+    elif msg.get("method") == "tool":
+        threading.Thread(target=handle, args=(msg,), daemon=True).start()
+"#;
+
+#[tokio::test]
+async fn large_concurrent_requests_survive_timeouts_without_stream_corruption() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("big");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), BIG_SCRIPT).unwrap();
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "big".into();
+    plugin_spec.command = vec!["python3".into(), "plugin.py".into()];
+    let plugin = nori_core::ProcessPlugin::spawn(plugin_spec).await.unwrap();
+    let tool = plugin.tools().into_iter().next().unwrap();
+
+    let make_ctx = |id: &str| nori_core::ToolContext {
+        session_id: nori_core::SessionId::new(),
+        workspace: dir.path().to_path_buf(),
+        session_dir: dir.path().to_path_buf(),
+        call_id: id.to_owned(),
+        cancellation: CancellationToken::new(),
+        events: mpsc::unbounded_channel().0,
+    };
+
+    let mut calls = Vec::new();
+    for i in 0..16 {
+        let tool = tool.clone();
+        let ctx = make_ctx(&format!("burst-{i}"));
+        let text = format!("payload-{i}-") + &"x".repeat(260_000);
+        let tag = format!("tag-{i}");
+        let expected = format!("{}|{}|{}", tag, text.len(), &text[text.len() - 16..]);
+        calls.push(tokio::spawn(async move {
+            let exec = tool.execute(ctx, json!({"text": text, "tag": tag, "sleep": 0.25}));
+            if i % 2 == 0 {
+                let cancelled = tokio::time::timeout(std::time::Duration::from_millis(40), exec).await;
+                assert!(cancelled.is_err(), "short timeout should have cancelled request {i}");
+            } else {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(10), exec)
+                    .await
+                    .expect("uncancelled large request timed out")
+                    .unwrap();
+                assert_eq!(result.content, expected, "mismatched reply for request {i}");
+            }
+        }));
+    }
+    for task in calls {
+        task.await.unwrap();
+    }
+
+    let mut followups = Vec::new();
+    for i in 0..20 {
+        let tool = tool.clone();
+        let ctx = make_ctx(&format!("after-{i}"));
+        let text = format!("after-cancel-{i}-") + &"y".repeat(240_000);
+        let tag = format!("after-{i}");
+        let expected = format!("{}|{}|{}", tag, text.len(), &text[text.len() - 16..]);
+        followups.push(tokio::spawn(async move {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tool.execute(ctx, json!({"text": text, "tag": tag, "sleep": 0})),
+            )
+            .await
+            .expect("follow-up timed out")
+            .unwrap();
+            assert_eq!(result.content, expected);
+        }));
+    }
+    for task in followups {
+        task.await.unwrap();
+    }
+}
+
+const STUBBORN_SCRIPT: &str = r#"
+import json, os, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+(root / ("pid-" + os.environ["NORI_PLUGIN_VERSION"] + ".txt")).write_text(str(os.getpid()))
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        out({"type": "describe", "tools": [{"name": "ping", "description": "Ping.", "parameters": {"type": "object"}}], "hooks": ["turn_started"]})
+    elif msg.get("type") == "call":
+        out({"type": "result", "id": msg.get("id"), "content": "pong", "data": {}})
+# Simulate a plugin that never exits on stdin EOF: the host must kill it explicitly.
+while True:
+    time.sleep(0.5)
+"#;
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_host_stop_and_replace_kill_child_despite_external_handles() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("stubborn");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), STUBBORN_SCRIPT).unwrap();
+
+    let registry = Arc::new(tokio::sync::RwLock::new(nori_core::PluginRegistry::default()));
+    let host = PluginHost::new(registry.clone());
+    let versioned_spec = |version: &str| {
+        let mut s = spec(&plugin_dir);
+        s.id = "stubborn".into();
+        s.version = version.into();
+        s.command = vec![
+            "python3".into(),
+            "plugin.py".into(),
+            dir.path().display().to_string(),
+        ];
+        s
+    };
+    let read_pid = |version: &str| -> i32 {
+        std::fs::read_to_string(dir.path().join(format!("pid-{version}.txt")))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+
+    host.start(versioned_spec("1.0.0")).await.unwrap();
+    let pid1 = read_pid("1.0.0");
+    assert!(pid_alive(pid1));
+    let old_plugin = registry.read().await.plugin("stubborn").unwrap();
+    let old_tools = old_plugin.tools();
+    let old_hooks = registry.read().await.hooks_for(None);
+    assert!(!old_hooks.is_empty());
+
+    assert!(host.stop("stubborn").await.unwrap());
+    assert!(host.running().await.is_empty());
+    assert!(host.dead_running().await.is_empty());
+    assert!(!pid_alive(pid1), "child {pid1} must be dead after PluginHost::stop returns");
+    assert!(
+        !registry.read().await.manifests().iter().any(|m| m.id == "stubborn")
+    );
+    let ctx = nori_core::ToolContext {
+        session_id: nori_core::SessionId::new(),
+        workspace: dir.path().to_path_buf(),
+        session_dir: dir.path().to_path_buf(),
+        call_id: "after-stop".into(),
+        cancellation: CancellationToken::new(),
+        events: mpsc::unbounded_channel().0,
+    };
+    let stale = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        old_tools[0].execute(ctx, json!({})),
+    )
+    .await
+    .expect("stale tool should fail fast");
+    assert!(stale.is_err());
+    drop(old_hooks);
+    drop(old_plugin);
+
+    host.start(versioned_spec("2.0.0")).await.unwrap();
+    let pid2 = read_pid("2.0.0");
+    assert!(pid_alive(pid2));
+    host.start(versioned_spec("3.0.0")).await.unwrap();
+    let pid3 = read_pid("3.0.0");
+    assert_ne!(pid2, pid3);
+    assert!(!pid_alive(pid2), "replaced child {pid2} must be killed by PluginHost::start");
+    assert!(pid_alive(pid3));
+    host.stop_all().await;
+    assert!(!pid_alive(pid3));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn python_probe_skips_fake_python3_and_honors_nori_python() {
+    use std::os::unix::fs::PermissionsExt;
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_python = fake_bin.join("python3");
+    std::fs::write(&fake_python, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plugin_dir = dir.path().join("probe-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), SCRIPT).unwrap();
+    std::fs::write(plugin_dir.join("mode.txt"), "upper").unwrap();
+
+    // PATH has a broken exit(1) python3 first: real spawn probing must skip it.
+    let mut path_spec = spec(&plugin_dir);
+    path_spec.command = vec!["python3".into(), "plugin.py".into()];
+    let real_path = std::env::var("PATH").unwrap();
+    path_spec.env.insert(
+        "PATH".into(),
+        format!("{}:{}", fake_bin.display(), real_path),
+    );
+    let plugin = nori_core::ProcessPlugin::spawn(path_spec).await.unwrap();
+    let tool = plugin.tools().into_iter().next().unwrap();
+    let make_ctx = |call_id: &str| nori_core::ToolContext {
+        session_id: nori_core::SessionId::new(),
+        workspace: dir.path().to_path_buf(),
+        session_dir: dir.path().to_path_buf(),
+        call_id: call_id.to_owned(),
+        cancellation: CancellationToken::new(),
+        events: mpsc::unbounded_channel().0,
+    };
+    assert_eq!(tool.execute(make_ctx("c1"), json!({"text": "hi"})).await.unwrap().content, "HI");
+
+    // NORI_PYTHON (via spec.env) points at the real interpreter and wins even when PATH only has the stub.
+    let real_python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("python3"))
+        .find(|p| p.is_file() && !p.starts_with(&fake_bin))
+        .unwrap();
+    let mut nori_spec = spec(&plugin_dir);
+    nori_spec.command = vec!["python3".into(), "plugin.py".into()];
+    nori_spec.env.insert("PATH".into(), fake_bin.display().to_string());
+    nori_spec
+        .env
+        .insert("NORI_PYTHON".into(), real_python.display().to_string());
+    let plugin2 = nori_core::ProcessPlugin::spawn(nori_spec).await.unwrap();
+    let tool2 = plugin2.tools().into_iter().next().unwrap();
+    assert_eq!(tool2.execute(make_ctx("c2"), json!({"text": "ok"})).await.unwrap().content, "OK");
+}
+
+const STREAM_SCRIPT: &str = r#"
+import json, sys
+if "--model-stream" in sys.argv:
+    sys.stdout.write("Loading backend...\n")
+    sys.stdout.flush()
+    sys.stdout.write('{"text_delta": "streamed ok"}\n')
+    sys.stdout.write('"finished"\n')
+    sys.stdout.flush()
+    sys.exit(0)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        sys.stdout.write(json.dumps({"type": "describe", "tools": [], "hooks": [], "model_provider": True}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({"type": "result", "id": msg.get("id"), "data": {}}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn model_stream_skips_non_json_banner_lines() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("streamer");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), STREAM_SCRIPT).unwrap();
+    let mut stream_spec = spec(&plugin_dir);
+    stream_spec.id = "streamer".into();
+    stream_spec.command = vec!["python3".into(), "plugin.py".into()];
+    let plugin = nori_core::ProcessPlugin::spawn(stream_spec).await.unwrap();
+    let provider = plugin.model_provider().expect("model provider");
+    let request = ModelRequest {
+        session_dir: None,
+        model: None,
+        reasoning_effort: None,
+        system: "sys".into(),
+        items: Vec::new(),
+        tools: Vec::new(),
+    };
+    let mut rx = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        provider.stream(request),
+    )
+    .await
+    .expect("stream start timed out")
+    .unwrap();
+    let mut saw_text = false;
+    let mut saw_finished = false;
+    while let Ok(Some(event)) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+        match event.unwrap() {
+            ModelEvent::TextDelta(text) if text == "streamed ok" => saw_text = true,
+            ModelEvent::Finished => {
+                saw_finished = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_text && saw_finished, "stream did not deliver events past non-JSON banner");
+}

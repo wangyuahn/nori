@@ -174,12 +174,40 @@ impl PluginRegistry {
         Ok(())
     }
 
-    /// Register a plugin in place of one with the same id. The old one is unloaded. This is how a
-    /// running plugin is replaced by its reloaded version.
+    /// Register a plugin in place of one with the same id. The old one is unloaded only after the
+    /// replacement is registered; on failure the previous entry and tools are restored untouched.
     pub fn replace(&mut self, plugin: Arc<dyn Plugin>) -> CoreResult<()> {
         let id = plugin.manifest().id;
-        self.unregister(&id);
-        self.register(plugin)
+        let old_entry = self.entries.remove(&id);
+        let old_tools: Vec<(String, String, i32, Arc<dyn Tool>)> = self
+            .tools
+            .iter()
+            .filter(|(_, tool)| tool.plugin_id == id)
+            .map(|(name, tool)| (name.clone(), tool.plugin_id.clone(), tool.priority, tool.tool.clone()))
+            .collect();
+        self.tools.retain(|_, tool| tool.plugin_id != id);
+        if let Err(error) = self.register(plugin) {
+            self.tools.retain(|_, tool| tool.plugin_id != id);
+            self.entries.remove(&id);
+            for (name, plugin_id, priority, tool) in old_tools {
+                self.tools.insert(
+                    name,
+                    ToolEntry {
+                        plugin_id,
+                        priority,
+                        tool,
+                    },
+                );
+            }
+            if let Some(entry) = old_entry {
+                self.entries.insert(id, entry);
+            }
+            return Err(error);
+        }
+        if let Some(entry) = old_entry {
+            entry.plugin.on_unload();
+        }
+        Ok(())
     }
 
     pub fn unregister(&mut self, plugin_id: &str) {
@@ -406,5 +434,78 @@ mod tests {
         assert_eq!(registry.hooks_for(None).len(), 2);
         assert_eq!(registry.hooks_for(Some("manager")).len(), 2);
         assert_eq!(registry.hooks_for(Some("other")).len(), 2);
+    }
+
+    struct ToolPlugin {
+        id: &'static str,
+        tools: Vec<Arc<dyn Tool>>,
+        unloaded: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Plugin for ToolPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest {
+                id: self.id.into(),
+                version: "1".into(),
+                display_name: self.id.into(),
+                description: String::new(),
+                priority: 0,
+                hooks_global: false,
+            }
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.tools.clone()
+        }
+        fn on_unload(&self) {
+            self.unloaded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn failed_replace_restores_old_entry_without_unloading_it() {
+        let mut registry = PluginRegistry::default();
+        let unloaded_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unloaded_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        registry
+            .register(Arc::new(ToolPlugin {
+                id: "alpha",
+                tools: vec![Arc::new(Named("foo"))],
+                unloaded: unloaded_a.clone(),
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(ToolPlugin {
+                id: "beta",
+                tools: vec![Arc::new(Named("bar"))],
+                unloaded: unloaded_b.clone(),
+            }))
+            .unwrap();
+
+        // `bar` is owned by beta at the same priority, so replacing alpha with it must fail cleanly.
+        let failed = registry.replace(Arc::new(ToolPlugin {
+            id: "alpha",
+            tools: vec![Arc::new(Named("baz")), Arc::new(Named("bar"))],
+            unloaded: unloaded_a.clone(),
+        }));
+        assert!(failed.is_err());
+        assert_eq!(unloaded_a.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(unloaded_b.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(registry.plugin("alpha").is_some());
+        assert!(registry.plugin("beta").is_some());
+        assert_eq!(registry.get_tool("foo").unwrap().name(), "foo");
+        assert!(registry.get_tool("baz").is_none());
+        assert_eq!(registry.get_tool("bar").unwrap().name(), "bar");
+
+        registry
+            .replace(Arc::new(ToolPlugin {
+                id: "alpha",
+                tools: vec![Arc::new(Named("baz"))],
+                unloaded: unloaded_a.clone(),
+            }))
+            .unwrap();
+        assert_eq!(unloaded_a.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(registry.get_tool("foo").is_none());
+        assert_eq!(registry.get_tool("baz").unwrap().name(), "baz");
     }
 }
