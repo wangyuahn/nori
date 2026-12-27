@@ -146,11 +146,15 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
 function caretOf(el: HTMLTextAreaElement): { line: number; col: number; selected: number } {
   const start = el.selectionStart ?? 0;
   const end = el.selectionEnd ?? start;
+  // Read `.value` ONCE into a local string. Inside a loop, reading el.value per char invokes the native
+  // getter thousands of times; during historyUndo on large text that re-extracts the whole DOM text
+  // each time (O(N^2)) and freezes the renderer for seconds.
+  const value = el.value;
   let line = 1;
   for (let i = 0; i < start; i++) {
-    if (el.value.charCodeAt(i) === 10) line++;
+    if (value.charCodeAt(i) === 10) line++;
   }
-  const lastBreak = el.value.lastIndexOf('\n', Math.max(0, start - 1));
+  const lastBreak = value.lastIndexOf('\n', Math.max(0, start - 1));
   return { line, col: start - lastBreak, selected: Math.max(0, end - start) };
 }
 
