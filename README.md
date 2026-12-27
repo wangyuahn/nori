@@ -139,7 +139,7 @@ macOS 包为 ad-hoc 签名（重签修复包内封条）且未经 Apple 公证�
 1. 先正常双击打开一次被拦截后，进入「系统设置 → 隐私与安全性」，在安全性提示处点「仍要打开」（Open Anyway）并确认；
 2. 或在终端执行 `xattr -cr /Applications/Nori.app` 清除隔离属性后再打开。
 
-macOS 安装包按芯片区分：Apple Silicon（M 系列）选 `-arm64.dmg`（如 `Nori-0.3.1-pre.1-arm64.dmg`），Intel 芯片选 `-x64.dmg`。Windows x86_64 下载 `...-x64.exe`（另有 `.msi` 可选），ARM64 设备下载 `-arm64.exe`（仅 NSIS 安装包）；Windows 安装包未签名，SmartScreen 蓝色拦截页点「更多信息」→「仍要运行」即可。Python 插件需系统 Python >= 3.9（推荐 3.11+），会自动跳过 Windows 商店 Python 桩，可用 `NORI_PYTHON` 指定解释器。桌面窗口没有工作目录，工具默认在用户主目录运行，可用 `NORI_WORKSPACE` 指定。
+macOS 安装包按芯片区分：Apple Silicon（M 系列）选 `-arm64.dmg`（如 `Nori-0.3.1-pre.2-arm64.dmg`），Intel 芯片选 `-x64.dmg`。Windows x86_64 下载 `...-x64.exe`（另有 `.msi` 可选），ARM64 设备下载 `-arm64.exe`（仅 NSIS 安装包）；Windows 安装包未签名，SmartScreen 蓝色拦截页点「更多信息」→「仍要运行」即可。Python 插件需系统 Python >= 3.9（推荐 3.11+），会自动跳过 Windows 商店 Python 桩，可用 `NORI_PYTHON` 指定解释器。桌面窗口没有工作目录，工具默认在用户主目录运行，可用 `NORI_WORKSPACE` 指定。
 
 本地构建桌面版（不需要系统 WebKitGTK 开发库，只需要 Rust 工具链和 Node.js）：
 
