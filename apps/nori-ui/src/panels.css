@@ -40,7 +40,9 @@
 .panel-actions { padding: 12px 14px; }
 .panel-stat { color: var(--text-muted); font-size: 12px; margin-right: auto; }
 .context-panel .banner { margin: 0 14px 10px; }
-.context-panel .context-editor { flex: 1; resize: none; margin: 0 14px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font: 13px/1.65 var(--mono); tab-size: 2; }
+.context-panel .context-editor { flex: 1; min-height: 0; resize: none; margin: 0 14px 14px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font: 13px/1.65 var(--mono); tab-size: 2; outline: none; }
+.context-panel .context-editor:focus { border-color: var(--focus); }
+.panel-cursor { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; margin-right: 0; }
 
 /* Native modal windows */
 .app-frame dialog {
@@ -194,35 +196,3 @@ dialog[open].closing::backdrop { animation: backdrop-out .12s ease-in forwards; 
 .command-output { margin: 0; padding: 12px 14px; font: 12.5px/1.6 var(--mono); color: #d7dde5; white-space: pre-wrap; word-break: break-word; }
 
 .btn-icon.active { background: var(--control); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
-
-.context-editor-shell {
-  flex: 1; min-height: 0; overflow: auto; margin: 0 14px 14px;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
-}
-.context-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 100%; align-items: stretch; }
-.context-editor-grid > .context-backdrop,
-.context-editor-grid > .context-overlay-input {
-  grid-area: 1 / 1;
-  margin: 0; border: 0; padding: 12px 12px 12px 0;
-  font-family: var(--mono); font-size: 13px; line-height: 1.65; letter-spacing: normal;
-  tab-size: 2; -moz-tab-size: 2;
-  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
-  box-sizing: border-box;
-}
-.context-backdrop { z-index: 0; pointer-events: none; user-select: none; color: var(--text); }
-.cl-line { display: flex; align-items: flex-start; min-height: 1.65em; }
-.cl-gutter {
-  box-sizing: border-box; flex: 0 0 48px; width: 48px; padding-left: 8px; padding-right: 10px;
-  text-align: right; color: var(--text-muted); opacity: .65; user-select: none;
-  white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums;
-}
-.cl-body { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
-.context-overlay-input {
-  z-index: 1; width: 100%; min-height: 100%; resize: none; outline: none;
-  padding-left: 48px;
-  background: transparent !important; color: transparent; caret-color: var(--text);
-  overflow: hidden; box-shadow: none;
-}
-.context-overlay-input::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); color: transparent; }
-.context-overlay-input:focus { border: 0; box-shadow: none; }
-.context-editor-shell:focus-within { border-color: var(--focus); }

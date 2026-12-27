@@ -19,15 +19,16 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
   const [ready, setReady] = useState(false);
   const dirty = text !== loaded;
   const [wrap, setWrap] = useState(true);
+  const [caret, setCaret] = useState<{ line: number; col: number; selected: number } | null>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
-  const shellRef = useRef<HTMLDivElement>(null);
-  const lines = text.split('\n');
 
   useLayoutEffect(() => {
-    if (!ready) return;
-    if (wrap && shellRef.current) shellRef.current.scrollTop = shellRef.current.scrollHeight;
-    else if (editorRef.current) editorRef.current.scrollTop = editorRef.current.scrollHeight;
-  }, [ready, sessionId, wrap]);
+    if (!ready || !editorRef.current) return;
+    editorRef.current.scrollTop = editorRef.current.scrollHeight;
+    setCaret(caretOf(editorRef.current));
+  }, [ready, sessionId]);
+
+  const syncCaret = (el: HTMLTextAreaElement) => setCaret(caretOf(el));
 
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -113,6 +114,7 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
       <span className="panel-path" title={path}>{path}</span>
       <div className="panel-actions">
         <span className="panel-stat">{dirty ? '未保存' : `${count} 条 · ${text.length} 字符`}</span>
+        {caret && <span className="panel-cursor" aria-live="off">第 {caret.line} 行 · 第 {caret.col} 列{caret.selected > 0 ? ` · 选中 ${caret.selected}` : ''}</span>}
         <button className={`btn-icon${wrap ? ' active' : ''}`} onClick={() => setWrap(v => !v)} disabled={!ready || busy} aria-label={wrap ? '关闭自动换行' : '开启自动换行'} aria-pressed={wrap} title={wrap ? '自动换行已开启（点击关闭）' : '自动换行已关闭（点击开启）'}><WrapText size={16}/></button>
         <button className="btn-icon" onClick={format} disabled={!ready || busy} aria-label="格式化" title="格式化"><Braces size={16}/></button>
         <button className="btn-icon" onClick={() => { if (!dirty || window.confirm('放弃修改并重新读取？')) void load(); }} disabled={busy} aria-label="重新读取" title="重新读取"><RefreshCw size={15}/></button>
@@ -124,35 +126,32 @@ export function ContextPanel({ agent, sessionId, dirtyRef }: ContextPanelProps) 
       <span>{notice.text}</span>
     </div>}
     {sessionId && ready
-      ? wrap
-        ? <div className="context-editor-shell" ref={shellRef}>
-          <div className="context-editor-grid">
-            <div className="context-backdrop" aria-hidden="true">
-              {lines.map((line, i) => <div className="cl-line" key={i}><span className="cl-gutter">{i + 1}</span><span className="cl-body">{line.length ? line : ' '}</span></div>)}
-              <div className="cl-line cl-spacer"><span className="cl-gutter"/><span className="cl-body"> </span></div>
-            </div>
-            <textarea
-              ref={editorRef}
-              className="context-overlay-input"
-              aria-label="上下文文件内容"
-              spellCheck={false}
-              wrap="soft"
-              value={text}
-              onChange={event => { setNotice(null); setText(event.target.value); }}
-            />
-          </div>
-        </div>
-        : <textarea
-          ref={editorRef}
-          className="context-editor"
-          aria-label="上下文文件内容"
-          spellCheck={false}
-          wrap="off"
-          value={text}
-          onChange={event => { setNotice(null); setText(event.target.value); }}
-        />
+      ? <textarea
+        ref={editorRef}
+        className="context-editor"
+        aria-label="上下文文件内容"
+        spellCheck={false}
+        wrap={wrap ? 'soft' : 'off'}
+        value={text}
+        onChange={event => { setNotice(null); setText(event.target.value); syncCaret(event.currentTarget); }}
+        onSelect={event => syncCaret(event.currentTarget)}
+        onClick={event => syncCaret(event.currentTarget)}
+        onKeyUp={event => syncCaret(event.currentTarget)}
+        onFocus={event => syncCaret(event.currentTarget)}
+      />
       : <div className="panel-empty"><FileJson size={28}/>{sessionId ? notice ? '读取失败' : '加载中…' : '还没有会话上下文'}</div>}
   </section>;
+}
+
+function caretOf(el: HTMLTextAreaElement): { line: number; col: number; selected: number } {
+  const start = el.selectionStart ?? 0;
+  const end = el.selectionEnd ?? start;
+  let line = 1;
+  for (let i = 0; i < start; i++) {
+    if (el.value.charCodeAt(i) === 10) line++;
+  }
+  const lastBreak = el.value.lastIndexOf('\n', Math.max(0, start - 1));
+  return { line, col: start - lastBreak, selected: Math.max(0, end - start) };
 }
 
 function message(reason: unknown): string {
