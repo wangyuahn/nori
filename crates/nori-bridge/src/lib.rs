@@ -419,10 +419,11 @@ fn spawn_watchdog(state: &Shared) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Install plugins shipped inside a desktop/CLI bundle into the user's package store on first run.
-/// Triggered by `NORI_BUNDLED_PLUGINS` pointing at a directory of `<id>/plugin.toml` folders. Installs
-/// by copying (never symlinks, which fail without privileges on Windows), skips plugins the user has
-/// already installed or previously uninstalled from the bundle, and never fails server startup.
+/// Install plugins shipped inside a desktop/CLI bundle into the user's package store on first run,
+/// and refresh bundle-managed local copies when a later app bundle ships changed files. Triggered by
+/// `NORI_BUNDLED_PLUGINS` pointing at a directory of `<id>/plugin.toml` folders. Installs by copying
+/// (never symlinks, which fail without privileges on Windows), never overwrites user links/registry
+/// packages or plugins the user uninstalled, preserves enabled/disabled choices, and never fails startup.
 async fn seed_bundled_plugins(state: &Shared) {
     let Some(dir) = std::env::var_os("NORI_BUNDLED_PLUGINS").map(PathBuf::from) else {
         return;
@@ -466,16 +467,48 @@ async fn seed_bundled_plugins(state: &Shared) {
             continue;
         };
         let id = manifest.id;
-        if seeded.iter().any(|s| s == &id) || state.packages.get(&id).await.is_some() {
+        let already_seeded = seeded.iter().any(|s| s == &id);
+        let installed = state.packages.get(&id).await;
+        if installed.is_none() {
+            // Previously seeded and later removed by the user: respect the uninstall.
+            if already_seeded {
+                continue;
+            }
+            let spec = format!("path:{}", entry.display());
+            match state.packages.install(&[spec], &dir).await {
+                Ok(_) => {
+                    seeded.push(id);
+                    changed = true;
+                }
+                Err(error) => eprintln!("failed to install bundled plugin `{id}`: {error}"),
+            }
             continue;
         }
+        let Some(pkg) = installed else { continue };
+        // Refresh only copies that came from an earlier bundle seed and still use a local store copy;
+        // a user's `pkg link`, registry install or custom local path is left alone.
+        if !already_seeded || !is_bundle_local_source(&pkg.source, &id) {
+            continue;
+        }
+        let up_to_date = match state.packages.package_dir(&id).await {
+            Some(installed_dir) => bundled_trees_equal(&entry, &installed_dir),
+            None => false,
+        };
+        if up_to_date {
+            continue;
+        }
+        // Stop a tracked process from an earlier server before replacing files (Windows locks cwd).
+        let _ = state.plugins.stop(&id).await;
         let spec = format!("path:{}", entry.display());
         match state.packages.install(&[spec], &dir).await {
             Ok(_) => {
-                seeded.push(id);
-                changed = true;
+                if !pkg.enabled
+                    && let Err(error) = state.packages.set_enabled(&id, false).await
+                {
+                    eprintln!("failed to keep bundled plugin `{id}` disabled: {error}");
+                }
             }
-            Err(error) => eprintln!("failed to install bundled plugin `{id}`: {error}"),
+            Err(error) => eprintln!("failed to update bundled plugin `{id}`: {error}"),
         }
     }
     if changed {
@@ -488,6 +521,55 @@ async fn seed_bundled_plugins(state: &Shared) {
             Err(error) => eprintln!("cannot encode bundled-seeded marker: {error}"),
         }
     }
+}
+
+/// A `Source::Local` install produced by `seed_bundled_plugins` (`<bundle>/plugins/<id>` or the dev
+/// `<...>/bundled-plugins/<id>` layout), rather than a custom folder the user installed by hand.
+fn is_bundle_local_source(source: &Source, id: &str) -> bool {
+    let Source::Local { path } = source else {
+        return false;
+    };
+    path.file_name().is_some_and(|name| name.to_str() == Some(id))
+        && path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "plugins" || name == "bundled-plugins")
+}
+
+/// Compare package payloads while ignoring Python bytecode caches written into the installed copy.
+fn bundled_trees_equal(left: &Path, right: &Path) -> bool {
+    fn collect(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_str().unwrap_or_default();
+            if name_str == "__pycache__" || name_str == ".DS_Store" {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                collect(root, &path, out)?;
+            } else if file_type.is_file() {
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "pyc" || ext == "pyo")
+                {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.insert(rel.to_path_buf(), std::fs::read(&path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut a = BTreeMap::new();
+    let mut b = BTreeMap::new();
+    collect(left, left, &mut a).is_ok() && collect(right, right, &mut b).is_ok() && a == b
 }
 
 pub fn router(state: Shared) -> Router {

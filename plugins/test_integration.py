@@ -33,6 +33,15 @@ def call(name, **args):
                                 function=dict(name=name, arguments=json.dumps(args)))]}
 
 
+def text_of(message):
+    content = message.get('content')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ''.join(part.get('text', '') for part in content if isinstance(part, dict))
+    return ''
+
+
 class Provider(BaseHTTPRequestHandler):
     requests = []
     steps = []
@@ -51,10 +60,10 @@ class Provider(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.requests.append(body)
         messages = body['messages']
-        if '你是 Manager' in messages[0]['content']:
+        if '你是 Manager' in text_of(messages[0]):
             step = len(self.steps)
             self.steps.append(messages[-1])
-            results = [m['content'] for m in messages if m['role'] == 'tool']
+            results = [text_of(m) for m in messages if m['role'] == 'tool']
             if step == 2:
                 Provider.target = json.loads(results[-1])['id']
             delta = [call('activities'), call('create_activity', title='Project', workspace=self.server.workspace),
@@ -77,7 +86,7 @@ class Provider(BaseHTTPRequestHandler):
                     time.sleep(.05)
                 else:
                     raise AssertionError('Manager did not reload during dispatch')
-            start = max(i for i, m in enumerate(messages) if m['content'] in ('task 1','task 2'))
+            start = max(i for i, m in enumerate(messages) if text_of(m) in ('task 1', 'task 2'))
             n = sum(m['role'] == 'tool' for m in messages[start:])
             delta = [call('mcp_test_echo'), call('web_search',query='nori'),
                      call('write',path='blocked.txt',content='blocked'), {'content': 'final capsule'}][n]
@@ -155,7 +164,7 @@ def run(home):
             assert body['model']=='second' and body['reasoning_effort']=='high'
             tools = {t['function']['name'] for t in body['tools']}
             assert 'write' not in tools
-            if '你是 Manager' in body['messages'][0]['content']:
+            if '你是 Manager' in text_of(body['messages'][0]):
                 assert {'dispatch', 'bash', 'mcp_test_echo', 'web_search'} <= tools
                 assert 'You are a coding agent' not in body['messages'][0]['content']
             else:

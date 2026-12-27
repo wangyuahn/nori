@@ -34,10 +34,10 @@ class FakeTime:
 
 class ManagerFixesTest(unittest.TestCase):
     def setUp(self):
-        main.delegations = 0
+        main.turn_states.clear()
 
     def tearDown(self):
-        main.delegations = 0
+        main.turn_states.clear()
 
     def test_settings_timeout_20_and_retry_on_empty_profiles(self):
         calls = []
@@ -144,6 +144,208 @@ class ManagerFixesTest(unittest.TestCase):
                 mock.patch.object(main, 'activities', return_value=[{'id': 'a1', 'title': '任务A'}]):
             with self.assertRaises(ValueError):
                 main.execute('dispatch', {'id': 'a1', 'text': 'go', 'wait': True}, {})
+
+
+class ManagerAutonomyAndPromptTest(unittest.TestCase):
+    def setUp(self):
+        main.turn_states.clear()
+
+    def tearDown(self):
+        main.turn_states.clear()
+
+    def hook_msg(self, hook, sid, event):
+        return {
+            'type': 'call', 'id': 'h1', 'method': 'hook', 'hook': hook,
+            'payload': {
+                'session': {'session_id': sid, 'workspace': '/tmp'},
+                'event': dict(type=hook, **event),
+            },
+        }
+
+    def before_model(self, sid, level, round_no):
+        system = main.SYSTEM + '\nWorkspace: /tmp\nGlobal choice: ' + level
+        msg = self.hook_msg('before_model', sid, {
+            'round': round_no,
+            'request': {'system': system, 'model': None, 'items': []},
+        })
+        return main.respond(msg)['data']['system']
+
+    def test_before_model_injects_live_autonomy_and_keeps_system_cache_stable(self):
+        def fake_rule_hook(msg, data=None):
+            d = dict(data or {})
+            base = d.get('system') or msg['payload']['event']['request']['system']
+            d['system'] = base + '\n\n## 用户规则\n\n用户自定义规则'
+            return d
+
+        expected = {
+            '低': '用户选择低自主',
+            '中': '用户选择中自主',
+            '高': '用户选择高自主',
+        }
+        with mock.patch.object(rules_engine, 'profile_of', return_value='manager'), \
+                mock.patch.object(rules_engine, 'hook', side_effect=fake_rule_hook), \
+                mock.patch.object(main, 'context_window', return_value=None):
+            for level, contract_phrase in expected.items():
+                s1 = self.before_model('m1', level, 1)
+                s2 = self.before_model('m1', level, 2)
+                self.assertEqual(s1, s2, 'system prompt must not carry changing round counters')
+                block = main.autonomy_system_block(level)
+                self.assertIn('## 当前自主契约（当前设置：' + level + '）', s1)
+                self.assertIn(contract_phrase, s1)
+                self.assertIn(block, s1)
+                self.assertLess(s1.index(block), s1.index('用户自定义规则'))
+                self.assertEqual(main.turn_states['m1']['model_round'], 2)
+                self.assertEqual(main.turn_states['m1']['level'], level)
+
+        with mock.patch.object(rules_engine, 'profile_of', return_value=None), \
+                mock.patch.object(rules_engine, 'hook', side_effect=fake_rule_hook):
+            task_system = self.before_model('task-1', '高', 1)
+            self.assertNotIn('## 当前自主契约（', task_system)
+            self.assertIn('用户自定义规则', task_system)
+
+    def test_turn_state_is_per_session_and_turn_reset_is_isolated(self):
+        def fake_hook(msg, data=None):
+            return dict(data or {})
+
+        with mock.patch.object(rules_engine, 'is_profile_session', side_effect=lambda sid, _: sid.startswith('mgr-')), \
+                mock.patch.object(rules_engine, 'hook', side_effect=fake_hook):
+            main.respond(self.hook_msg('turn_started', 'mgr-1', {'text': 'a'}))
+            main.respond(self.hook_msg('turn_started', 'mgr-1', {'text': 'b'}))
+            main.turn_states['mgr-1']['waves'] = 3
+            main.respond(self.hook_msg('turn_started', 'mgr-2', {'text': 'other manager'}))
+            self.assertEqual(main.turn_states['mgr-1']['waves'], 3, 'another session must not reset this session')
+            self.assertEqual(main.turn_states['mgr-2']['waves'], 0)
+            main.respond(self.hook_msg('turn_finished', 'mgr-2', {}))
+            self.assertNotIn('mgr-2', main.turn_states)
+            self.assertIn('mgr-1', main.turn_states)
+
+    def test_dispatch_counts_waves_not_parallel_calls_and_has_no_small_level_quota(self):
+        tasks = [{'id': 'a1', 'title': 'A', 'summary': ''}, {'id': 'a2', 'title': 'B', 'summary': ''}]
+        current = {'level': '中'}
+
+        def fake_api(path, data=None, method=None, timeout=8):
+            if path == 'settings':
+                return {'settings': {'profile_choices': {'manager': current['level']}}, 'profiles': {'m': {}}}
+            return {'outcome': 'completed', 'reply': '部分完成'}
+
+        with mock.patch.object(main, 'activities', return_value=tasks), \
+                mock.patch.object(main, 'api', side_effect=fake_api):
+            state = main.turn_states.setdefault('mgr', main.new_turn_state('中'))
+            state['model_round'] = 1
+            # Three parallel/async decisions in one model response are ONE supervision wave.
+            first = [main.execute('dispatch', {'id': 'a1' if i % 2 == 0 else 'a2', 'text': '并行任务%d' % i, 'wait': False},
+                                  {'session_id': 'mgr'})
+                     for i in range(3)]
+            self.assertEqual([x['supervision']['delegation_wave'] for x in first], [1, 1, 1])
+            self.assertEqual(first[-1]['supervision']['dispatch_calls'], 3)
+            for x in first:
+                self.assertIn('自动唤醒', x['note'] + x['supervision']['hint'])
+
+            # Medium used to hard-fail at 4 individual dispatch calls; now it can really follow up.
+            for r in range(2, 13):
+                state['model_round'] = r
+                out = main.execute('dispatch', {'id': 'a1', 'text': '第%d批纠偏' % r, 'wait': True},
+                                   {'session_id': 'mgr'})
+            self.assertEqual(out['supervision']['delegation_wave'], 12)
+            self.assertIn('当前中档', out['supervision']['hint'])
+            self.assertNotIn('必须向用户汇报并等待确认', json.dumps(out, ensure_ascii=False))
+
+            # High used to hard-fail at 12 dispatch calls; now it reaches 20 waves easily.
+            current['level'] = '高'
+            state = main.new_turn_state('高')
+            main.turn_states['mgr'] = state
+            for r in range(1, 21):
+                state['model_round'] = r
+                out = main.execute('dispatch', {'id': 'a1', 'text': '高自主第%d批' % r, 'wait': True},
+                                   {'session_id': 'mgr'})
+            self.assertEqual(out['supervision']['delegation_wave'], 20)
+            self.assertEqual(out['supervision']['autonomy'], '高')
+            self.assertIn('当前高档', out['supervision']['hint'])
+
+            # Low guides via prompt consequences rather than hard-blocking a justified continuation.
+            current['level'] = '低'
+            state['model_round'] = 33
+            out = main.execute('dispatch', {'id': 'a1', 'text': '低档新一批', 'wait': True}, {'session_id': 'mgr'})
+            self.assertIn('当前低档', out['supervision']['hint'])
+
+    def test_inflight_tracking_and_async_wait_resolution(self):
+        task = {'id': 'a1', 'title': 'A', 'summary': ''}
+
+        def fake_api(path, data=None, method=None, timeout=8):
+            if path == 'settings':
+                return {'settings': {'profile_choices': {'manager': '高'}}, 'profiles': {'m': {}}}
+            return {'ok': True}
+
+        with mock.patch.object(main, 'activities', return_value=[task]), \
+                mock.patch.object(main, 'api', side_effect=fake_api):
+            out = main.execute('dispatch', {'id': 'a1', 'text': '异步干活', 'wait': False}, {'session_id': 'mgr'})
+            since_ms = out['dispatched_at_ms']
+            self.assertEqual(out['supervision']['inflight_activity_ids'], ['a1'])
+            self.assertIn('wait_activities', out['note'])
+
+            done = {'id': 'a1', 'finished': True, 'running': False, 'outcome': 'completed',
+                    'turn_started_ms': since_ms + 5, 'reply': '完成了'}
+            with mock.patch.object(main, 'activity_result_for', return_value=done):
+                waited = main.execute('wait_activities',
+                                      {'ids': ['a1'], 'since_ms': since_ms, 'timeout_s': 10},
+                                      {'session_id': 'mgr'})
+            self.assertTrue(waited['all_completed'])
+            self.assertNotIn('inflight_activity_ids', waited)
+            self.assertNotIn('a1', main.inflight_ids(main.turn_states['mgr']))
+
+    def test_safety_fuse_is_only_a_fuse_and_allows_same_batch_parallelism(self):
+        state = main.new_turn_state('高')
+        state['model_round'] = 7
+        state['waves'] = main.SAFETY_MAX_WAVES
+        state['wave_keys'] = {('old', r) for r in range(main.SAFETY_MAX_WAVES - 1)}
+        state['wave_keys'].add(('round', 7))
+        # Additional parallel dispatch inside the already-counted batch is still fine.
+        main.check_dispatch_fuse(state)
+        # A brand-new wave after the fuse ceiling is refused with a factual non-confirmation message.
+        state['model_round'] = 8
+        with self.assertRaises(ValueError) as cm:
+            main.check_dispatch_fuse(state)
+        self.assertIn('不代表目标已验收', str(cm.exception))
+        self.assertNotIn('必须向用户汇报并等待确认', str(cm.exception))
+
+    def test_activity_result_keeps_sender_and_failed_partial_reply(self):
+        calls = []
+
+        def fake_api(path, data=None, method=None, timeout=8):
+            calls.append(path)
+            if path.endswith('/journal'):
+                return [
+                    {'kind': 'user', 'text': 'go', 'sender': 'manager', 'started_at_ms': 100},
+                    {'kind': 'assistant', 'text': '已定位到一半：疑似在缓存层'},
+                    {'kind': 'turn_finished', 'result': {'error': 'HTTP 402'}},
+                ]
+            return {'title': 'A', 'status': 'failed', 'last_error': 'HTTP 402'}
+
+        with mock.patch.object(main, 'api', side_effect=fake_api):
+            out = main.activity_result_for({'id': 'a1', 'title': 'A'})
+        self.assertEqual(out['outcome'], 'failed')
+        self.assertTrue(out['finished'])
+        self.assertEqual(out['reply'], '')
+        self.assertIn('已定位到一半', out['partial_reply'])
+        self.assertEqual(out['last_message_sender'], 'manager')
+        self.assertEqual(out['error'], 'HTTP 402')
+
+    def test_wait_schema_and_timeout_clamp_are_explicit(self):
+        tools = {t['name']: t for t in main.DESCRIPTION['tools']}
+        prop = tools['wait_activities']['parameters']['properties']['timeout_s']
+        self.assertEqual(prop['minimum'], 1)
+        self.assertEqual(prop['maximum'], 60)
+        fake_time = FakeTime()
+        with mock.patch.object(main, 'time', fake_time), \
+                mock.patch.object(main, 'activities', return_value=[{'id': 'a1', 'title': 'A'}]), \
+                mock.patch.object(main, 'activity_result_for',
+                                  return_value={'id': 'a1', 'finished': False, 'running': True, 'outcome': None}):
+            out = main.execute('wait_activities', {'ids': ['a1'], 'timeout_s': 1700}, {'session_id': 'mgr'})
+        self.assertTrue(out['timed_out'])
+        self.assertEqual(out['applied_timeout_s'], 60.0)
+        self.assertEqual(out['still_running_ids'], ['a1'])
+        self.assertIn('不是任务失败', out['hint'])
+        self.assertIn('再次调用', out['hint'])
 
 
 class LegacyRulesTest(unittest.TestCase):

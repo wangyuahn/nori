@@ -96,6 +96,14 @@ nori pkg verify                        检查磁盘和 lock.json 是否一致
 | `GET /api/events` | SSE：包有变化时推送 |
 | `GET /pkg/…`、`GET /links/…` | 包里的文件（界面模块从这里加载） |
 
+## 随包分发的默认插件
+
+桌面版和设置了 `NORI_BUNDLED_PLUGINS` 的服务会把随包内置的默认插件（Manager、providers、search、mcp、changes、Markdown）复制安装到包仓库里：
+
+- 首次启动安装缺失的默认插件并记录到 `bundled-seeded.json`；用户预先 `link` 的同名插件不会被覆盖。
+- 应用升级到带新版内置插件的安装包时，凡是**当初由内置种子自动安装、且仍是本地复制来源**的插件，若包内文件与安装包里的新版本不同（忽略 `__pycache__` / `.pyc` 等运行缓存）会自动刷新为新副本；比较的是文件内容而不只是 `version`，因此同一 `plugin.toml` 版本号的内置修复也能送达。
+- 用户自己做的 `link`、从 registry 安装或手动指定的自定义本地目录不会被刷新；用户手动停用的插件刷新后仍保持停用；用户卸载过的内置插件不会被重新装回。
+
 ## 热加载
 
 应用每 1.5 秒检查一次：

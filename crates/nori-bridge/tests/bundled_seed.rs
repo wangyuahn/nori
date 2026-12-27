@@ -65,8 +65,11 @@ async fn call(state: &nori_bridge::Shared, method: &str, path: &str, body: Optio
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn bundled_plugins_seed_once_and_respect_user_choices() {
+    let _env_guard = ENV_LOCK.lock().await;
     if std::process::Command::new("python3").arg("--version").output().is_err() {
         eprintln!("python3 unavailable; skipping");
         return;
@@ -109,4 +112,104 @@ async fn bundled_plugins_seed_once_and_respect_user_choices() {
     assert_eq!(ui["enabled"], false, "user-disabled bundled plugin got re-enabled on restart");
     assert_eq!(arr3.iter().filter(|p| p["id"] == "provx").count(), 1);
     drop(state3);
+    unsafe { std::env::remove_var("NORI_BUNDLED_PLUGINS") };
+}
+
+fn write_ui_plugin(dir: &Path, id: &str, tag: &str) {
+    write_plugin(dir, id, false);
+    std::fs::write(
+        dir.join("ui/index.js"),
+        format!("export default {{ tag: '{tag}' }};\n"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn bundled_plugins_upgrade_refreshes_copies_and_preserves_user_choices() {
+    let _env_guard = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let bundled1 = dir.path().join("app-v1/plugins");
+    let bundled2 = dir.path().join("app-v2/plugins");
+    for id in ["auto", "off", "gone"] {
+        write_ui_plugin(&bundled1.join(id), id, "v1");
+    }
+    write_ui_plugin(&bundled1.join("keep"), "keep", "bundle-v1-keep");
+
+    let user_keep = dir.path().join("user-keep");
+    write_ui_plugin(&user_keep, "keep", "user-linked");
+    let root = dir.path().join("home");
+    let packages = nori_pkg::PackageManager::open(&root).await.unwrap();
+    packages.link(&user_keep).await.unwrap();
+    drop(packages);
+
+    unsafe { std::env::set_var("NORI_BUNDLED_PLUGINS", &bundled1) };
+    let state1 = build_at(&root, dir.path()).await;
+    let plugins1 = call(&state1, "GET", "/api/plugins", None).await;
+    assert_eq!(plugins1.as_array().unwrap().len(), 4, "{plugins1}");
+    call(
+        &state1,
+        "POST",
+        "/api/plugins/off/enable",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    drop(state1);
+
+    // Simulate bytecode caches in the store copy (must not trigger refresh loops) and a user uninstall.
+    {
+        let packages = nori_pkg::PackageManager::open(&root).await.unwrap();
+        let auto_dir = packages.package_dir("auto").await.unwrap();
+        std::fs::create_dir_all(auto_dir.join("__pycache__")).unwrap();
+        std::fs::write(auto_dir.join("__pycache__/main.pyc"), b"bytecode").unwrap();
+        packages.remove("gone").await.unwrap();
+    }
+
+    // App upgrade: same plugin.toml versions, changed payload files; one new bundle default.
+    for id in ["auto", "off"] {
+        write_ui_plugin(&bundled2.join(id), id, "v2");
+    }
+    write_ui_plugin(&bundled2.join("keep"), "keep", "bundle-v2-keep");
+    write_ui_plugin(&bundled2.join("added"), "added", "v2");
+
+    unsafe { std::env::set_var("NORI_BUNDLED_PLUGINS", &bundled2) };
+    let state2 = build_at(&root, dir.path()).await;
+    let plugins2 = call(&state2, "GET", "/api/plugins", None).await;
+    let arr2 = plugins2.as_array().unwrap();
+    let find = |id: &str| arr2.iter().find(|p| p["id"] == id).unwrap().clone();
+    assert_eq!(find("auto")["enabled"], true);
+    assert_eq!(find("off")["enabled"], false, "refresh must not re-enable a disabled plugin");
+    assert_eq!(find("added")["enabled"], true, "new bundle defaults are seeded");
+    assert_eq!(find("keep")["source"]["type"], "link", "user link overwritten by bundle");
+    assert!(arr2.iter().all(|p| p["id"] != "gone"), "user-uninstalled bundled plugin came back: {plugins2}");
+    drop(state2);
+
+    let auto_index = {
+        let packages = nori_pkg::PackageManager::open(&root).await.unwrap();
+        let auto_dir = packages.package_dir("auto").await.unwrap();
+        assert!(std::fs::read_to_string(auto_dir.join("ui/index.js")).unwrap().contains("v2"));
+        let off_dir = packages.package_dir("off").await.unwrap();
+        assert!(std::fs::read_to_string(off_dir.join("ui/index.js")).unwrap().contains("v2"));
+        assert!(!packages.get("off").await.unwrap().enabled);
+        assert!(packages.get("gone").await.is_none());
+        assert!(matches!(
+            packages.get("keep").await.unwrap().source,
+            nori_pkg::Source::Link { .. }
+        ));
+        assert!(std::fs::read_to_string(user_keep.join("ui/index.js")).unwrap().contains("user-linked"));
+        auto_dir.join("ui/index.js")
+    };
+    // Add a fresh __pycache__ to the upgraded store copy and verify steady-state restarts do not reinstall.
+    let auto_store = auto_index.parent().unwrap().parent().unwrap();
+    std::fs::create_dir_all(auto_store.join("__pycache__")).unwrap();
+    std::fs::write(auto_store.join("__pycache__/new.pyc"), b"cache").unwrap();
+    let mtime1 = std::fs::metadata(&auto_index).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let state3 = build_at(&root, dir.path()).await;
+    let mtime2 = std::fs::metadata(&auto_index).unwrap().modified().unwrap();
+    assert_eq!(mtime1, mtime2, "steady-state restart reinstalled an up-to-date bundle copy");
+    let plugins3 = call(&state3, "GET", "/api/plugins", None).await;
+    assert_eq!(plugins3.as_array().unwrap().iter().find(|p| p["id"] == "off").unwrap()["enabled"], false);
+    drop(state3);
+    unsafe { std::env::remove_var("NORI_BUNDLED_PLUGINS") };
 }

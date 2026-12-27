@@ -61,17 +61,31 @@
 
 ## Manager
 
-Manager 使用独立的管理员提示词，开启 `inherit_tools`。明确的小改动可直接在当前工作目录执行，不必新建活动。复杂任务优先复用活动。右键活动或点简介图标可查看、修改 `brief` 所用的同一份简介。委派上限只约束 `dispatch`，不限制直接处理工作。
+Manager 使用独立的管理员提示词（`profile.system`），开启 `inherit_tools`，并在 `before_model` 钩子里按当前 `Global choice` 追加对应的「当前自主契约」。追加的系统块对每个档位是固定文本（不包含每轮变化的计数），放在用户自定义提示词规则之前，因此同一档位内跨模型轮次字节不变、不破坏供应商前缀缓存，也允许用户的 `prompt_rules` / `rules.py` 覆盖或补充。
 
-`activities` 检索普通活动，`projects` 列出目录，`create_activity` 选择已有绝对路径创建活动，`dispatch` 派发任务，`brief` 覆写简介，`activity_result` 查询活动运行状态与最近一轮的最终回复。低、中、高每条用户消息分别最多委派 1、4、12 次；低档由提示词要求先确认方向，高档允许在授权范围内迭代。这是监督策略，不是逐操作审批系统。未完成的任务由下一条用户消息继续。
+Manager 不亲自修改项目成果文件（任何项目内的代码、文案、配置改动都委派给普通 Task）；它自己可以直接做只读核对（读文件/diff/日志/状态）、运行测试与服务进程、检查实际产物，以及项目目录之外的小杂事。右键活动或点简介图标可查看、修改 `brief` 所用的同一份简介。
 
-`dispatch` 的 `wait` 参数默认 `true`（同步等待该活动跑完一轮并返回 `{outcome, reply}`）。`wait=false` 时立即返回 `{ok, dispatched_async: true, id, dispatched_at_ms, ...}` 而不等待完成：bridge 对不同目标活动各自独立并发运行，因此 Manager 可以在一次回复中发出多个 `wait=false` 的 `dispatch` 同时启动多个活动（同一活动仍在运行时再投递会被 bridge 以 409 拒绝；注意 core 同一轮内的工具调用仍是串行执行的，异步模式下每个 `wait=false` 立即返回，因此多个 `wait=false` 会在毫秒级依次发出并真正并发执行）。等异步活动结果用 `wait_activities`（传 `ids`，刚异步派发的可传 `since_ms=dispatched_at_ms` 防止读到上一轮旧结果）。它的 `timeout_s`（默认 900s）只是本次最多等待多少秒后返回当前状态的窗口，到点绝不会中断活动本身，活动跑完会立即返回，严禁用 `sleep` 猜时间；只即时看一眼用 `activity_result`。
+`activities` 检索普通活动，`projects` 列出目录，`create_activity` 在已有绝对路径创建活动（返回同目录已有普通活动提示，提醒避免重复建活动），`dispatch` 派发任务或后续调控指令，`brief` 覆写简介（活动运行中或简介被他人改过会 409，错误信息会提示收齐后或重读合并后再写），`activity_result` 查询活动运行状态与最近一轮的最终回复（含 `partial_reply`、`last_message_sender`）。
+
+自主程度决定的是「何时把控制权交还给人类」，不再用低档 1 次 / 中档 4 次 / 高档 12 次的小配额硬切断：
+
+- **低**：默认一个聚焦调控批次（同一模型响应里并行发出的多个投递算同一批）并核对后汇报，方向分叉给出具体选项；工具结果里会给出低档提示与越界代价，但不阻止用户明确要求连续做完时的继续投递。
+- **中**：目标明确时在**当前 Manager 回合内**连续多轮跟进、验证、纠偏；只在验收达成、真正的方向/范围/价值分歧或外部硬阻塞时交回控制权。
+- **高**：授权范围内端到端负责，代替人类消化 Task 的执行层问题、核对证据、按需引入独立审查/建议视角并综合取舍，迭代到验收或真正的外部/越权阻塞。
+
+所有档位共享硬边界（不可逆/破坏性操作、超授权范围、凭据权限缺失先确认），且用户在当前消息里的明确要求优先于档位默认。仅保留防止极端失控的安全熔断：单个 Manager 回合最多 60 个不同调控批次或 180 次投递；熔断报错只陈述运行边界与「不代表已验收」，不会命令模型「向用户汇报并等待确认」。
+
+关键运行机制写在系统提示中：Manager 一旦不调用工具直接回复，当前回合立即结束；Manager **没有后台自唤醒能力**，Task 随后完成也不会自动触发它继续。因此自主多轮调控必须在当前 Manager 回合内通过连续工具调用完成，而不是异步投出后承诺「跑完再发你」。核心串行执行同一模型响应里的多个工具调用，所以多个 `wait=true` 是串行跑；真并行需要多个 `wait=false` 加一次 `wait_activities` 收批。Task 之间上下文互相隔离，跨活动的审查结论与约束要由 Manager 在 `dispatch` 中传递。调控批次与在途投递状态按 Manager 会话隔离记录（`turn_states`），按不同的 `before_model` 工具轮次计批次，不会被 Task 触发的全局钩子重置。
+
+`dispatch` 的 `wait` 参数默认 `true`（同步等待该活动跑完一轮并返回 `{outcome, reply, id, title, finished, supervision}`）。`supervision` 带有当前 `autonomy`、已发生的 `delegation_wave` / `dispatch_calls` 和结合档位、待决问题、重复指令、在途任务生成的简短后果提示。`wait=false` 时立即返回 `{ok, dispatched, dispatched_async: true, id, dispatched_at_ms, note, bridge, supervision}` 而不等待完成（同一活动仍在运行时再投递会被 bridge 以 409 拒绝）。若 `wait=true` 在 120 秒 HTTP 等待窗口到点仍未结束，返回 `{ok: false, dispatched: true, wait_timed_out: true, ...}`——`dispatched: true` 明确表示投递本身成功、任务未被取消，可继续用 `wait_activities` 收结果。
+
+等异步活动结果用 `wait_activities`（传 `ids`，刚异步派发的可传 `since_ms=dispatched_at_ms` 防止读到上一轮旧结果）。它的 `timeout_s` 范围 1~60 秒（JSON Schema 含 `minimum: 1, maximum: 60`，默认 60，越界值会被收敛并在 `applied_timeout_s` 返回实际值），只是本次最多等待多少秒后返回当前状态的窗口：到点绝不会中断活动本身，返回 `timed_out: true` 与 `still_running_ids`（提示明确这不是任务失败，可再次调用 `wait_activities` 继续等），活动提前跑完会立即返回。严禁用 `sleep` 猜时间；只即时看一眼用 `activity_result`。Manager 插件的普通钩子检查使用缓存的会话身份查询，避免对全局事件每次都额外拉取全量会话列表。
 
 后台 shell 命令使用所有会话（Task 与 Manager 通用）的内置工具：`bash_background` 启动命令并返回 `task_id`（命令独立运行、无杀命令超时、不随回合结束被杀），活动页将其作为「命令」活动列出，结束后自动从活动列表移除（会话不会移除）。用 `wait` 工具传 `task_id` 等真实退出拿 `exit_code` 与输出尾部；`wait` 的 `timeout_s`（默认 30s）同样只是本次等待窗口，到点只返回 `status: "running"` 不影响命令，可继续调用 `wait`。界面右侧「活动」页区分显示「会话」与「命令」标签，点击「命令」卡片查看实时运行状态与实时输出（通过 `/api/background/{id}/events` 推送），也可在详情页主动停止命令。
 
 Manager 的 `dispatch` 不携带 bridge 的 `parent` 取消绑定（仅 `sender='manager'` 标记来源），因此 **停止 Manager 当前轮不会连带取消已派出的 Task**；Task 继续独立跑完，结果可随时用 `wait_activities` / `activity_result` 取回。bridge 通用 `parent` 参数的父子取消语义对其他调用方保持不变。
 
-`consolidate` 将以往回合替换为模型撰写的记忆，保留当前用户请求及当轮工具链，原始历史不再显示在聊天区。超过 48 项或 32000 字提醒模型整理；是否执行由模型决定。任务和管家的上下文文件各自独立。
+`consolidate` 将以往回合替换为模型撰写的长期记忆，保留当前用户请求及当轮工具链，原始历史不再显示在聊天区。Manager 提示词建议长链路调控在上下文接近上限（代码估算达到窗口 75% 会提醒，默认 `rules.py` 另有 80% 规则）或里程碑时优先用 `consolidate` 而不是手工改 `transcript.json`，并在记忆中保留全部仍相关任务的 ID/角色、已否定假设与在途投递信息；日常小交付不频繁整理。任务和管家的上下文文件各自独立。
 
 ## MCP 和 Search
 
