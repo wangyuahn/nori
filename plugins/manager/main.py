@@ -224,7 +224,16 @@ def api(path, data=None, method=None, timeout=8):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        raise ValueError(exc.read().decode('utf-8', 'replace')[:500]) from exc
+        try:
+            body = exc.read().decode('utf-8', 'replace')
+        except Exception:
+            body = ''
+        short = (body.strip().splitlines()[0][:160] if body.strip() else str(exc.reason or ''))
+        full = (
+            f'HTTP {exc.code} {exc.reason or ""}（{method or "GET"} {path}）: {short}'.strip()
+            + f'\n\n── 详细信息 ──\n请求接口: {os.environ.get("NORI_BRIDGE_URL", "")}/api/{path}\nHTTP 状态码: {exc.code} {exc.reason or ""}\n响应原文（前 16000 字符）:\n{body[:16000] or "（空响应体）"}'
+        )
+        raise ValueError(full) from exc
 
 
 def activities():

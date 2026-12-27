@@ -1,7 +1,7 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronRight, CircleAlert, Copy, FileText, ListTree, LoaderCircle, Sparkles, Terminal } from 'lucide-react';
 import type {
-  ContextItem, ItemRenderer, ItemView, ToolCall, TurnHeaderProps, WorkGroupProps, WorkRow,
+  ContextItem, ItemRenderer, ItemView, PluginHostApi, ToolCall, TurnHeaderProps, WorkGroupProps, WorkRow,
 } from '../plugin-api';
 
 export function CopyButton({ text }: { text: string }) {
@@ -90,7 +90,7 @@ export const coreRenderers: ItemRenderer[] = [
     work: { kind: 'injection', label: '次上下文注入' },
     match: item => typeof item.name === 'string' || item.role === 'system'
       || (item.role === 'user' && item.content.startsWith('[harness]')),
-    render: ({ item }) => <InjectionRow item={item}/>,
+    render: (view, host) => <InjectionRow item={view.item} sessionId={view.sessionId} host={host}/>,
   },
   {
     id: 'unknown',
@@ -200,28 +200,43 @@ function ToolRow({ call, view }: { call: ToolCall; view: ItemView }) {
   const running = view.live && !result;
   const failed = result?.is_error === true;
   const output = [view.output, result?.content].filter(Boolean).join('\n');
+  const failSummary = failed ? errorLine(result?.content || output) : '';
   return <StepRow
     variant="tool"
     state={failed ? 'error' : running ? 'running' : undefined}
     icon={running ? <LoaderCircle size={14} className="spin"/> : failed ? <CircleAlert size={14}/> : <Terminal size={14}/>}
-    headline={<><strong>{call.name}</strong> {summarize(call)}</>}
+    headline={failed ? <><strong>{call.name}</strong> <span className="tool-error-inline">失败：{failSummary}</span></> : <><strong>{call.name}</strong> {summarize(call)}</>}
     detail={<>
-      <span className="work-row-name">{call.name}</span>
+      <div className="tool-detail-bar"><span className="work-row-name">{call.name}{failed ? ' · 调用参数与完整错误输出' : ''}</span>{failed && output && <CopyButton text={output}/>}</div>
       <pre>{JSON.stringify(call.arguments, null, 2)}</pre>
       {output && <pre className="work-row-output">{output}</pre>}
     </>}
   />;
 }
 
-function InjectionRow({ item }: { item: ContextItem }) {
+function InjectionRow({ item, sessionId, host }: { item: ContextItem; sessionId?: string | null; host: PluginHostApi }) {
   const text = item.content.startsWith('[harness] ') ? item.content.slice('[harness] '.length) : item.content;
   const name = typeof item.name === 'string' ? item.name : '';
+  const atts = item.attachments ?? [];
+  const imageCount = atts.filter(a => a.modality === 'image').length;
   return <StepRow
     variant="plain"
     icon={<FileText size={13}/>}
-    headline={<>上下文注入{name && <span className="work-row-name"> · {name}</span>}</>}
-    detail={<pre>{text}</pre>}
+    open={imageCount > 0}
+    headline={<>上下文注入{name && <span className="work-row-name"> · {name}</span>}{atts.length > 0 && <span className="work-row-name">（含 {imageCount ? `${imageCount} 张图片` : `${atts.length} 个附件`}）</span>}</>}
+    detail={<>
+      {text && <pre>{text}</pre>}
+      {atts.length > 0 && <div className="injection-attachments">{atts.map((file, i) => file.modality === 'image'
+        ? <img key={file.id || i} src={host.agent.attachmentUrl(sessionId ?? '', file.id)} alt={file.name}/>
+        : <span key={file.id || i} className="work-row-name">{file.modality === 'audio' ? '♪' : '▶'} {file.name}</span>)}</div>}
+    </>}
   />;
+}
+
+function errorLine(text: string): string {
+  const line = (text || '').split('\n')[0].trim();
+  if (!line) return '未知错误';
+  return line.length > 140 ? `${line.slice(0, 139)}…` : line;
 }
 
 function summarize(call: ToolCall): string {

@@ -497,92 +497,29 @@ impl crate::ModelProvider for ProcessProvider {
     }
 }
 
-#[async_trait]
-impl crate::Model for ProcessProvider {
-    async fn stream(&self, request: crate::ModelRequest) -> CoreResult<crate::ModelEventStream> {
-        // One cancellable worker per stream: simultaneous activities must not lock the config channel.
-        let spec = &self.spec;
-        let mut pcmd = Command::new(&self.python.program);
-        pcmd.args(&self.python.prefix_args)
-            .args(&spec.command[1..])
-            .arg("--model-stream")
-            .current_dir(&spec.dir)
-            .envs(&spec.env)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUTF8", "1")
-            .env("NORI_PLUGIN_ID", &spec.id)
-            .env("NORI_PLUGIN_VERSION", &spec.version)
-            .env("NORI_PLUGIN_DIR", &spec.dir)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        #[cfg(windows)]
-        pcmd.creation_flags(0x0800_0000);
-        let mut child = pcmd.spawn()
-            .map_err(|e| CoreError::Model(e.to_string()))?;
-        let payload = serde_json::to_vec(&request).map_err(|e| CoreError::Model(e.to_string()))?;
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move {
-            let read = async {
-                let mut input = child.stdin.take().expect("piped stdin");
-                let written = input.write_all(&payload).await;
-                drop(input);
-                let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-                if let Err(write_error) = written {
-                    let read_error = async {
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            if let Ok(value) = serde_json::from_str::<Value>(&line)
-                                && let Some(error) = value["error"].as_str()
-                            {
-                                return Some(error.to_owned());
-                            }
-                        }
-                        None
-                    };
-                    if let Ok(Some(message)) =
-                        tokio::time::timeout(Duration::from_secs(3), read_error).await
-                    {
-                        return Err(CoreError::Model(message));
-                    }
-                    return Err(CoreError::Model(format!(
-                        "模型流式子进程管道提前关闭（子进程可能启动后立即退出）: {write_error}"
-                    )));
-                }
-                while let Some(line) = lines
-                    .next_line()
-                    .await
-                    .map_err(|e| CoreError::Model(e.to_string()))?
-                {
-                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                        eprintln!("model-stream skipping non-JSON line: {line}");
-                        continue;
-                    };
-                    if let Some(error) = value["error"].as_str() {
-                        return Err(CoreError::Model(error.to_owned()));
-                    }
-                    let event = serde_json::from_value(value)
-                        .map_err(|e| CoreError::Model(e.to_string()))?;
-                    let done = matches!(event, crate::ModelEvent::Finished);
-                    if tx.send(Ok(event)).await.is_err() || done {
-                        return Ok(());
-                    }
-                }
-                Err(CoreError::Model("模型服务商意外结束".into()))
-            };
-            tokio::select! {
-                _=tx.closed()=>(),
-                result=read=>if let Err(error)=result {let _=tx.send(Err(error)).await;},
-            }
-            let _ = child.kill().await;
-        });
-        Ok(rx)
+fn stream_failure_detail(
+    summary: &str,
+    model: &str,
+    stderr_tail: &Arc<StdMutex<std::collections::VecDeque<String>>>,
+    noise_tail: &Arc<StdMutex<Vec<String>>>,
+) -> String {
+    let stderr_text = {
+        let guard = stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect::<Vec<_>>().join("\n")
+    };
+    let noise_text = noise_tail.lock().unwrap_or_else(|e| e.into_inner()).join("\n");
+    let mut out = format!(
+        "{summary}\n\n── 详细信息（模型流子进程诊断）──\n模型标识: {model}\nstderr 尾部（最多保留最后 40 行）:\n{}",
+        if stderr_text.trim().is_empty() { "（子进程 stderr 无输出）".into() } else { stderr_text }
+    );
+    if !noise_text.trim().is_empty() {
+        out.push_str(&format!("\nstdout 非协议输出尾部（启动横幅或异常打印）:\n{noise_text}"));
     }
+    out
+}
 
-    /// The provider's own catalog says how large each model's window is. It is read at most once a
-    /// minute, and a provider that is busy or slow never holds a turn up.
-    async fn context_window(&self, model: Option<&str>) -> Option<u64> {
-        let model = model?;
+impl ProcessProvider {
+    async fn cached_catalog(&self) -> Value {
         let mut cached = self.catalog.lock().await;
         let fresh = cached
             .as_ref()
@@ -603,13 +540,164 @@ impl crate::Model for ProcessProvider {
             };
             *cached = Some((std::time::Instant::now(), catalog));
         }
-        let (_, catalog) = cached.as_ref()?;
+        cached
+            .as_ref()
+            .map(|(_, value)| value.clone())
+            .unwrap_or(Value::Null)
+    }
+}
+
+#[async_trait]
+impl crate::Model for ProcessProvider {
+    async fn stream(&self, request: crate::ModelRequest) -> CoreResult<crate::ModelEventStream> {
+        // One cancellable worker per stream: simultaneous activities must not lock the config channel.
+        let spec = &self.spec;
+        let mut pcmd = Command::new(&self.python.program);
+        pcmd.args(&self.python.prefix_args)
+            .args(&spec.command[1..])
+            .arg("--model-stream")
+            .current_dir(&spec.dir)
+            .envs(&spec.env)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("NORI_PLUGIN_ID", &spec.id)
+            .env("NORI_PLUGIN_VERSION", &spec.version)
+            .env("NORI_PLUGIN_DIR", &spec.dir)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        pcmd.creation_flags(0x0800_0000);
+        let mut child = pcmd.spawn()
+            .map_err(|e| CoreError::Model(e.to_string()))?;
+        // Drain stderr concurrently into a bounded tail buffer: pipe never fills up and blocks the
+        // child, and crashes without an error frame still surface their real traceback to the user.
+        let stderr_tail: Arc<StdMutex<std::collections::VecDeque<String>>> =
+            Arc::new(StdMutex::new(std::collections::VecDeque::new()));
+        let noise_tail: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let stderr_reader = child.stderr.take().map(|stderr| {
+            let tail = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= 40 {
+                        guard.pop_front();
+                    }
+                    guard.push_back(line);
+                }
+            })
+        });
+        let model_label = request.model.clone().unwrap_or_else(|| "(未指定模型)".into());
+        let payload = serde_json::to_vec(&request).map_err(|e| CoreError::Model(e.to_string()))?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let read = {
+                async {
+                    let mut input = child.stdin.take().expect("piped stdin");
+                    let written = input.write_all(&payload).await;
+                    drop(input);
+                    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+                    if let Err(write_error) = written {
+                        let read_error = async {
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                if let Ok(value) = serde_json::from_str::<Value>(&line)
+                                    && let Some(error) = value["error"].as_str()
+                                {
+                                    return Some(error.to_owned());
+                                }
+                            }
+                            None
+                        };
+                        if let Ok(Some(message)) =
+                            tokio::time::timeout(Duration::from_secs(3), read_error).await
+                        {
+                            return Err(CoreError::Model(message));
+                        }
+                        return Err(CoreError::Model(stream_failure_detail(
+                            &format!("模型流式子进程管道提前关闭（子进程可能启动后立即退出）: {write_error}"),
+                            &model_label,
+                            &stderr_tail,
+                            &noise_tail,
+                        )));
+                    }
+                    while let Some(line) = lines
+                        .next_line()
+                        .await
+                        .map_err(|e| CoreError::Model(stream_failure_detail(&format!("读取模型流输出失败: {e}"), &model_label, &stderr_tail, &noise_tail)))?
+                    {
+                        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                            eprintln!("model-stream skipping non-JSON line: {line}");
+                            let mut noise = noise_tail.lock().unwrap_or_else(|e| e.into_inner());
+                            if noise.len() >= 5 {
+                                noise.remove(0);
+                            }
+                            noise.push(line.chars().take(300).collect());
+                            continue;
+                        };
+                        if let Some(error) = value["error"].as_str() {
+                            // Explicit upstream error frame already carries the provider's message; keep verbatim.
+                            return Err(CoreError::Model(error.to_owned()));
+                        }
+                        let event = serde_json::from_value(value)
+                            .map_err(|e| CoreError::Model(stream_failure_detail(
+                                &format!("模型流协议事件字段格式不符: {e}；事件预览: {}", line.chars().take(600).collect::<String>()),
+                                &model_label, &stderr_tail, &noise_tail)))?;
+                        let done = matches!(event, crate::ModelEvent::Finished);
+                        if tx.send(Ok(event)).await.is_err() || done {
+                            return Ok(());
+                        }
+                    }
+                    Err(CoreError::Model(stream_failure_detail(
+                        "模型流式子进程提前结束，未发送完成标记或错误帧（进程崩溃、异常退出或被外部杀死）",
+                        &model_label, &stderr_tail, &noise_tail,
+                    )))
+                }
+            };
+            tokio::select! {
+                _=tx.closed()=>(),
+                result=read=>if let Err(error)=result {let _=tx.send(Err(error)).await;},
+            }
+            let _ = child.kill().await;
+            if let Some(handle) = stderr_reader {
+                let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+            }
+        });
+        Ok(rx)
+    }
+
+    /// The provider's own catalog says how large each model's window is. It is read at most once a
+    /// minute, and a provider that is busy or slow never holds a turn up.
+    async fn context_window(&self, model: Option<&str>) -> Option<u64> {
+        let model = model?;
+        let catalog = self.cached_catalog().await;
         catalog
             .as_array()?
             .iter()
             .find(|entry| entry["id"].as_str() == Some(model))
             .and_then(|entry| entry["context"].as_u64())
             .filter(|window| *window > 0)
+    }
+
+    async fn input_modalities(&self, model: Option<&str>) -> Option<Vec<String>> {
+        let model = model?;
+        let catalog = self.cached_catalog().await;
+        let entry = catalog
+            .as_array()?
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(model))?;
+        // Unconfirmed (`input: null`) is genuinely unknown -> `None`, so tools/hydration treat it
+        // optimistically rather than as an explicit empty list of allowed modalities.
+        let values = entry["modalities"]["input"].as_array()?;
+        Some(
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 }
 

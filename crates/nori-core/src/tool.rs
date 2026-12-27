@@ -23,8 +23,10 @@ pub struct ToolResult {
     pub context_reason: Option<String>,
     pub content: String,
     pub is_error: bool,
-    /// Items the tool inserts into the context. They follow the tool's own result and are marked
-    /// with the tool's name. This is how the internal `context_insert` tool works; any tool can use it.
+    /// Items the tool inserts into the context, marked with the tool's name unless already named.
+    /// When several tools run in one batch, all `role=tool` results are written contiguously first
+    /// and these items follow the whole batch in tool-call order. This is how the internal
+    /// `context_insert` tool works; any tool can use it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub insert: Vec<ContextItem>,
 }
@@ -67,6 +69,9 @@ pub struct ToolContext {
     pub call_id: String,
     pub cancellation: CancellationToken,
     pub events: mpsc::UnboundedSender<AgentEvent>,
+    /// Input modalities of the model selected for this turn, when the provider reports them.
+    /// `Some(list)` is a known list (empty = none confirmed); `None` means unknown.
+    pub input_modalities: Option<Vec<String>>,
 }
 
 impl ToolContext {

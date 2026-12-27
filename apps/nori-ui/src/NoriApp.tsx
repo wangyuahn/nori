@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Blocks, CircleAlert, FileJson, Folder, MessageSquare, Settings, SquarePen, X } from 'lucide-react';
+import { Activity, Blocks, FileJson, Folder, MessageSquare, Settings, SquarePen, X } from 'lucide-react';
 import { SettingsTabContext, type SettingsTab } from './components/SettingsPage';
 import { FloatingWindow } from './components/FloatingWindow';
 import { BridgeClient, type Health, type Runtime, type ModelOption } from './api';
@@ -14,6 +14,7 @@ import { BackgroundCommandPage } from './components/BackgroundCommandPage';
 import { Conversation } from './components/Conversation';
 import { PluginsPage } from './components/PluginsPage';
 import { PythonRuntimeBanner } from './components/PythonRuntimeBanner';
+import { ErrorBanner } from './components/ErrorBanner';
 import { SettingsPage } from './components/SettingsPage';
 import { CoreTurnHeader, CoreWorkGroup, coreRenderers } from './components/renderers';
 import { PluginBoundary } from './components/PluginBoundary';
@@ -424,11 +425,7 @@ export function NoriApp() {
   const mountedPanelWidth = panelMount ? (widths[panelMount.kind] ?? 420) : 420;
 
   const content = <main className="app-frame">
-    {notice && <div className="banner error global-banner" role="alert">
-      <CircleAlert size={14}/>
-      <span>{notice}</span>
-      <button className="btn-icon small" type="button" aria-label="关闭提示" onClick={() => setNotice('')}><X size={13}/></button>
-    </div>}
+    {notice && <ErrorBanner className="global-banner" error={notice} onClose={() => setNotice('')} />}
     <div className="workspace">
       <header className="top-bar" data-drag-region="true">
         <button className="brand" title="对话" onClick={()=>navigate(HOME_ROUTE)}><img src="/nori.png" alt="Nori"/><span>Nori</span></button>

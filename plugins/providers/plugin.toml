@@ -1,6 +1,6 @@
 id = "providers"
 name = "模型服务商"
-version = "0.1.0"
+version = "0.2.0"
 description = "配置多个模型服务商、协议、模型目录与思考档位。"
 
 [entry]

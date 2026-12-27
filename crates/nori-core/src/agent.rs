@@ -434,6 +434,9 @@ impl Agent {
         settings: &crate::RuntimeSettings,
     ) -> String {
         let sections = self.prompt_sections().await;
+        let input_modalities = self
+            .input_modalities(settings.selection(session).model.as_deref())
+            .await;
         let mut system = if let Some(profile) = profile {
             let choice = session
                 .profile
@@ -454,12 +457,21 @@ impl Agent {
                 transcript_path: context_path,
                 tools,
                 sections: &sections,
+                input_modalities: input_modalities.as_deref(),
             })
         };
         if session.profile.is_none() {
             system.push_str("\nMessage sources in this activity: in transcript.json, direct user items omit sender (sender defaults to user); items with sender=manager are task assignments or feedback from the Manager administrator (shown to you as user messages named manager). Treat manager assignments as delegated requirements, distinguish them from direct user instructions, report conflicts or missing authority instead of silently overriding the user, and keep the sender field of existing items when editing or consolidating transcript.json.");
         }
-        system.push_str("\nUser attachments carry a local attachment reference, media type and modality in the user context item. Inspect each reference in that message; do not claim to have viewed or heard a file unless the selected model supports its input modality and the content is present in the request.");
+        if session.profile.is_some() {
+            let summary = match input_modalities.as_deref() {
+                Some(list) if !list.is_empty() => format!("Model input modalities: {} (confirmed). You can view local images yourself with read(path, context_reason) or attach them via context_insert item paths.", list.join(", ")),
+                Some(_) => "Model input modalities: none confirmed in catalog (image input unconfirmed; enable in provider settings).".to_owned(),
+                None => "Model input modalities: not reported by provider (read on an image attaches it optimistically; API may reject).".to_owned(),
+            };
+            system.push_str(&format!("\n{summary}"));
+        }
+        system.push_str("\nContext items (both user uploads and images you attach yourself via read or context_insert) carry local attachment path, mime_type and modality on role=user items, resolved to image data on the wire before sending. Inspect attached images that are present in your request; only claim to have viewed an image when image is among your input modalities and the attachment item is in your context.");
         system.push_str("\nWhen a tool changes your own context (including insertion, file edits and consolidation), supply context_reason: one short sentence in the user's language explaining the purpose, at most 120 characters. It is shown to the user after the change. Omit it for unrelated work.");
         system
     }
@@ -696,9 +708,11 @@ impl Agent {
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<TurnOutcome> {
         let mut context = ContextFile::open(self.contexts.clone(), session.id.clone()).await?;
+        let mut ctx = self.event_context(session, cancellation, events);
+        let mut after_tools: Vec<AfterTool> = Vec::new();
+        let mut interrupted_call: Option<ToolCall> = None;
         let turn_result: CoreResult<TurnOutcome> = async {
         let hooks = self.all_hooks(session).await;
-        let mut ctx = self.event_context(session, cancellation, events);
         let mut live_session = session.clone();
 
         let mut started = Event::TurnStarted {
@@ -765,22 +779,7 @@ impl Agent {
                 )
                 .await?
             {
-                context.push(ContextItem::note_named(
-                    "context_edit",
-                    format!(
-                        "loaded your edited context ({} -> {} items{}) from transcript.json; later context saves build on this version.",
-                        edit.items_before,
-                        edit.items_after,
-                        if edit.kept_tail > 0 {
-                            format!(
-                                "; the {} items of this round were appended after it",
-                                edit.kept_tail
-                            )
-                        } else {
-                            String::new()
-                        }
-                    ),
-                ));
+                context.push(context_edit_note(&edit));
             }
             if let Ok(Some(latest)) = self.sessions.load(&session.id).await
                 && latest.workspace != live_session.workspace
@@ -844,8 +843,16 @@ impl Agent {
                 ..ContextBreakdown::default()
             };
 
+            let sent_items = request.items.clone();
             let step = self
-                .call_model(&session.id, &mut context, request, cancellation, events)
+                .call_model(
+                    &session.id,
+                    &mut context,
+                    request,
+                    &session.workspace,
+                    cancellation,
+                    events,
+                )
                 .await;
             let ModelStep {
                 text: reply,
@@ -872,7 +879,7 @@ impl Agent {
                     return Err(error);
                 }
             };
-            context.mark_accepted();
+            context.mark_accepted(&sent_items).await?;
 
             context.push(assistant_item(
                 reply.clone(),
@@ -935,14 +942,18 @@ impl Agent {
                 .await?;
             if calls.is_empty() {
                 self.flush(&mut ctx, &mut context, None).await?;
-                context.save(true).await?;
+                // A completed final assistant reply with no open tool calls is provider-produced
+                // and part of a valid complete conversation: include it in last_good.
+                let final_items = context.items().to_vec();
+                context.mark_accepted(&final_items).await?;
+                context.save(false).await?;
                 return Ok(TurnOutcome::Completed);
             }
 
             round += 1;
             for call in calls {
                 if cancellation.is_cancelled() {
-                    return finish_cancelled(&mut context, None).await;
+                    return Err(CoreError::Cancelled);
                 }
                 let mut before_tool = Event::BeforeTool {
                     session_id: session.id.clone(),
@@ -984,7 +995,8 @@ impl Agent {
                     {
                         Ok(result) => result,
                         Err(CoreError::Cancelled) => {
-                            return finish_cancelled(&mut context, Some(&call)).await;
+                            interrupted_call = Some(call.clone());
+                            return Err(CoreError::Cancelled);
                         }
                         Err(error) => ToolResult::failure(error.to_string()),
                     },
@@ -1015,37 +1027,21 @@ impl Agent {
                     "tool_result",
                     json!({ "tool": call.name, "id": call.id, "is_error": result.is_error, "chars": result.content.len(), "context_reason": result.context_reason }),
                 ).await?;
-                // A tool can put items into the context; they follow its own result.
+                // Push the tool result right away so every role=tool item of this batch forms one
+                // contiguous run after the assistant's tool_calls (OpenAI/DeepSeek/Anthropic reject
+                // a user or image insertion wedged between two tool results). Insertions the tool or
+                // hooks produced are queued and appended once the whole batch has answered.
                 let inserted = result.insert.clone();
                 context.push(ContextItem::tool(&call, &result));
                 if !inserted.is_empty() {
-                    apply_insertions(
-                        &session.id,
-                        &mut context,
-                        mark(&call.name, inserted),
-                        Some(events),
-                    )
-                    .await?;
+                    after_tools.push(AfterTool::ToolItems(mark(&call.name, inserted)));
                 }
-                // What handlers inserted during this step follows the result, so tool calls stay paired.
-                self.flush(&mut ctx, &mut context, None).await?;
+                let hook_items = ctx.take_insertions();
+                if !hook_items.is_empty() {
+                    after_tools.push(AfterTool::HookItems(hook_items));
+                }
                 if let Some(edit) = edit {
-                    context.push(ContextItem::note_named(
-                        "context_edit",
-                        format!(
-                            "loaded your edited context ({} -> {} items{}) from transcript.json; later context saves build on this version.",
-                            edit.items_before,
-                            edit.items_after,
-                            if edit.kept_tail > 0 {
-                                format!(
-                                    "; the {} items of this round were appended after it",
-                                    edit.kept_tail
-                                )
-                            } else {
-                                String::new()
-                            }
-                        ),
-                    ));
+                    after_tools.push(AfterTool::Item(context_edit_note(&edit)));
                 }
                 context.save(false).await?;
                 let _ = events.send(AgentEvent::ToolFinished {
@@ -1054,29 +1050,52 @@ impl Agent {
                     result,
                 });
             }
+            flush_after_tools(&mut after_tools, &session.id, &mut context, Some(events)).await?;
 
             if self.config.status_line {
                 let items = context.items().len();
-                let chars: usize = context.items().iter().map(|item| item.content.len()).sum();
-                let tokens = usage
-                    .map(|(input, output)| format!(" | in {input} out {output} tokens"))
-                    .unwrap_or_default();
                 context.push(ContextItem::note_named("round_summary", format!(
-                    "tool round {round} of this turn | {items} context items, {chars} chars{tokens} | {:.0}s elapsed",
+                    "tool round {round} of this turn completed ({items} items in context, {:.0}s elapsed)",
                     started.elapsed().as_secs_f64()
                 )));
             }
-            context.save(true).await?;
+            context.save(false).await?;
             if round >= self.config.max_tool_rounds {
                 return Err(CoreError::MaxToolRounds(self.config.max_tool_rounds));
             }
         }
         }
         .await;
-        match turn_result {
-            Err(CoreError::Cancelled) => finish_cancelled(&mut context, None).await,
+        let outcome = match turn_result {
+            Err(CoreError::Cancelled) => {
+                finish_cancelled(&mut context, interrupted_call.as_ref()).await
+            }
             other => other,
+        };
+        // If the batch was interrupted or failed partway through, insertions from the tools that did
+        // finish still belong in the context — after the closing tool results, never between them.
+        if !after_tools.is_empty() || ctx.has_insertions() {
+            if let Err(error) = flush_after_tools(
+                &mut after_tools,
+                &ctx.session_id,
+                &mut context,
+                Some(events),
+            )
+            .await
+            {
+                let _ = context
+                    .journal("context_insert_failed", json!({ "error": error.to_string() }))
+                    .await;
+            }
+            if ctx.has_insertions()
+                && let Err(error) = self.flush(&mut ctx, &mut context, None).await
+            {
+                let _ = context
+                    .journal("context_insert_failed", json!({ "error": error.to_string() }))
+                    .await;
+            }
         }
+        outcome
     }
 
     /// One model call. `Ok(None)` means the request was refused and the context was put back in a state
@@ -1092,14 +1111,37 @@ impl Agent {
         self.model.context_window(model).await
     }
 
+    async fn input_modalities(&self, model: Option<&str>) -> Option<Vec<String>> {
+        if let Some(path) = model.and_then(|model| model.strip_prefix("plugin://")) {
+            let (owner, _) = path.split_once('/')?;
+            let provider = self.plugins.read().await.model_providers().remove(owner)?;
+            return provider.input_modalities(model).await;
+        }
+        self.model.input_modalities(model).await
+    }
+
     async fn call_model(
         &self,
         session_id: &SessionId,
         context: &mut ContextFile,
-        request: ModelRequest,
+        mut request: ModelRequest,
+        workspace: &std::path::Path,
         cancellation: &CancellationToken,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<Option<ModelStep>> {
+        // Hydrate attachment file paths to data_url on this in-memory request copy only (persisted
+        // transcript keeps lightweight paths, never megabytes of base64), checking known modalities.
+        if request.items.iter().any(|item| !item.attachments().is_empty()) {
+            let input_modalities = self.input_modalities(request.model.as_deref()).await;
+            crate::attachments::hydrate_request_attachments(
+                request.session_dir.as_deref(),
+                workspace,
+                &mut request.items,
+                &input_modalities,
+            )
+            .await
+            .map_err(CoreError::Model)?;
+        }
         let create_stream = async {
             if let Some(path) = request
                 .model
@@ -1234,6 +1276,12 @@ impl Agent {
                 call.name
             )));
         };
+        let input_modalities = {
+            let settings = self.settings.read().await;
+            let model = settings.selection(session).model;
+            drop(settings);
+            self.input_modalities(model.as_deref()).await
+        };
         let tool_context = ToolContext {
             session_id: session.id.clone(),
             workspace: session.workspace.clone(),
@@ -1241,6 +1289,7 @@ impl Agent {
             call_id: call.id.clone(),
             cancellation: cancellation.clone(),
             events: events.clone(),
+            input_modalities,
         };
         let arguments = if call.arguments.is_null() {
             json!({})
@@ -1522,6 +1571,59 @@ fn mark(source: &str, items: Vec<ContextItem>) -> Vec<ContextItem> {
         .collect()
 }
 
+fn context_edit_note(edit: &ContextEdit) -> ContextItem {
+    ContextItem::note_named(
+        "context_edit",
+        format!(
+            "loaded your edited context ({} -> {} items{}) from transcript.json; later context saves build on this version.",
+            edit.items_before,
+            edit.items_after,
+            if edit.kept_tail > 0 {
+                format!(
+                    "; the {} items of this round were appended after it",
+                    edit.kept_tail
+                )
+            } else {
+                String::new()
+            }
+        ),
+    )
+}
+
+/// Context changes produced while running one batch of tools, held back until every `role=tool`
+/// result in the batch has been appended so tool calls and results stay paired on the wire.
+enum AfterTool {
+    ToolItems(Vec<ContextItem>),
+    HookItems(Vec<(String, Vec<ContextItem>)>),
+    Item(ContextItem),
+}
+
+async fn flush_after_tools(
+    after_tools: &mut Vec<AfterTool>,
+    session_id: &SessionId,
+    context: &mut ContextFile,
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+) -> CoreResult<()> {
+    let pending = std::mem::take(after_tools);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for entry in pending {
+        match entry {
+            AfterTool::ToolItems(items) => {
+                apply_insertions(session_id, context, items, events).await?;
+            }
+            AfterTool::HookItems(batches) => {
+                for (source, items) in batches {
+                    apply_insertions(session_id, context, mark(&source, items), None).await?;
+                }
+            }
+            AfterTool::Item(item) => context.push(item),
+        }
+    }
+    context.save(false).await
+}
+
 /// The one path items take into the context: they are appended, journaled and announced.
 async fn apply_insertions(
     session_id: &SessionId,
@@ -1621,8 +1723,16 @@ fn estimate_tools_tokens(tools: &[crate::ModelTool]) -> u64 {
 fn breakdown_items_tokens(items: &[ContextItem]) -> ContextBreakdown {
     let mut breakdown = ContextBreakdown::default();
     for item in items {
-        let mut tokens =
-            4 + estimate_tokens(&item.content) + 1_500 * item.attachments().len() as u64;
+        let reasoning_tokens = item
+            .extra
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(estimate_tokens)
+            .unwrap_or(0);
+        let mut tokens = 4
+            + estimate_tokens(&item.content)
+            + reasoning_tokens
+            + 1_500 * item.attachments().len() as u64;
         for call in &item.tool_calls {
             tokens +=
                 8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string());
@@ -1637,8 +1747,8 @@ fn breakdown_items_tokens(items: &[ContextItem]) -> ContextBreakdown {
     breakdown
 }
 
-/// The assistant's item for one round. Its reasoning is kept in the item's `reasoning` field, which
-/// the provider never sees.
+/// The assistant's item for one round. Its reasoning is kept in the item's `reasoning` field for UI
+/// display and optional provider passback (`reasoning_content` where enabled/supported).
 fn assistant_item(text: String, calls: Vec<ToolCall>, reasoning: String) -> ContextItem {
     let mut item = ContextItem::assistant(text, calls);
     if !reasoning.is_empty() {
@@ -1687,7 +1797,7 @@ async fn finish_cancelled(
             }),
         )
         .await?;
-    context.save(true).await?;
+    context.save(false).await?;
     Ok(TurnOutcome::Cancelled)
 }
 
@@ -1802,6 +1912,12 @@ mod tests {
         };
         // 1 for the prompt, 4 + 3 for the item, 8 + 1 + 1 for the tool.
         assert_eq!(estimate_request_tokens(&request), 18);
+        let mut with_reasoning = request.items.clone();
+        let mut item = ContextItem::assistant("answer", Vec::new());
+        item.extra.insert("reasoning".into(), Value::String("a".repeat(400)));
+        with_reasoning.push(item);
+        let bd = breakdown_items_tokens(&with_reasoning);
+        assert_eq!(bd.assistant, 4 + 1 + 100);
         assert_eq!(
             breakdown_request_tokens(&request),
             ContextBreakdown {

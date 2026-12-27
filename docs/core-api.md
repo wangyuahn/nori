@@ -72,7 +72,7 @@ pub trait Tool: Send + Sync {
 }
 ```
 
-`ToolContext` 给出 `session_id`、`workspace`、`session_dir`、`call_id`、`cancellation` 和事件通道 `events`（可以发 `AgentEvent::ToolOutput` 流式输出）。
+`ToolContext` 给出 `session_id`、`workspace`、`session_dir`、`call_id`、`cancellation`、事件通道 `events`（可以发 `AgentEvent::ToolOutput` 流式输出）以及 `input_modalities`（当前回合所选模型已报告的输入模态列表 `Option<Vec<String>>`：含 `"image"` 表示支持图片输入，`None` 表示服务商未报告模态）。内置 `read` 读取图片文件、`context_insert` 的 `items[].paths` 据此决定是否把图片作为附件条目插入上下文。`Model` trait 对应提供默认方法 `input_modalities(&self, model: Option<&str>) -> Option<Vec<String>>`（默认 `None`），`providers` 插件的 `ProcessProvider` 从 `catalog` 缓存返回各模型 `modalities.input`（`input` 为 null 未确认时也返回 `None`，只有显式非空列表才会在本地硬拦截）。工具返回的 `ToolResult.insert` 附件条目在落盘 `transcript.json` 时只保存 `path` 等轻量字段，核心在每次发模型请求前于内存副本里将 `path` 解析为 `data_url` 并校验已知输入模态，随后再交给内置 `OpenAiCompatible` 或服务商插件协议。
 
 `ToolResult` 除了 `content` 和 `is_error` 还可以带 `insert`：要插进上下文的条目。它们紧跟在这个结果后面进入上下文，名字记为工具名（条目自带 `name` 时用它）。内置的 `context_insert` 工具就是这么工作的，插件的工具也可以这样插入上下文。
 

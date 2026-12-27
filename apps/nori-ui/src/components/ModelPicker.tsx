@@ -3,7 +3,7 @@ import { Brain, Cpu, RotateCcw } from 'lucide-react';
 import { useCore } from '../core';
 import type { ModelSelection } from '../plugin-api';
 
-const levels: Record<string,string> = { none:'关闭', minimal:'极低', low:'低', medium:'中', high:'高', xhigh:'极高' };
+const levels: Record<string,string> = { none:'关闭', minimal:'极低', low:'低', medium:'中', high:'高', xhigh:'极高 (xhigh)', max:'Max', ultra:'Ultra' };
 
 interface Props {
   label?: string;
@@ -54,7 +54,7 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
         onChange={e=>void save({model:selection.model,reasoning_effort:e.target.value||null})}>
         <option value="">{efforts.length ? '默认思考' : '默认'}</option>
         {effort && !efforts.includes(effort) && <option disabled value={effort}>档位不可用</option>}
-        {efforts.map(level=><option key={level} value={level}>{levels[level]}</option>)}
+        {efforts.map(level=><option key={level} value={level}>{levels[level] ?? level}</option>)}
       </select>
     </label>
     {override && <button className="btn-icon small" type="button" disabled={locked} title="恢复跟随 Task 默认" aria-label={`${label}恢复跟随 Task 默认`} onClick={()=>void save(null)}><RotateCcw size={14}/></button>}

@@ -127,6 +127,7 @@ async fn concurrent_tools_share_a_process_without_blocking_each_other() {
     let slow_tool = tools[0].clone();
     let fast_tool = tools[1].clone();
     let make_ctx = |id: &str| nori_core::ToolContext {
+        input_modalities: None,
         session_id: nori_core::SessionId::new(),
         workspace: dir.path().to_path_buf(),
         session_dir: dir.path().to_path_buf(),
@@ -325,6 +326,7 @@ async fn cancelling_a_slow_plugin_tool_drops_events_sender_immediately() {
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let cancellation = CancellationToken::new();
     let ctx = nori_core::ToolContext {
+        input_modalities: None,
         session_id: nori_core::SessionId::new(),
         workspace: dir.path().to_path_buf(),
         session_dir: dir.path().to_path_buf(),
@@ -390,6 +392,7 @@ async fn large_concurrent_requests_survive_timeouts_without_stream_corruption() 
     let tool = plugin.tools().into_iter().next().unwrap();
 
     let make_ctx = |id: &str| nori_core::ToolContext {
+        input_modalities: None,
         session_id: nori_core::SessionId::new(),
         workspace: dir.path().to_path_buf(),
         session_dir: dir.path().to_path_buf(),
@@ -519,6 +522,7 @@ async fn plugin_host_stop_and_replace_kill_child_despite_external_handles() {
         !registry.read().await.manifests().iter().any(|m| m.id == "stubborn")
     );
     let ctx = nori_core::ToolContext {
+        input_modalities: None,
         session_id: nori_core::SessionId::new(),
         workspace: dir.path().to_path_buf(),
         session_dir: dir.path().to_path_buf(),
@@ -578,6 +582,7 @@ async fn python_probe_skips_fake_python3_and_honors_nori_python() {
     let plugin = nori_core::ProcessPlugin::spawn(path_spec).await.unwrap();
     let tool = plugin.tools().into_iter().next().unwrap();
     let make_ctx = |call_id: &str| nori_core::ToolContext {
+        input_modalities: None,
         session_id: nori_core::SessionId::new(),
         workspace: dir.path().to_path_buf(),
         session_dir: dir.path().to_path_buf(),
@@ -665,6 +670,64 @@ async fn model_stream_skips_non_json_banner_lines() {
         }
     }
     assert!(saw_text && saw_finished, "stream did not deliver events past non-JSON banner");
+}
+
+const STREAM_CRASH_STDERR_SCRIPT: &str = r#"
+import json, sys
+if "--model-stream" in sys.argv:
+    sys.stdout.write("非协议启动横幅信息\n")
+    sys.stdout.flush()
+    sys.stderr.write("Traceback (most recent call last):\n  File \"upstream.py\", line 42, in generate\nRuntimeError: 模拟模型流崩溃原因代码-E4012\n")
+    sys.stderr.flush()
+    sys.exit(1)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        sys.stdout.write(json.dumps({"type": "describe", "tools": [], "hooks": [], "model_provider": True}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({"type": "result", "id": msg.get("id"), "data": {}}) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[tokio::test]
+async fn model_stream_crash_without_error_frame_preserves_stderr_traceback_and_noise() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("streamcrash");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), STREAM_CRASH_STDERR_SCRIPT).unwrap();
+    let mut stream_spec = spec(&plugin_dir);
+    stream_spec.id = "streamcrash".into();
+    stream_spec.command = vec!["python3".into(), "plugin.py".into()];
+    let plugin = nori_core::ProcessPlugin::spawn(stream_spec).await.unwrap();
+    let provider = plugin.model_provider().expect("model provider");
+    let mut rx = provider
+        .stream(ModelRequest {
+            session_dir: None,
+            model: Some("crash-model".into()),
+            reasoning_effort: None,
+            system: "sys".into(),
+            items: Vec::new(),
+            tools: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("crash error should arrive promptly")
+        .expect("stream yields error event");
+    let text = match err {
+        Err(e) => e.to_string(),
+        Ok(ev) => panic!("expected model stream error, got {ev:?}"),
+    };
+    assert!(text.contains("模型流式子进程提前结束"), "{text}");
+    assert!(text.contains("模拟模型流崩溃原因代码-E4012"), "stderr traceback must be preserved: {text}");
+    assert!(text.contains("非协议启动横幅信息"), "non-JSON stdout tail must be preserved: {text}");
+    assert!(text.contains("crash-model"), "model label must be preserved: {text}");
 }
 
 const SLOW_DESCRIBE_SCRIPT: &str = r#"
@@ -961,6 +1024,7 @@ async fn shutdown_with_inflight_request_closes_stdin_and_exits_via_atexit() {
         .unwrap();
 
     let ctx = nori_core::ToolContext {
+        input_modalities: None,
         session_id: nori_core::SessionId::new(),
         workspace: dir.path().to_path_buf(),
         session_dir: dir.path().to_path_buf(),

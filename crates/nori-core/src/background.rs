@@ -608,6 +608,7 @@ mod tests {
         let (events, _keep) = mpsc::unbounded_channel();
         std::mem::forget(_keep);
         ToolContext {
+            input_modalities: None,
             session_id: session,
             workspace: dir.to_path_buf(),
             session_dir: dir.join("session"),

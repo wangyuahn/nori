@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, FileText, Pencil, RefreshCw, Save, Search, Square, SquarePen, Trash2, X } from 'lucide-react';
 import { FloatingWindow } from './FloatingWindow';
+import { ErrorBanner } from './ErrorBanner';
 import { useCore } from '../core';
 import type { RouteProps, Session } from '../plugin-api';
 import type { BackgroundTaskInfo } from '../api';
@@ -110,7 +111,7 @@ export function ActivityPage({ host, navigate, sessionId, onSessionChange }: Rou
     </div>
     <div className="activity-rows">
       {rows.length === 0 && commandRows.length === 0 && <p className="empty">{error || (loading ? '加载中…' : '暂无活动')}</p>}
-      {(rows.length > 0 || commandRows.length > 0) && error && <div className="banner error" role="alert">{error}</div>}
+      {(rows.length > 0 || commandRows.length > 0) && error && <ErrorBanner error={error} />}
       {commandRows.map(task => <div className="activity-item" key={task.id} data-selected={viewingCommand === task.id}>
         <button
           type="button"
@@ -202,7 +203,7 @@ function SummaryEditor({ session, onClose }: { session: Session; onClose(): void
         <button className="btn" type="button" onClick={() => {
           setBase(current.summary ?? ''); setText(current.summary ?? ''); setError('');
         }}>载入最新简介</button></div>}
-      {error && <div className="banner error" role="alert">{error}</div>}
+      {error && <ErrorBanner error={error} />}
       <footer>
         <span>{!current ? '活动已删除' : running ? '活动结束后可保存' : `${[...text].length} / 2000`}</span>
         <button type="button" className="btn" onClick={onClose}>取消</button>

@@ -527,7 +527,9 @@ impl ContextFile {
         self.edited_pending
     }
 
-    /// Write the items to the context file. `good` marks the state as accepted by the provider.
+    /// Write the items to the context file. `good` explicitly records `items` as provider-accepted
+    /// (`last_good`); turn loop code uses `false` for intermediate states and calls `mark_accepted`
+    /// when a model call has actually accepted a request.
     pub async fn save(&mut self, good: bool) -> CoreResult<()> {
         let raw = serialize_transcript(&self.items)?;
         self.store.write(&self.session, &raw).await?;
@@ -643,9 +645,14 @@ impl ContextFile {
         Ok(true)
     }
 
-    /// The provider accepted the items as they were sent.
-    pub fn mark_accepted(&mut self) {
+    /// Record the exact items a model call just accepted (its request `items`) as `last_good`.
+    /// Written only here in the turn loop, never from unverified tool results after a round, so
+    /// `restore_last_good` truly rolls back to something the provider accepted.
+    pub async fn mark_accepted(&mut self, accepted_items: &[ContextItem]) -> CoreResult<()> {
         self.edited_pending = false;
+        let raw = serialize_transcript(accepted_items)?;
+        self.store.write_last_good(&self.session, &raw).await?;
+        Ok(())
     }
 
     /// Tool calls that have no result item yet.
@@ -659,9 +666,11 @@ impl ContextFile {
             .collect()
     }
 
-    /// Give every tool call a result and drop results whose call is gone, so the next request is valid.
+    /// Give every tool call a result, drop results whose call is gone, and pull non-tool items that
+    /// were wedged between a batch's tool results out to after the batch, so the next request is valid.
     /// Returns the number of items added and removed.
     pub fn repair_tool_pairs(&mut self, text: &str) -> (usize, usize) {
+        self.group_tool_results();
         let answered = self.answered_call_ids();
         let called: Vec<String> = self
             .items
@@ -709,6 +718,48 @@ impl ContextFile {
         self.store
             .journal(&self.session, &JournalEntry::new(kind, data))
             .await
+    }
+
+    /// Keep each assistant's `role=tool` results in one contiguous run immediately after its
+    /// `tool_calls`: providers reject a context where an image, note or other user/system item sits
+    /// between two results of the same batch. Non-tool items keep their relative order after the run.
+    fn group_tool_results(&mut self) {
+        let items = std::mem::take(&mut self.items);
+        let mut out = Vec::with_capacity(items.len());
+        let mut iter = items.into_iter().peekable();
+        while let Some(item) = iter.next() {
+            let has_calls = !item.tool_calls.is_empty();
+            out.push(item);
+            if !has_calls {
+                continue;
+            }
+            let mut segment = Vec::new();
+            while let Some(peek) = iter.peek() {
+                if peek.role == Role::Assistant && !peek.tool_calls.is_empty() {
+                    break;
+                }
+                segment.push(iter.next().unwrap());
+            }
+            let mut tail = Vec::new();
+            if let Some(last_tool) = segment.iter().rposition(|entry| entry.role == Role::Tool) {
+                tail = segment.split_off(last_tool + 1);
+                let mut tools = Vec::new();
+                let mut non_tools = Vec::new();
+                for entry in segment {
+                    if entry.role == Role::Tool {
+                        tools.push(entry);
+                    } else {
+                        non_tools.push(entry);
+                    }
+                }
+                out.extend(tools);
+                out.extend(non_tools);
+            } else {
+                out.extend(segment);
+            }
+            out.extend(tail);
+        }
+        self.items = out;
     }
 
     fn answered_call_ids(&self) -> Vec<String> {
@@ -850,6 +901,52 @@ mod tests {
         assert!(context.open_tool_calls().is_empty());
         assert_eq!(context.items()[2].tool_call_id.as_deref(), Some("b"));
         assert!(context.items()[2].is_error);
+    }
+
+    #[test]
+    fn repair_tool_pairs_pulls_items_wedged_between_tool_results_after_the_batch() {
+        let wedged = ContextItem::message(Role::User, "image from read #1");
+        let note = ContextItem::note("inserted mid-batch");
+        let trailing = ContextItem::user("next user message");
+        let mut context = ContextFile {
+            store: Arc::new(FileContextStore::new("unused")),
+            session: SessionId::new(),
+            items: vec![
+                ContextItem::assistant("calling", vec![call("a"), call("b")]),
+                ContextItem::tool(&call("a"), &ToolResult::success("done a")),
+                wedged.clone(),
+                note.clone(),
+                ContextItem::tool(&call("b"), &ToolResult::success("done b")),
+                trailing.clone(),
+            ],
+            saved_sha: None,
+            saved_len: 0,
+            edited_pending: false,
+        };
+        assert_eq!(context.repair_tool_pairs("interrupted"), (0, 0));
+        assert_eq!(
+            context.items(),
+            &[
+                ContextItem::assistant("calling", vec![call("a"), call("b")]),
+                ContextItem::tool(&call("a"), &ToolResult::success("done a")),
+                ContextItem::tool(&call("b"), &ToolResult::success("done b")),
+                wedged,
+                note,
+                trailing,
+            ]
+        );
+
+        // A missing result is filled into the contiguous tool run, before displaced insertions.
+        let wedged = ContextItem::message(Role::User, "inserted after result a");
+        context.items = vec![
+            ContextItem::assistant("calling", vec![call("a"), call("b")]),
+            ContextItem::tool(&call("a"), &ToolResult::success("done a")),
+            wedged.clone(),
+        ];
+        assert_eq!(context.repair_tool_pairs("interrupted"), (1, 0));
+        assert_eq!(context.items()[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(context.items()[2].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(context.items()[3], wedged);
     }
 
     #[tokio::test]

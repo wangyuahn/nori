@@ -22,6 +22,7 @@ pub struct OpenAiCompatible {
     client: reqwest::Client,
     include_usage: bool,
     retries: usize,
+    return_reasoning: bool,
 }
 
 impl std::fmt::Debug for OpenAiCompatible {
@@ -47,6 +48,9 @@ impl OpenAiCompatible {
             client: reqwest::Client::new(),
             include_usage: false,
             retries: 2,
+            return_reasoning: std::env::var("NORI_RETURN_REASONING")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false),
         }
     }
 
@@ -71,6 +75,14 @@ impl OpenAiCompatible {
     /// retried. Default 2.
     pub fn with_retries(mut self, retries: usize) -> Self {
         self.retries = retries;
+        self
+    }
+
+    /// Opt in to echoing stored assistant `reasoning` back as `reasoning_content` (for providers
+    /// that require or support it on chat completions, such as DeepSeek thinking mode). Default off
+    /// because strict OpenAI chat schemas reject unknown message fields.
+    pub fn with_reasoning_passthrough(mut self, enabled: bool) -> Self {
+        self.return_reasoning = enabled;
         self
     }
 
@@ -104,9 +116,13 @@ impl OpenAiCompatible {
 #[async_trait]
 impl Model for OpenAiCompatible {
     async fn stream(&self, request: ModelRequest) -> CoreResult<ModelEventStream> {
+        let mut messages = to_messages(&request.system, &request.items);
+        if self.return_reasoning {
+            attach_reasoning_content(&mut messages, &request.items);
+        }
         let mut body = json!({
             "model": request.model.as_deref().unwrap_or(&self.model),
-            "messages": to_messages(&request.system, &request.items),
+            "messages": messages,
             "stream": true,
         });
         if let Some(effort) = request.reasoning_effort {
@@ -122,6 +138,18 @@ impl Model for OpenAiCompatible {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(read_stream(response, tx));
         Ok(rx)
+    }
+
+    async fn input_modalities(&self, _model: Option<&str>) -> Option<Vec<String>> {
+        // Env-configured OpenAI-compatible endpoints do not report modality lists; allow an explicit override.
+        let raw = std::env::var("NORI_INPUT_MODALITIES").ok()?;
+        Some(
+            raw.split(',')
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
     }
 }
 
@@ -321,6 +349,24 @@ impl LineBuffer {
     }
 }
 
+fn attach_reasoning_content(messages: &mut [Value], items: &[ContextItem]) {
+    // to_messages pushes exactly one message per item after the system message, in order.
+    for (message, item) in messages.iter_mut().skip(1).zip(items.iter()) {
+        if item.role != Role::Assistant {
+            continue;
+        }
+        if let Some(thought) = item
+            .extra
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            && let Some(map) = message.as_object_mut()
+        {
+            map.insert("reasoning_content".into(), json!(thought));
+        }
+    }
+}
+
 fn to_messages(system: &str, items: &[ContextItem]) -> Vec<Value> {
     let mut messages = vec![json!({ "role": "system", "content": system })];
     for item in items {
@@ -424,6 +470,21 @@ mod tests {
             messages[1],
             json!({ "role": "assistant", "content": "done" })
         );
+    }
+
+    #[test]
+    fn reasoning_passthrough_opt_in_attaches_only_to_assistant_messages() {
+        let mut a1 = ContextItem::assistant("", vec![]);
+        a1.extra.insert("reasoning".into(), json!("step one thought"));
+        let mut a2 = ContextItem::assistant("final answer", vec![]);
+        a2.extra.insert("reasoning".into(), json!("step two thought"));
+        let u = ContextItem::user("question");
+        let items = vec![a1, a2, u];
+        let mut messages = to_messages("sys", &items);
+        attach_reasoning_content(&mut messages, &items);
+        assert_eq!(messages[1]["reasoning_content"], "step one thought");
+        assert_eq!(messages[2]["reasoning_content"], "step two thought");
+        assert!(messages[3].get("reasoning_content").is_none(), "user rows must not get reasoning_content");
     }
 
     #[test]

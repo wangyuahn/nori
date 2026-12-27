@@ -83,28 +83,61 @@ export class BridgeClient implements AgentApi, PackageApi {
     const timer = controller
       ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs)
       : null;
+    const method = init?.method ?? 'GET';
+    const url = `${this.base}${path}`;
     let response: Response;
     try {
-      response = await fetch(`${this.base}${path}`, {
+      response = await fetch(url, {
         ...init,
         signal: controller?.signal ?? init?.signal,
         headers: { 'Content-Type': 'application/json', ...init?.headers },
       });
     } catch (error) {
-      if (timedOut) throw error;
-      throw new ApiError('offline', '无法连接到 Nori 服务', 0);
+      if (timedOut) {
+        throw new ApiError(
+          'timeout',
+          `请求超时（超过 ${Math.round((timeoutMs ?? 0) / 1000)} 秒未响应）：${method} ${path}\n\n── 详细信息 ──\n请求地址: ${url}\n超时阈值: ${timeoutMs} ms\n说明: 后端在阈值内没有返回响应（插件安装、重载或外部包解析可能仍在后台进行）。请稍后查看状态或重试。`,
+          0,
+        );
+      }
+      if (init?.signal?.aborted) throw error;
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      throw new ApiError(
+        'offline',
+        `无法连接到 Nori 服务：${method} ${path} 连接失败\n\n── 详细信息 ──\n请求地址: ${url}\n原始网络错误: ${reason}\n排查提示: 后端进程未启动、正在重启或已退出时会这样；若刚刚重启桌面端，稍等几秒会自动重连。`,
+        0,
+      );
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+    const text = await response.text().catch((error) => `（读取响应体失败: ${String(error)}）`);
     if (!response.ok) {
-      const body = await response.json().catch(() => ({})) as { error?: string; kind?: string };
+      let parsed: { error?: string; kind?: string } | null = null;
+      try {
+        const value = JSON.parse(text);
+        if (value && typeof value === 'object') parsed = value as { error?: string; kind?: string };
+      } catch { /* non-JSON body: keep raw text below */ }
+      if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+        throw new ApiError(parsed.kind ?? 'error', parsed.error, response.status);
+      }
+      const firstLine = text.trim().split('\n')[0]?.slice(0, 200) || response.statusText || '无响应体';
+      const contentType = response.headers.get('content-type') || '未知';
       throw new ApiError(
-        body.kind ?? 'error',
-        body.error ?? `${response.status} ${response.statusText}`,
+        'error',
+        `HTTP ${response.status} ${response.statusText}（${method} ${path}）：${firstLine}\n\n── 详细信息 ──\n请求接口: ${url}\nHTTP 状态: ${response.status} ${response.statusText}\nContent-Type: ${contentType}\n响应原文（最多保留前 32000 字符，原长 ${text.length}）:\n${text.slice(0, 32000) || '（空响应体）'}`,
         response.status,
       );
     }
-    return response.json() as Promise<T>;
+    if (response.status === 204 || !text.trim()) return undefined as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch (error) {
+      throw new ApiError(
+        'bad_response',
+        `服务返回了无法解析的 JSON（HTTP 200 ${method} ${path}）\n\n── 详细信息 ──\n解析错误: ${error instanceof Error ? error.message : String(error)}\nContent-Type: ${response.headers.get('content-type') || '未知'}\n响应原文（前 16000 字符）:\n${text.slice(0, 16000)}`,
+        response.status,
+      );
+    }
   }
 
   health(): Promise<Health> {

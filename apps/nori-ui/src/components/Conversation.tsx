@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, AudioLines, Bug, ChevronDown, CircleAlert, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Square, Video, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, AudioLines, Bug, ChevronDown, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Square, Video, X } from 'lucide-react';
 import { ModelPicker } from './ModelPicker';
 import type { AttachedFile, ModelSelection } from '../plugin-api';
 import { useCore } from '../core';
 import { CopyButton, CoreTurnHeader, CoreWorkGroup, RenderBoundary } from './renderers';
 import { PluginBoundary } from './PluginBoundary';
+import { ErrorBanner } from './ErrorBanner';
 import type {
   AgentApi, ContextBreakdown, ContextItem, ContextUsageSnapshot, ItemView, JournalEntry, PluginHostApi, Session, ToolCall, ToolResult, WorkRow,
 } from '../plugin-api';
@@ -624,11 +625,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         setScrolled(false);
         scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' });
       }}><ArrowDown size={17}/></button>}
-      {error && <div className="banner error" role="alert">
-        <CircleAlert size={14}/>
-        <span>{error}</span>
-        <button className="btn-icon small" type="button" aria-label="关闭提示" title="关闭提示" onClick={() => setError('')}><X size={13}/></button>
-      </div>}
+      {error && <ErrorBanner error={error} onClose={() => setError('')} />}
       {aboveComposer}
       <div className="chat-input-area">
         <div className="attachment-chips" hidden={!attachments.length}>{attachments.map(item=><AttachmentChip

@@ -23,6 +23,7 @@ type Script = Vec<CoreResult<ModelEvent>>;
 struct ScriptedModel {
     scripts: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<ModelRequest>>,
+    input_modalities: Option<Vec<String>>,
 }
 
 impl ScriptedModel {
@@ -30,12 +31,22 @@ impl ScriptedModel {
         Self {
             scripts: Mutex::new(scripts.into_iter().collect()),
             requests: Mutex::new(Vec::new()),
+            input_modalities: None,
         }
+    }
+
+    fn with_input_modalities(mut self, modalities: Vec<String>) -> Self {
+        self.input_modalities = Some(modalities);
+        self
     }
 }
 
 #[async_trait]
 impl Model for ScriptedModel {
+    async fn input_modalities(&self, _model: Option<&str>) -> Option<Vec<String>> {
+        self.input_modalities.clone()
+    }
+
     async fn stream(&self, request: ModelRequest) -> CoreResult<ModelEventStream> {
         self.requests.lock().await.push(request);
         let script = self
@@ -2067,6 +2078,7 @@ async fn deleting_session_kills_its_running_background_tasks() {
     let result = BackgroundRunTool
         .execute(
             ToolContext {
+                input_modalities: None,
                 session_id: session.id.clone(),
                 workspace: dir.path().to_path_buf(),
                 session_dir,
@@ -2552,4 +2564,505 @@ async fn cancelling_while_waiting_for_missing_profile_aborts_promptly() {
     .unwrap();
     assert_eq!(outcome, TurnOutcome::Cancelled);
     cancel_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn read_image_inserts_into_context_and_next_model_request_gets_data_url() {
+    let dir = tempdir().unwrap();
+    let png = b"\x89PNG\r\n\x1a\nreal-image-payload";
+    tokio::fs::write(dir.path().join("shot.png"), png).await.unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "shot.png", "context_reason": "查看截图视觉风格。"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("I can see the screenshot".into()), ModelEvent::Finished]),
+    ])
+    .with_input_modalities(vec!["text".into(), "image".into()]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("vision", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "look at shot.png", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].system.contains("Model input modalities: text, image"));
+    let vision_items: Vec<_> = requests[1]
+        .items
+        .iter()
+        .filter(|item| !item.attachments().is_empty())
+        .collect();
+    assert_eq!(vision_items.len(), 1, "expected one image attachment item in model request");
+    assert_eq!(vision_items[0].role, Role::User);
+    let data_url = vision_items[0].attachments()[0]["data_url"].as_str().unwrap_or("");
+    assert!(data_url.starts_with("data:image/png;base64,"), "expected hydrated image data_url, got {data_url}");
+    assert_eq!(vision_items[0].attachments()[0]["modality"], "image");
+
+    // Persisted transcript keeps lightweight paths, never megabytes of base64 data URLs.
+    let items = transcript(dir.path(), &session.id);
+    for item in &items {
+        for att in item.attachments() {
+            assert!(att.get("data_url").is_none(), "data_url must not be persisted in transcript.json");
+        }
+    }
+}
+
+#[tokio::test]
+async fn text_only_model_read_image_returns_tool_error_without_attaching_or_failing_turn() {
+    let dir = tempdir().unwrap();
+    tokio::fs::write(dir.path().join("shot.png"), b"\x89PNG\r\n\x1a\npayload").await.unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "shot.png", "context_reason": "试图看图"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("no vision, switching to script".into()), ModelEvent::Finished]),
+    ])
+    .with_input_modalities(vec!["text".into()]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("text-only", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "inspect", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let requests = model.requests.lock().await;
+    assert!(requests[1].items.iter().all(|item| item.attachments().is_empty()));
+    let items = transcript(dir.path(), &session.id);
+    let tool_failed = items.iter().any(|i| i.role == Role::Tool && i.is_error && i.content.contains("image"));
+    assert!(tool_failed, "text-only model should receive clear tool error");
+}
+
+/// Assert that every assistant `tool_calls` message is immediately followed by a contiguous block of
+/// `role=tool` results for exactly those call ids, with no user/system/image item in between.
+fn assert_tool_batches_contiguous(items: &[ContextItem]) {
+    let mut index = 0;
+    while index < items.len() {
+        if !items[index].tool_calls.is_empty() {
+            let calls = &items[index].tool_calls;
+            for (offset, call) in calls.iter().enumerate() {
+                let item = items.get(index + 1 + offset).unwrap_or_else(|| {
+                    panic!("assistant tool call {} has no result in contiguous block", call.id)
+                });
+                assert_eq!(
+                    item.role,
+                    Role::Tool,
+                    "item {} between assistant tool_calls and tool results (after {} offset {}): role={:?} name={:?} content={:?}",
+                    index + 1 + offset,
+                    call.id,
+                    offset,
+                    item.role,
+                    item.name(),
+                    &item.content[..item.content.len().min(80)]
+                );
+                assert_eq!(item.tool_call_id.as_deref(), Some(call.id.as_str()));
+            }
+            index += calls.len();
+        }
+        index += 1;
+    }
+}
+
+#[tokio::test]
+async fn parallel_image_reads_keep_tool_results_contiguous_and_put_images_after_batch() {
+    let dir = tempdir().unwrap();
+    tokio::fs::write(dir.path().join("one.png"), b"\x89PNG\r\n\x1a\nimage-one")
+        .await
+        .unwrap();
+    tokio::fs::write(dir.path().join("two.png"), b"\x89PNG\r\n\x1a\nimage-two")
+        .await
+        .unwrap();
+    let model = Arc::new(
+        ScriptedModel::new([
+            ok([
+                ModelEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "one.png", "context_reason": "查看第一张参考图"}),
+                },
+                ModelEvent::ToolCall {
+                    id: "c2".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "two.png", "context_reason": "查看第二张参考图"}),
+                },
+                ModelEvent::Finished,
+            ]),
+            ok([ModelEvent::TextDelta("Seen both images.".into()), ModelEvent::Finished]),
+        ])
+        .with_input_modalities(vec!["text".into(), "image".into()]),
+    );
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("parallel-vision", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "compare these two screenshots", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let items = transcript(dir.path(), &session.id);
+    assert_tool_batches_contiguous(&items);
+    let assistant = items.iter().position(|i| i.tool_calls.len() == 2).unwrap();
+    assert_eq!(items[assistant + 1].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(items[assistant + 2].tool_call_id.as_deref(), Some("c2"));
+    // Both inserted images follow the complete tool-result block, in call order, after the results.
+    let attached: Vec<_> = items.iter().enumerate().filter(|(_, i)| !i.attachments().is_empty()).collect();
+    assert_eq!(attached.len(), 2);
+    assert_eq!(attached[0].0, assistant + 3);
+    assert_eq!(attached[1].0, assistant + 4);
+    assert_eq!(attached[0].1.role, Role::User);
+    assert_eq!(attached[0].1.name(), Some("read"));
+
+    // The next model request carries the exact same contiguous order and hydrated images.
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    let sent = &requests[1].items;
+    assert_tool_batches_contiguous(sent);
+    let sent_assistant = sent.iter().position(|i| i.tool_calls.len() == 2).unwrap();
+    assert_eq!(sent[sent_assistant + 1].role, Role::Tool);
+    assert_eq!(sent[sent_assistant + 2].role, Role::Tool);
+    for (offset, marker) in [(3usize, b"\x89PNG\r\n\x1a\nimage-one" as &[u8]), (4, b"\x89PNG\r\n\x1a\nimage-two" as &[u8])] {
+        let item = &sent[sent_assistant + offset];
+        assert_eq!(item.role, Role::User);
+        let url = item.attachments()[0]["data_url"].as_str().unwrap_or("");
+        let expected = {
+            use base64::Engine;
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(marker))
+        };
+        assert_eq!(url, expected, "image order mismatch at offset {offset}");
+    }
+}
+
+struct NoteInsertTool;
+
+#[async_trait]
+impl Tool for NoteInsertTool {
+    fn name(&self) -> &str {
+        "note_insert"
+    }
+    fn description(&self) -> &str {
+        "Insert a named note item into context."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object", "properties":{"tag":{"type":"string"}}, "required":["tag"]})
+    }
+    async fn execute(&self, _context: ToolContext, arguments: Value) -> CoreResult<ToolResult> {
+        let tag = arguments["tag"].as_str().unwrap_or("x").to_owned();
+        Ok(ToolResult::success_with_context(
+            format!("result-{tag}"),
+            vec![ContextItem::user(format!("insert-{tag}"))],
+        ))
+    }
+}
+
+struct CancelSelfTool;
+
+#[async_trait]
+impl Tool for CancelSelfTool {
+    fn name(&self) -> &str {
+        "cancel_self"
+    }
+    fn description(&self) -> &str {
+        "Cancel the running turn from inside a tool."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        context.cancellation.cancel();
+        Err(CoreError::Cancelled)
+    }
+}
+
+struct PerToolInsertHook;
+
+#[async_trait]
+impl Hook for PerToolInsertHook {
+    async fn on_event(&self, event: &mut Event, ctx: &mut EventContext) -> CoreResult<()> {
+        if let Event::BeforeTool { call, .. } = event {
+            ctx.insert_context("hook-src", vec![ContextItem::user(format!("hook-{}", call.id))]);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn parallel_tool_inserts_and_hook_inserts_all_follow_the_whole_tool_batch() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "c1".into(),
+                name: "note_insert".into(),
+                arguments: json!({"tag": "a", "context_reason": "记录第一条便签"}),
+            },
+            ModelEvent::ToolCall {
+                id: "c2".into(),
+                name: "note_insert".into(),
+                arguments: json!({"tag": "b", "context_reason": "记录第二条便签"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("Done.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("test", 0, Arc::new(NoteInsertTool))
+    .unwrap()
+    .hook(Arc::new(PerToolInsertHook))
+    .build();
+    let session = agent.create_session("parallel-inserts", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert_eq!(
+        agent.send_user_message(&session.id, "go", CancellationToken::new(), tx).await.unwrap(),
+        TurnOutcome::Completed
+    );
+
+    let items = transcript(dir.path(), &session.id);
+    assert_tool_batches_contiguous(&items);
+    let a = items.iter().position(|i| i.content == "insert-a").unwrap();
+    let b = items.iter().position(|i| i.content == "insert-b").unwrap();
+    let r1 = items.iter().position(|i| i.tool_call_id.as_deref() == Some("c1")).unwrap();
+    let r2 = items.iter().position(|i| i.tool_call_id.as_deref() == Some("c2")).unwrap();
+    assert_eq!(r2, r1 + 1);
+    // Per-tool relative order is preserved once past the whole batch's tool results.
+    assert_eq!(items[r2 + 1].content, "insert-a");
+    assert_eq!(items[r2 + 2].content, "hook-c1");
+    assert_eq!(items[r2 + 3].content, "insert-b");
+    assert_eq!(items[r2 + 4].content, "hook-c2");
+    assert_eq!((a, b), (r2 + 1, r2 + 3));
+
+    let requests = model.requests.lock().await;
+    let sent = &requests[1].items;
+    assert_tool_batches_contiguous(sent);
+    let s1 = sent.iter().position(|i| i.tool_call_id.as_deref() == Some("c1")).unwrap();
+    assert_eq!(sent[s1 + 1].tool_call_id.as_deref(), Some("c2"));
+    assert_eq!(sent[s1 + 2].content, "insert-a");
+    assert_eq!(sent[s1 + 3].content, "hook-c1");
+    assert_eq!(sent[s1 + 4].content, "insert-b");
+    assert_eq!(sent[s1 + 5].content, "hook-c2");
+}
+
+#[tokio::test]
+async fn cancellation_mid_batch_keeps_finished_tool_insertions_after_closing_results() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        ModelEvent::ToolCall {
+            id: "c1".into(),
+            name: "note_insert".into(),
+            arguments: json!({"tag": "first", "context_reason": "取消前先记录第一条"}),
+        },
+        ModelEvent::ToolCall {
+            id: "c2".into(),
+            name: "cancel_self".into(),
+            arguments: json!({}),
+        },
+        ModelEvent::Finished,
+    ])]));
+    let agent = Agent::builder(
+        model,
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("test", 0, Arc::new(NoteInsertTool))
+    .unwrap()
+    .tool("test", 0, Arc::new(CancelSelfTool))
+    .unwrap()
+    .build();
+    let session = agent.create_session("cancel-after-insert", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+
+    let items = transcript(dir.path(), &session.id);
+    assert_tool_batches_contiguous(&items);
+    let r1 = items.iter().position(|i| i.tool_call_id.as_deref() == Some("c1")).unwrap();
+    assert_eq!(items[r1 + 1].tool_call_id.as_deref(), Some("c2"));
+    assert!(items[r1 + 1].content.contains("was running"), "{}", items[r1 + 1].content);
+    // Tool 1's insertion is not lost and sits after c2's closing result.
+    assert_eq!(items[r1 + 2].content, "insert-first");
+    assert_eq!(items[r1 + 2].name(), Some("note_insert"));
+}
+
+#[tokio::test]
+async fn legacy_context_with_item_between_tool_results_is_healed_before_next_request() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([ok([
+        ModelEvent::TextDelta("recovered".into()),
+        ModelEvent::Finished,
+    ])]));
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("legacy-broken", dir.path()).await.unwrap();
+
+    let call = |id: &str| nori_core::ToolCall {
+        id: id.into(),
+        name: "read".into(),
+        arguments: json!({"path": "x.png"}),
+    };
+    agent
+        .write_context(
+            &session.id,
+            &[
+                ContextItem::assistant("reading both", vec![call("old-a"), call("old-b")]),
+                ContextItem::tool(&call("old-a"), &ToolResult::success("read a")),
+                ContextItem::message(Role::User, "wedged image item"),
+                ContextItem::tool(&call("old-b"), &ToolResult::success("read b")),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert_eq!(
+        agent.send_user_message(&session.id, "continue", CancellationToken::new(), tx).await.unwrap(),
+        TurnOutcome::Completed
+    );
+
+    let requests = model.requests.lock().await;
+    let sent = &requests[0].items;
+    assert_tool_batches_contiguous(sent);
+    assert_eq!(sent[1].tool_call_id.as_deref(), Some("old-a"));
+    assert_eq!(sent[2].tool_call_id.as_deref(), Some("old-b"));
+    assert_eq!(sent[3].content, "wedged image item");
+}
+
+#[tokio::test]
+async fn last_good_is_the_accepted_request_not_unverified_tool_results_and_revert_works() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({"text": "intermediate result"}),
+            },
+            ModelEvent::Finished,
+        ]),
+        vec![Err(CoreError::Model("HTTP 400 rejected".into()))],
+        vec![Err(CoreError::Model("HTTP 400 rejected again".into()))],
+        ok([ModelEvent::TextDelta("Recovered.".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path())),
+        Arc::new(JsonSessionStore::new(dir.path())),
+    )
+    .tool("test", 0, Arc::new(EchoTool))
+    .unwrap()
+    .build();
+    let session = agent.create_session("last-good", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // Turn 1 round 1 succeeds and runs echo; round 2 model call fails with 400.
+    let err = agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), tx.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("HTTP 400"), "{err}");
+    assert!(agent.get_session(&session.id).await.unwrap().unwrap().status == SessionStatus::Idle || agent.get_session(&session.id).await.unwrap().unwrap().status == SessionStatus::Failed);
+
+    // last_good on disk must be the items accepted by round 1's successful model call,
+    // NOT containing the unverified assistant tool_calls / tool result / context insertions.
+    let lg_raw = std::fs::read(
+        dir.path().join(session.id.to_string()).join(".state/transcript.last_good.json"),
+    )
+    .unwrap();
+    let last_good = parse_transcript(&lg_raw).unwrap();
+    assert_eq!(last_good.len(), 1);
+    assert_eq!(last_good[0].content, "go");
+    assert!(last_good.iter().all(|i| i.role != Role::Tool));
+
+    // Now make a context edit that would be pending, send "next" (fails 400 once), and verify
+    // restore_last_good restores the clean accepted context and the retried call succeeds.
+    let mut edited = last_good.clone();
+    edited.push(ContextItem::message(Role::Assistant, "hallucinated wedged turn"));
+    agent.write_context(&session.id, &edited).await.unwrap();
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let outcome = agent
+        .send_user_message(&session.id, "next", CancellationToken::new(), tx2)
+        .await;
+    assert!(outcome.is_ok(), "turn should recover after restoring true last_good: {outcome:?}");
+
+    let items = transcript(dir.path(), &session.id);
+    assert_tool_batches_contiguous(&items);
+    // The rejected script consumed script[2] on first 400 (restored + retried ok via script[3]).
+    assert!(items.iter().any(|i| i.name() == Some("context_revert")), "expected context_revert note");
+    assert!(items.iter().all(|i| i.content != "hallucinated wedged turn"), "poisoned edit should be reverted");
+    assert!(items.last().unwrap().content.contains("Recovered."));
+}
+
+#[tokio::test]
+async fn read_image_requires_context_reason_and_round_summary_has_no_token_dump() {
+    let dir = tempdir().unwrap();
+    tokio::fs::write(dir.path().join("bare.png"), b"\x89PNG\r\n\x1a\nbare-payload")
+        .await
+        .unwrap();
+    let model = Arc::new(
+        ScriptedModel::new([
+            // Model forgets context_reason -> tool call must fail and nothing may enter context.
+            ok([
+                ModelEvent::ToolCall {
+                    id: "r0".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "bare.png"}),
+                },
+                ModelEvent::Finished,
+            ]),
+            // Model retries with context_reason -> succeeds and attaches image.
+            ok([
+                ModelEvent::ToolCall {
+                    id: "r1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "bare.png", "context_reason": "查看主视角渲染画面"}),
+                },
+                ModelEvent::Finished,
+            ]),
+            ok([ModelEvent::TextDelta("Seen.".into()), ModelEvent::Finished]),
+        ])
+        .with_input_modalities(vec!["text".into(), "image".into()]),
+    );
+    let agent = agent_with(model.clone(), dir.path());
+    let session = agent.create_session("bare-read", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert_eq!(
+        agent.send_user_message(&session.id, "look", CancellationToken::new(), tx).await.unwrap(),
+        TurnOutcome::Completed
+    );
+
+    let items = transcript(dir.path(), &session.id);
+    assert_tool_batches_contiguous(&items);
+    let r0 = items.iter().position(|i| i.tool_call_id.as_deref() == Some("r0")).unwrap();
+    assert!(items[r0].is_error && items[r0].content.contains("context_reason"));
+    assert!(items[r0].extra.get("context_reason").is_none());
+    assert!(items[..r0 + 1].iter().all(|i| i.attachments().is_empty()), "nothing inserted before compliant retry");
+
+    let r = items.iter().position(|i| i.tool_call_id.as_deref() == Some("r1")).unwrap();
+    let img = items.iter().find(|i| !i.attachments().is_empty()).expect("image attached after context_reason retry");
+    assert_eq!(img.role, Role::User);
+    assert!(items[r + 1..].iter().any(|i| !i.attachments().is_empty()));
+    assert!(items.iter().filter(|i| i.name() == Some("round_summary")).all(|i| !i.content.contains("tokens")));
+
+    let requests = model.requests.lock().await;
+    assert!(requests[1].items.iter().all(|i| i.attachments().is_empty()));
+    assert!(requests[2].items.iter().any(|i| !i.attachments().is_empty()));
 }

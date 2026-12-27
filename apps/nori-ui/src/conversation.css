@@ -159,3 +159,8 @@
   .chat-view .chat-input { min-height: 32px; }
   .suggestions { margin-top: 12px; }
 }
+
+.tool-error-inline { color: var(--danger); }
+.tool-detail-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.injection-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; align-items: flex-start; }
+.injection-attachments img { max-width: min(100%, 560px); max-height: 380px; border-radius: 6px; border: 1px solid var(--border); }

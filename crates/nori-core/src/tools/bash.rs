@@ -498,6 +498,7 @@ mod tests {
     fn context(workspace: std::path::PathBuf, session_dir: std::path::PathBuf) -> ToolContext {
         let (events, _rx) = mpsc::unbounded_channel();
         ToolContext {
+            input_modalities: None,
             session_id: SessionId::new(),
             workspace,
             session_dir,

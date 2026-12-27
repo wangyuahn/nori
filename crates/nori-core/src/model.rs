@@ -25,11 +25,19 @@ impl ModelSelection {
         self.model
             .as_ref()
             .is_none_or(|m| !m.trim().is_empty() && m.len() <= 512)
-            && matches!(
-                self.reasoning_effort.as_deref(),
-                None | Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh")
-            )
+            && self.reasoning_effort.as_deref().is_none_or(effort_token_ok)
     }
+}
+
+/// Effort names come from each model's catalog (`low/high/max` for DeepSeek, `xhigh` for OpenAI,
+/// etc.): allow any short lowercase identifier, and validate support in the provider plugin.
+fn effort_token_ok(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    if value.len() > 32 {
+        return false;
+    }
+    matches!(bytes.next(), Some(b'a'..=b'z'))
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 impl RuntimeSettings {
@@ -88,8 +96,8 @@ pub struct ModelRequest {
 #[serde(rename_all = "snake_case")]
 pub enum ModelEvent {
     TextDelta(String),
-    /// What the model is thinking, as it thinks it. Kept apart from the text: it is shown as part of
-    /// the work and is not sent back to the provider.
+    /// What the model is thinking, as it thinks it. Kept apart from the text for UI display; whether
+    /// it is also echoed back on later requests depends on the provider/protocol passback settings.
     ReasoningDelta(String),
     ToolCall {
         id: String,
@@ -115,6 +123,13 @@ pub trait Model: Send + Sync {
     async fn context_window(&self, _model: Option<&str>) -> Option<u64> {
         None
     }
+
+    /// Confirmed input modalities of `model` (for example `["text", "image"]`). `None` means the
+    /// provider does not report confirmed modality metadata (treated as unknown/optimistic by media
+    /// tools and hydration); explicit non-empty lists are enforced.
+    async fn input_modalities(&self, _model: Option<&str>) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// Provider configuration is separate from model-visible tools and messages.
@@ -130,5 +145,20 @@ pub struct UnavailableModel(pub String);
 impl Model for UnavailableModel {
     async fn stream(&self, _request: ModelRequest) -> CoreResult<ModelEventStream> {
         Err(CoreError::Model(self.0.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_accepts_catalog_native_values_and_rejects_garbage() {
+        for ok in [None, Some("max"), Some("xhigh"), Some("low"), Some("ultra"), Some("thinking_v2")] {
+            assert!(ModelSelection { model: None, reasoning_effort: ok.map(str::to_owned) }.valid(), "should accept {ok:?}");
+        }
+        for bad in [Some(""), Some("Max"), Some("high\n"), Some(" high"), Some("a b"), Some("x".repeat(40).as_str())] {
+            assert!(!ModelSelection { model: None, reasoning_effort: bad.map(str::to_owned) }.valid(), "should reject {bad:?}");
+        }
     }
 }
