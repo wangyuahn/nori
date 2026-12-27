@@ -23,6 +23,10 @@ use crate::{
     SessionStatus, SessionStore, Tool, ToolCall, ToolContext, ToolResult, tools::builtin_tools,
 };
 
+/// A profile plugin being hot-reloaded briefly unregisters before its replacement process registers.
+/// In-flight turns wait out that gap instead of failing on their next model round.
+const PROFILE_RELOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     /// Rounds (one model call and its tool calls) per turn before the turn is stopped.
@@ -408,13 +412,9 @@ impl Agent {
         settings: &crate::RuntimeSettings,
     ) -> CoreResult<(Vec<crate::ModelTool>, Option<crate::ChatProfile>)> {
         let registry = self.plugins.read().await;
+        let profiles = registry.profiles();
         let profile = match &session.profile {
-            Some(id) => Some(
-                registry
-                    .profiles()
-                    .remove(id)
-                    .ok_or_else(|| CoreError::Plugin(format!("profile {id} is unavailable")))?,
-            ),
+            Some(id) => profiles.get(id).cloned(),
             None => None,
         };
         let mut tools = registry.model_tools();
@@ -791,7 +791,27 @@ impl Agent {
             let session = &live_session;
             let settings = self.settings.read().await.clone();
             let selection = settings.selection(session);
-            let (tools, profile) = self.session_tools(session, &settings).await?;
+            let (tools, profile) = if session.profile.is_some() {
+                let profile_id = session.profile.as_deref().unwrap_or_default();
+                let deadline = Instant::now() + PROFILE_RELOAD_GRACE;
+                loop {
+                    let (next_tools, next_profile) = self.session_tools(session, &settings).await?;
+                    if next_profile.is_some() {
+                        break (next_tools, next_profile);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(CoreError::Plugin(format!("profile {profile_id} is unavailable")));
+                    }
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+                    }
+                }
+            } else {
+                self.session_tools(session, &settings).await?
+            };
+            // Use hooks from the currently registered plugins (a reload replaces their channels).
+            let hooks = self.all_hooks(session).await;
             let context_path = context.path();
             let system = self
                 .session_system_prompt(session, profile.as_ref(), &tools, &context_path, &settings)

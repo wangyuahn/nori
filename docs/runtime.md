@@ -79,7 +79,11 @@ Manager 不亲自修改项目成果文件（任何项目内的代码、文案、
 
 `dispatch` 的 `wait` 参数默认 `true`（同步等待该活动跑完一轮并返回 `{outcome, reply, id, title, finished, supervision}`）。`supervision` 带有当前 `autonomy`、已发生的 `delegation_wave` / `dispatch_calls` 和结合档位、待决问题、重复指令、在途任务生成的简短后果提示。`wait=false` 时立即返回 `{ok, dispatched, dispatched_async: true, id, dispatched_at_ms, note, bridge, supervision}` 而不等待完成（同一活动仍在运行时再投递会被 bridge 以 409 拒绝）。若 `wait=true` 在 120 秒 HTTP 等待窗口到点仍未结束，返回 `{ok: false, dispatched: true, wait_timed_out: true, ...}`——`dispatched: true` 明确表示投递本身成功、任务未被取消，可继续用 `wait_activities` 收结果。
 
-等异步活动结果用 `wait_activities`（传 `ids`，刚异步派发的可传 `since_ms=dispatched_at_ms` 防止读到上一轮旧结果）。它的 `timeout_s` 范围 1~60 秒（JSON Schema 含 `minimum: 1, maximum: 60`，默认 60，越界值会被收敛并在 `applied_timeout_s` 返回实际值），只是本次最多等待多少秒后返回当前状态的窗口：到点绝不会中断活动本身，返回 `timed_out: true` 与 `still_running_ids`（提示明确这不是任务失败，可再次调用 `wait_activities` 继续等），活动提前跑完会立即返回。严禁用 `sleep` 猜时间；只即时看一眼用 `activity_result`。Manager 插件的普通钩子检查使用缓存的会话身份查询，避免对全局事件每次都额外拉取全量会话列表。
+等异步活动结果用 `wait_activities`（传 `ids`，刚异步派发的可传 `since_ms=dispatched_at_ms` 防止读到上一轮旧结果）。它的 `timeout_s` 范围 **1~900 秒（15 分钟）**，JSON Schema 含 `minimum: 1, maximum: 900`，**默认值与上限都是 900 秒（15 分钟）**（越界值收敛并在 `applied_timeout_s` 返回实际值）。之所以默认也给长窗口：大改/构建/渲染常需 10～30 分钟，而活动全部结束会**提前返回**、绝不干等满窗口；长默认能避免模型因「自己几十秒就写完代码」的速度错觉每分钟醒来轮询一次、反复重读上下文烧 token。
+
+`wait_activities` 的长窗口由插件内部短轮询服务，不在模型与 Task 之间挂一条长 HTTP：每 3 秒只做一次轻量 `GET /api/sessions` 元数据查询（同时检查 Manager 自身会话状态），只有目标状态不是 `running` 时才读一次 journal 核实最终结果并缓存（未确认时才按 10 秒退避复查），所以不会在 15 分钟里每秒给每个 Task 下载整份 journal。用户取消 Manager 当前回合（Manager `status` 变回非 `running`）或插件进程收到退出信号 / stdin EOF（`stop_event`）时，内部循环会立即中断、线程快速退出，不会留下挂 15 分钟的后台轮询线程；此时返回 `aborted: true`（`timed_out: false`），被等 Task 不受影响。正常窗口到点才返回 `timed_out: true` 与 `still_running_ids`（明确提示这不是任务失败，可再次用默认 900 秒长窗口继续等）。
+
+提示词同时纠正后台命令的等待习惯：内置 `bash_background` 配套的内置 `wait` 支持 `timeout_s` 到 1700 秒（命令退出即提前返回、取消原生中断），提示 Manager 对大构建/测试显式传 `600~1700` 而非默认 30 秒。Manager 插件的普通钩子检查使用缓存的会话身份查询，避免对全局事件每次都额外拉取全量会话列表。
 
 后台 shell 命令使用所有会话（Task 与 Manager 通用）的内置工具：`bash_background` 启动命令并返回 `task_id`（命令独立运行、无杀命令超时、不随回合结束被杀），活动页将其作为「命令」活动列出，结束后自动从活动列表移除（会话不会移除）。用 `wait` 工具传 `task_id` 等真实退出拿 `exit_code` 与输出尾部；`wait` 的 `timeout_s`（默认 30s）同样只是本次等待窗口，到点只返回 `status: "running"` 不影响命令，可继续调用 `wait`。界面右侧「活动」页区分显示「会话」与「命令」标签，点击「命令」卡片查看实时运行状态与实时输出（通过 `/api/background/{id}/events` 推送），也可在详情页主动停止命令。
 

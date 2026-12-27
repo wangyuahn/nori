@@ -35,9 +35,11 @@ class FakeTime:
 class ManagerFixesTest(unittest.TestCase):
     def setUp(self):
         main.turn_states.clear()
+        main.stop_event.clear()
 
     def tearDown(self):
         main.turn_states.clear()
+        main.stop_event.clear()
 
     def test_settings_timeout_20_and_retry_on_empty_profiles(self):
         calls = []
@@ -88,23 +90,27 @@ class ManagerFixesTest(unittest.TestCase):
             main.context_window('some-model')
         self.assertEqual(api_mock.call_args.kwargs['timeout'], 3)
 
-    def test_wait_activities_window_clamped_to_60_and_default_60(self):
+    def test_wait_activities_window_clamped_to_900_and_default_900(self):
         tools = {t['name']: t for t in main.DESCRIPTION['tools']}
         desc = tools['wait_activities']
-        self.assertIn('60', desc['description'])
-        self.assertIn('60', desc['parameters']['properties']['timeout_s']['description'])
-        self.assertNotIn('900', desc['parameters']['properties']['timeout_s']['description'])
+        self.assertIn('900', desc['description'])
+        self.assertIn('15 分钟', desc['description'])
+        self.assertIn('900', desc['parameters']['properties']['timeout_s']['description'])
 
-        for args, expected in (({'timeout_s': 1700}, 60.0), ({}, 60.0), ({'timeout_s': 0.2}, 1.0)):
+        for args, expected in (({'timeout_s': 1700}, 900.0), ({}, 900.0), ({'timeout_s': 0.2}, 1.0), ({'timeout_s': 300}, 300.0)):
             fake_time = FakeTime()
             with mock.patch.object(main, 'time', fake_time), \
+                    mock.patch.object(main, 'sleep_interruptible', side_effect=fake_time.sleep), \
+                    mock.patch.object(main, 'sessions_snapshot', return_value=[{'id': 'a1', 'status': 'running'}]), \
                     mock.patch.object(main, 'activities', return_value=[{'id': 'a1', 'title': 't'}]), \
                     mock.patch.object(main, 'activity_result_for',
-                                      return_value={'id': 'a1', 'finished': False, 'running': True, 'outcome': None}):
+                                      return_value={'id': 'a1', 'finished': False, 'running': True, 'outcome': None}) as result_mock:
                 out = main.execute('wait_activities', dict(ids=['a1'], **args), {})
             self.assertTrue(out['timed_out'])
             self.assertAlmostEqual(out['waited_ms'] / 1000.0, expected, places=1)
             self.assertIn('再次调用', out['hint'])
+            # Journal/result is only fetched once for the final snapshot, not on every 3s tick.
+            self.assertEqual(result_mock.call_count, 1)
 
     def test_dispatch_wait_timeout_120_and_clear_message(self):
         seen = []
@@ -149,9 +155,11 @@ class ManagerFixesTest(unittest.TestCase):
 class ManagerAutonomyAndPromptTest(unittest.TestCase):
     def setUp(self):
         main.turn_states.clear()
+        main.stop_event.clear()
 
     def tearDown(self):
         main.turn_states.clear()
+        main.stop_event.clear()
 
     def hook_msg(self, hook, sid, event):
         return {
@@ -285,7 +293,9 @@ class ManagerAutonomyAndPromptTest(unittest.TestCase):
 
             done = {'id': 'a1', 'finished': True, 'running': False, 'outcome': 'completed',
                     'turn_started_ms': since_ms + 5, 'reply': '完成了'}
-            with mock.patch.object(main, 'activity_result_for', return_value=done):
+            with mock.patch.object(main, 'activity_result_for', return_value=done), \
+                    mock.patch.object(main, 'sessions_snapshot',
+                                      return_value=[{'id': 'mgr', 'status': 'running'}, {'id': 'a1', 'status': 'idle'}]):
                 waited = main.execute('wait_activities',
                                       {'ids': ['a1'], 'since_ms': since_ms, 'timeout_s': 10},
                                       {'session_id': 'mgr'})
@@ -334,18 +344,55 @@ class ManagerAutonomyAndPromptTest(unittest.TestCase):
         tools = {t['name']: t for t in main.DESCRIPTION['tools']}
         prop = tools['wait_activities']['parameters']['properties']['timeout_s']
         self.assertEqual(prop['minimum'], 1)
-        self.assertEqual(prop['maximum'], 60)
+        self.assertEqual(prop['maximum'], 900)
         fake_time = FakeTime()
         with mock.patch.object(main, 'time', fake_time), \
+                mock.patch.object(main, 'sleep_interruptible', side_effect=fake_time.sleep), \
+                mock.patch.object(main, 'sessions_snapshot', return_value=[{'id': 'a1', 'status': 'running'}]), \
                 mock.patch.object(main, 'activities', return_value=[{'id': 'a1', 'title': 'A'}]), \
                 mock.patch.object(main, 'activity_result_for',
                                   return_value={'id': 'a1', 'finished': False, 'running': True, 'outcome': None}):
             out = main.execute('wait_activities', {'ids': ['a1'], 'timeout_s': 1700}, {'session_id': 'mgr'})
         self.assertTrue(out['timed_out'])
-        self.assertEqual(out['applied_timeout_s'], 60.0)
+        self.assertEqual(out['applied_timeout_s'], 900.0)
         self.assertEqual(out['still_running_ids'], ['a1'])
         self.assertIn('不是任务失败', out['hint'])
         self.assertIn('再次调用', out['hint'])
+
+    def test_wait_activities_early_return_and_manager_cancel_abort(self):
+        task = [{'id': 'a1', 'title': 'A'}]
+        # 1) Default window is long, but completing early returns right away (no full-window sleep).
+        fake_time = FakeTime()
+        ticks = []
+
+        def snapshot_then_idle():
+            ticks.append(1)
+            status = 'running' if len(ticks) <= 3 else 'idle'
+            return [{'id': 'mgr', 'status': 'running'}, {'id': 'a1', 'status': status}]
+
+        done = {'id': 'a1', 'finished': True, 'running': False, 'outcome': 'completed',
+                'turn_started_ms': 1, 'reply': '终于完成'}
+        with mock.patch.object(main, 'time', fake_time), \
+                mock.patch.object(main, 'sleep_interruptible', side_effect=fake_time.sleep), \
+                mock.patch.object(main, 'sessions_snapshot', side_effect=snapshot_then_idle), \
+                mock.patch.object(main, 'activities', return_value=task), \
+                mock.patch.object(main, 'activity_result_for', return_value=done) as result_mock:
+            out = main.execute('wait_activities', {'ids': ['a1']}, {'session_id': 'mgr'})
+        self.assertTrue(out['all_completed'])
+        self.assertAlmostEqual(out['waited_ms'] / 1000.0, 9.0, places=1)
+        self.assertEqual(result_mock.call_count, 1)
+        self.assertNotIn('applied_timeout_s', out)
+
+        # 2) Manager's own turn cancelled -> Python wait thread notices and exits immediately.
+        with mock.patch.object(main, 'sessions_snapshot',
+                               return_value=[{'id': 'mgr', 'status': 'idle'}, {'id': 'a1', 'status': 'running'}]), \
+                mock.patch.object(main, 'activities', return_value=task), \
+                mock.patch.object(main, 'activity_result_for') as result_mock2:
+            aborted = main.execute('wait_activities', {'ids': ['a1']}, {'session_id': 'mgr'})
+        self.assertTrue(aborted.get('aborted'))
+        self.assertFalse(aborted['timed_out'])
+        self.assertIn('未受影响', aborted['hint'])
+        result_mock2.assert_not_called()
 
 
 class LegacyRulesTest(unittest.TestCase):

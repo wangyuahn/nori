@@ -1,8 +1,13 @@
-use std::{collections::VecDeque, path::Path, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use nori_core::{
-    Agent, AgentConfig, AgentEvent, ContextItem, CoreError, CoreResult, Event, EventContext,
+    Agent, AgentConfig, AgentEvent, ChatProfile, ContextItem, CoreError, CoreResult, Event, EventContext,
     FileContextStore, Hook, JsonSessionStore, Model, ModelEvent, ModelEventStream, ModelRequest,
     Plugin, PluginManifest, PromptSection, Role, Session, SessionId, SessionStatus, SessionStore,
     Tool, ToolContext, ToolResult, TurnOutcome, parse_transcript,
@@ -2312,4 +2317,239 @@ async fn hook_returning_cancelled_is_not_downgraded_to_a_blocked_tool() {
     );
     let stored = agent.get_session(&session.id).await.unwrap().unwrap();
     assert_eq!(stored.status, SessionStatus::Idle);
+}
+
+struct ReloadableProfilePlugin {
+    tag: &'static str,
+    agent: Weak<Agent>,
+    reloaded: Arc<AtomicBool>,
+    new_hook_hits: Arc<AtomicUsize>,
+    return_after_ms: Option<u64>,
+}
+
+#[async_trait]
+impl Plugin for ReloadableProfilePlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "testprof".into(),
+            version: self.tag.into(),
+            display_name: "TestProf".into(),
+            description: "Profile reload test".into(),
+            priority: 0,
+            hooks_global: false,
+        }
+    }
+    fn profile(&self) -> Option<ChatProfile> {
+        Some(ChatProfile {
+            label: "TestProf".into(),
+            system: format!("PROFILE_SYSTEM_{}", self.tag),
+            independent_model: false,
+            inherit_tools: false,
+            default: false,
+            color: None,
+            choices: Vec::new(),
+        })
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(ReloadSelfTool {
+                agent: self.agent.clone(),
+                reloaded: self.reloaded.clone(),
+                new_hook_hits: self.new_hook_hits.clone(),
+                return_after_ms: self.return_after_ms,
+            }),
+            Arc::new(PingAfterTool { tag: self.tag }),
+        ]
+    }
+    fn hooks(&self) -> Vec<Arc<dyn Hook>> {
+        vec![Arc::new(ProfileReloadHook {
+            is_old: self.tag == "v1",
+            reloaded: self.reloaded.clone(),
+            new_hook_hits: self.new_hook_hits.clone(),
+        })]
+    }
+}
+
+struct ProfileReloadHook {
+    is_old: bool,
+    reloaded: Arc<AtomicBool>,
+    new_hook_hits: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Hook for ProfileReloadHook {
+    async fn on_event(&self, event: &mut Event, _ctx: &mut EventContext) -> CoreResult<()> {
+        if matches!(event, Event::BeforeTool { .. }) {
+            if self.is_old && self.reloaded.load(Ordering::SeqCst) {
+                return Err(CoreError::Plugin("old process hook pipe closed".into()));
+            }
+            if !self.is_old {
+                self.new_hook_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ReloadSelfTool {
+    agent: Weak<Agent>,
+    reloaded: Arc<AtomicBool>,
+    new_hook_hits: Arc<AtomicUsize>,
+    return_after_ms: Option<u64>,
+}
+
+#[async_trait]
+impl Tool for ReloadSelfTool {
+    fn name(&self) -> &str {
+        "reload_self"
+    }
+    fn description(&self) -> &str {
+        "Unregister own profile and optionally re-register a new instance after a delay."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        if !self.reloaded.swap(true, Ordering::SeqCst)
+            && let Some(agent) = self.agent.upgrade()
+        {
+            agent.plugins().write().await.unregister("testprof");
+            if let Some(ms) = self.return_after_ms {
+                let weak = Arc::downgrade(&agent);
+                let new_hook_hits = self.new_hook_hits.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    if let Some(agent) = weak.upgrade() {
+                        let plugin = Arc::new(ReloadableProfilePlugin {
+                            tag: "v2",
+                            agent: weak,
+                            reloaded: Arc::new(AtomicBool::new(true)),
+                            new_hook_hits,
+                            return_after_ms: None,
+                        });
+                        agent.plugins().write().await.register(plugin).unwrap();
+                    }
+                });
+            }
+        }
+        Ok(ToolResult::success("reload triggered"))
+    }
+}
+
+struct PingAfterTool {
+    tag: &'static str,
+}
+
+#[async_trait]
+impl Tool for PingAfterTool {
+    fn name(&self) -> &str {
+        "ping_after"
+    }
+    fn description(&self) -> &str {
+        "Return plugin instance tag."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        Ok(ToolResult::success(format!("ping-{}", self.tag)))
+    }
+}
+
+#[tokio::test]
+async fn in_flight_profile_survives_plugin_reload_gap_and_uses_new_tools_and_hooks() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall { id: "c1".into(), name: "reload_self".into(), arguments: json!({}) },
+            ModelEvent::Finished,
+        ]),
+        ok([
+            ModelEvent::ToolCall { id: "c2".into(), name: "ping_after".into(), arguments: json!({}) },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("survived".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Arc::new(agent_with(model.clone(), dir.path()));
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let new_hook_hits = Arc::new(AtomicUsize::new(0));
+    agent
+        .plugins()
+        .write()
+        .await
+        .register(Arc::new(ReloadableProfilePlugin {
+            tag: "v1",
+            agent: Arc::downgrade(&agent),
+            reloaded: reloaded.clone(),
+            new_hook_hits: new_hook_hits.clone(),
+            return_after_ms: Some(500),
+        }))
+        .unwrap();
+    let session = agent
+        .create_profile_session("prof", dir.path(), Some("testprof".into()))
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent.send_user_message(&session.id, "go", CancellationToken::new(), tx),
+    )
+    .await
+    .expect("turn hung waiting for profile reload")
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].system.contains("PROFILE_SYSTEM_v1"));
+    assert!(requests[1].system.contains("PROFILE_SYSTEM_v2"));
+    assert!(new_hook_hits.load(Ordering::SeqCst) > 0, "reloaded plugin hooks were not used");
+    let items = transcript(dir.path(), &session.id);
+    assert!(items.iter().any(|i| i.role == Role::Tool && i.content == "ping-v2"),
+        "new plugin tool did not run or was blocked by dead old hook: {items:?}");
+}
+
+#[tokio::test]
+async fn cancelling_while_waiting_for_missing_profile_aborts_promptly() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall { id: "c1".into(), name: "reload_self".into(), arguments: json!({}) },
+            ModelEvent::Finished,
+        ]),
+    ]));
+    let agent = Arc::new(agent_with(model, dir.path()));
+    agent
+        .plugins()
+        .write()
+        .await
+        .register(Arc::new(ReloadableProfilePlugin {
+            tag: "v1",
+            agent: Arc::downgrade(&agent),
+            reloaded: Arc::new(AtomicBool::new(false)),
+            new_hook_hits: Arc::new(AtomicUsize::new(0)),
+            return_after_ms: None,
+        }))
+        .unwrap();
+    let session = agent
+        .create_profile_session("prof", dir.path(), Some("testprof".into()))
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancellation = CancellationToken::new();
+    let cancel_handle = {
+        let token = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            token.cancel();
+        })
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        agent.send_user_message(&session.id, "go", cancellation, tx),
+    )
+    .await
+    .expect("cancel did not interrupt missing-profile wait")
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    cancel_handle.await.unwrap();
 }
