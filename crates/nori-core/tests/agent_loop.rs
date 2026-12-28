@@ -3140,3 +3140,82 @@ async fn profile_and_plain_system_prompts_both_carry_tools_and_sections_once() {
         }
     }
 }
+
+struct GateTool {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Tool for GateTool {
+    fn name(&self) -> &str { "gate" }
+    fn description(&self) -> &str { "Waits until released." }
+    fn parameters(&self) -> Value { json!({"type":"object"}) }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        self.started.notify_waiters();
+        self.release.notified().await;
+        Ok(ToolResult::success("gate-done"))
+    }
+}
+
+struct GatePlugin {
+    tool: Arc<GateTool>,
+}
+
+#[async_trait]
+impl Plugin for GatePlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "gate".into(), version: "1".into(), display_name: "Gate".into(),
+            description: "Gate plugin".into(), priority: 0, hooks_global: false,
+        }
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> { vec![self.tool.clone()] }
+}
+
+#[tokio::test]
+async fn steer_session_force_inserts_into_running_turn_after_tool_batch() {
+    let dir = tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = Arc::new(ScriptedModel::new(vec![
+        vec![Ok(ModelEvent::ToolCall { id: "c1".into(), name: "gate".into(), arguments: json!({}) }), Ok(ModelEvent::Finished)],
+        vec![Ok(ModelEvent::TextDelta("steered answer".into())), Ok(ModelEvent::Finished)],
+        vec![Ok(ModelEvent::TextDelta("unexpected extra turn".into())), Ok(ModelEvent::Finished)],
+    ]));
+    let agent = Arc::new(
+        Agent::builder(
+            model.clone(),
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .plugin(Arc::new(GatePlugin { tool: Arc::new(GateTool { started: started.clone(), release: release.clone() }) }))
+        .unwrap()
+        .build(),
+    );
+    let session = agent.create_session("steer", dir.path()).await.unwrap();
+    let sid = session.id.clone();
+    let runner_agent = agent.clone();
+    let runner = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        runner_agent.send_user_message(&sid, "initial task", CancellationToken::new(), tx).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+    assert!(agent.steer_session(&session.id, ContextItem::user_from("MANAGER_FORCE_INSERT", nori_core::MessageSender::Manager)));
+    release.notify_waiters();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), runner).await.unwrap().unwrap().unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 2, "steered turn must make exactly 2 model calls (no extra follow-up turn)");
+    let items = &requests[1].items;
+    let tool_pos = items.iter().position(|i| i.role == Role::Tool).expect("tool result present");
+    let steer_pos = items.iter().position(|i| i.content == "MANAGER_FORCE_INSERT").expect("steer item in next model request");
+    assert!(steer_pos > tool_pos, "steer message must come after all tool results (contiguity preserved)");
+    assert_eq!(items[steer_pos].sender(), nori_core::MessageSender::Manager);
+
+    // After turn ended, atomic active check must report false (bridge falls back to normal new turn).
+    assert!(!agent.steer_session(&session.id, ContextItem::user_from("too late", nori_core::MessageSender::Manager)));
+}

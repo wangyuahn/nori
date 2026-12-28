@@ -1225,6 +1225,9 @@ struct SendMessage {
     parent: Option<String>,
     #[serde(default)]
     sender: nori_core::MessageSender,
+    /// Force-insert into an already-running turn's context instead of returning 409.
+    #[serde(default)]
+    steer: bool,
 }
 
 async fn send_message(
@@ -1237,6 +1240,45 @@ async fn send_message(
         return Err(bad("the message is empty"));
     }
     if body.attachments.len()>8 {return Err(bad("每条消息最多 8 个附件"));}
+    if body.steer {
+        // Subscribe before enqueueing so TurnFinished broadcast after active-set removal cannot be missed.
+        let events = {
+            state
+                .sessions
+                .lock()
+                .await
+                .entry(id.clone())
+                .or_insert_with(|| broadcast::channel(512).0)
+                .clone()
+        };
+        let mut rx = events.subscribe();
+        let mut item = nori_core::ContextItem::user_from(body.text.clone(), body.sender);
+        if !body.attachments.is_empty() {
+            item.extra.insert("attachments".into(), Value::Array(body.attachments.clone()));
+        }
+        if state.agent.steer_session(&id, item) {
+            if !body.wait {
+                return Ok(Json(json!({ "ok": true, "injected": true })));
+            }
+            let mut reply = String::new();
+            loop {
+                match rx.recv().await {
+                    Ok(AgentEvent::TextDelta { session_id, text }) if session_id == id => reply.push_str(&text),
+                    Ok(AgentEvent::ToolStarted { session_id, .. }) if session_id == id => reply.clear(),
+                    Ok(AgentEvent::TurnFinished { session_id, outcome }) if session_id == id => {
+                        return Ok(Json(json!({"outcome": outcome, "reply": reply, "injected": true})));
+                    }
+                    Ok(AgentEvent::TurnFailed { session_id, error }) if session_id == id => {
+                        return Ok(Json(json!({"outcome": "failed", "error": error, "injected": true})));
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Ok(Json(json!({"outcome": "failed", "error": "session event stream closed", "injected": true})));
+                    }
+                }
+            }
+        }
+    }
     let mut turns = state.turns.lock().await;
     if turns.contains_key(&id) {
         return Err(ApiError::conflict(

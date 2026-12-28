@@ -115,6 +115,13 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
+#[derive(Default)]
+struct SteerState {
+    /// Sessions with an active `run_turn` loop right now.
+    active: std::collections::HashSet<SessionId>,
+    inbox: HashMap<SessionId, Vec<ContextItem>>,
+}
+
 pub struct Agent {
     pub settings: RwLock<crate::RuntimeSettings>,
     model: Arc<dyn Model>,
@@ -126,6 +133,7 @@ pub struct Agent {
     hooks: Arc<RwLock<Vec<Arc<dyn Hook>>>>,
     prompt_sections: Arc<RwLock<Vec<PromptSection>>>,
     locks: Mutex<HashMap<SessionId, Weak<Mutex<()>>>>,
+    steer: Arc<std::sync::Mutex<SteerState>>,
 }
 
 impl Agent {
@@ -493,6 +501,52 @@ impl Agent {
     }
 
     /// Replace the context file. The next turn adopts it like any other edit.
+    /// Queue an item into an already-running turn's context (force-insert / steer). Returns false
+    /// atomically when no turn loop is active anymore, so the caller can start a normal turn instead.
+    pub fn steer_session(&self, session_id: &SessionId, item: ContextItem) -> bool {
+        let mut steer = self.steer.lock().unwrap_or_else(|e| e.into_inner());
+        if !steer.active.contains(session_id) {
+            return false;
+        }
+        steer.inbox.entry(session_id.clone()).or_default().push(item);
+        true
+    }
+
+    /// Drain queued steer items into the context after all tool results of the previous batch are
+    /// already in place (tool pairing stays intact). Returns true when items were added.
+    async fn absorb_steer(
+        &self,
+        session_id: &SessionId,
+        context: &mut ContextFile,
+        events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+    ) -> CoreResult<bool> {
+        let items = self
+            .steer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inbox
+            .remove(session_id)
+            .unwrap_or_default();
+        if items.is_empty() {
+            return Ok(false);
+        }
+        context
+            .journal("steer", json!({ "count": items.len() }))
+            .await?;
+        if let Some(events) = events {
+            let _ = events.send(AgentEvent::ContextInserted {
+                session_id: session_id.clone(),
+                source: "steer".into(),
+                items: items.clone(),
+            });
+        }
+        for item in items {
+            context.push(item);
+        }
+        context.save(false).await?;
+        Ok(true)
+    }
+
     pub async fn write_context(&self, id: &SessionId, items: &[ContextItem]) -> CoreResult<()> {
         let raw = crate::context::serialize_transcript(items)?;
         self.contexts.write(id, &raw).await?;
@@ -610,6 +664,11 @@ impl Agent {
         session.touch();
         self.sessions.save(&session).await?;
 
+        self.steer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .insert(session.id.clone());
         let started = Instant::now();
         let started_at_ms = crate::session::now_ms();
         // Nothing a plugin, a tool or a provider does may take the application down with it: a panic
@@ -632,6 +691,28 @@ impl Agent {
                 panic_message(panic)
             ))),
         };
+        // Atomically stop accepting new steer items and persist any that arrived after the loop's
+        // last drain, so nothing is ever silently dropped.
+        let leftover_steer = {
+            let mut steer = self.steer.lock().unwrap_or_else(|e| e.into_inner());
+            steer.active.remove(&session.id);
+            steer.inbox.remove(&session.id).unwrap_or_default()
+        };
+        if !leftover_steer.is_empty()
+            && let Ok(mut context) = ContextFile::open(self.contexts.clone(), session.id.clone()).await
+        {
+            let count = leftover_steer.len();
+            let _ = context.journal("steer", json!({ "count": count })).await;
+            let _ = events.send(AgentEvent::ContextInserted {
+                session_id: session.id.clone(),
+                source: "steer".into(),
+                items: leftover_steer.clone(),
+            });
+            for item in leftover_steer {
+                context.push(item);
+            }
+            let _ = context.save(false).await;
+        }
 
         // The turn is over for the plugins too, and they may still add to its context.
         let hooks = self.all_hooks(&session).await;
@@ -733,7 +814,7 @@ impl Agent {
 
         let mut started = Event::TurnStarted {
             session_id: session.id.clone(),
-            text,
+            text: text.clone(),
         };
         self.emit(&mut started, &mut ctx, &hooks, Some(cancellation))
             .await?;
@@ -784,6 +865,7 @@ impl Agent {
             if cancellation.is_cancelled() {
                 return finish_cancelled(&mut context, None).await;
             }
+            self.absorb_steer(&session.id, &mut context, Some(events)).await?;
             if let Some(edit) = self
                 .adopt_edit(
                     &mut context,
@@ -958,6 +1040,9 @@ impl Agent {
                 .await?;
             if calls.is_empty() {
                 self.flush(&mut ctx, &mut context, None).await?;
+                if self.absorb_steer(&session.id, &mut context, Some(events)).await? {
+                    continue;
+                }
                 // A completed final assistant reply with no open tool calls is provider-produced
                 // and part of a valid complete conversation: include it in last_good.
                 let final_items = context.items().to_vec();
@@ -1896,6 +1981,7 @@ impl AgentBuilder {
             hooks: Arc::new(RwLock::new(self.hooks)),
             prompt_sections: Arc::new(RwLock::new(self.prompt_sections)),
             locks: Mutex::new(HashMap::new()),
+            steer: Arc::new(std::sync::Mutex::new(SteerState::default())),
         }
     }
 }
