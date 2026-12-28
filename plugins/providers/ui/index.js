@@ -159,7 +159,7 @@ var offlinePresets = [
 ];
 var protocols = { chat: "OpenAI Chat Completions", responses: "OpenAI Responses", anthropic: "Anthropic Messages" };
 var reasoningModes = { auto: "\u81EA\u52A8\uFF08DeepSeek \u7B49\u5F00\u542F\uFF09", on: "\u5F00\u542F\uFF08\u56DE\u4F20 reasoning_content\uFF09", off: "\u5173\u95ED\uFF08\u4E0D\u56DE\u4F20\uFF09" };
-var efforts = { none: "\u5173\u95ED", minimal: "\u6781\u4F4E", low: "\u4F4E", medium: "\u4E2D", high: "\u9AD8", xhigh: "\u6781\u9AD8 (xhigh)", max: "Max", ultra: "Ultra" };
+var effortSuggestions = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 var pageSize = 8;
 var modalities = { text: "\u6587\u672C", image: "\u56FE\u7247", audio: "\u97F3\u9891", video: "\u89C6\u9891" };
 async function config(op, fields = {}) {
@@ -560,7 +560,7 @@ function Editor({ initial, onClose, onSaved, allPresets }) {
     model.effort_source === "manual" ? "\u624B\u52A8\u6307\u5B9A \xB7 \u70B9\u6B64\u81EA\u52A8" : "\u81EA\u52A8\uFF1A\u8DDF\u968F\u76EE\u5F55"
   ), (() => {
     const current = model.efforts || [];
-    const candidates = [.../* @__PURE__ */ new Set([...Object.keys(efforts), ...current, ...Object.keys(model.variants || {})])];
+    const candidates = [.../* @__PURE__ */ new Set([...effortSuggestions, ...current, ...Object.keys(model.variants || {})])];
     return candidates.map((key) => /* @__PURE__ */ react_default.createElement("label", { key, title: key }, /* @__PURE__ */ react_default.createElement(
       "input",
       {
@@ -568,7 +568,7 @@ function Editor({ initial, onClose, onSaved, allPresets }) {
         checked: current.includes(key),
         onChange: (e) => change(model.id, { efforts: e.target.checked ? [...current, key] : current.filter((v) => v !== key), effort_source: "manual" })
       }
-    ), efforts[key] || key));
+    ), key));
   })())))), error && /* @__PURE__ */ react_default.createElement("div", { className: "banner error", role: "alert" }, error), /* @__PURE__ */ react_default.createElement("div", { className: "provider-buttons" }, draft.id && /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "btn danger", onClick: () => {
     if (window.confirm(`\u5220\u9664 ${draft.name} \u53CA\u5176\u6A21\u578B\uFF1F`)) run("delete");
   } }, /* @__PURE__ */ react_default.createElement(Trash2, { size: 14 }), "\u5220\u9664"), /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "btn", onClick: onClose }, "\u53D6\u6D88"), /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "btn primary", disabled: !draft.base || !draft.name || !!manual.trim(), onClick: () => run("save") }, /* @__PURE__ */ react_default.createElement(Save, { size: 14 }), busy === "save" ? "\u4FDD\u5B58\u4E2D\u2026" : draft.models.length ? "\u4FDD\u5B58\u670D\u52A1\u5546" : "\u81EA\u52A8\u62C9\u53D6\u5E76\u4FDD\u5B58")));

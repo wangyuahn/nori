@@ -160,6 +160,15 @@ def check_presets():
     assert by_id['zzz-anthropic-only']['protocol'] == 'anthropic'
     assert by_id['zzz-no-api']['name'] == 'ZZZ No API'
 
+    # GPT effort levels: keep catalog levels verbatim and append ultra / persistent for GPT reasoning models.
+    assert models_dev.with_gpt_extra_efforts('gpt-5.4', ['none', 'low', 'medium', 'high', 'xhigh']) == \
+        ['none', 'low', 'medium', 'high', 'xhigh', 'ultra', 'persistent']
+    assert models_dev.with_gpt_extra_efforts('openai/gpt-6-sol', ['low', 'max']) == ['low', 'max', 'ultra', 'persistent']
+    assert models_dev.with_gpt_extra_efforts('gpt-4o', []) == []
+    assert models_dev.with_gpt_extra_efforts('deepseek-v4-pro', ['low', 'high', 'max']) == ['low', 'high', 'max']
+    enr = models_dev.enrich_model({'id': 'gpt-5.4', 'efforts': ['low', 'high']}, 'gpt-5.4', 'https://api.openai.com/v1', {})
+    assert enr['efforts'] == ['low', 'high', 'ultra', 'persistent']
+
 
 if __name__ == '__main__':
     check_presets()

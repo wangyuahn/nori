@@ -13,7 +13,7 @@ const offlinePresets = [
 
 const protocols = { chat: 'OpenAI Chat Completions', responses: 'OpenAI Responses', anthropic: 'Anthropic Messages' };
 const reasoningModes = { auto: '自动（DeepSeek 等开启）', on: '开启（回传 reasoning_content）', off: '关闭（不回传）' };
-const efforts = { none: '关闭', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高 (xhigh)', max: 'Max', ultra: 'Ultra' };
+const effortSuggestions = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const pageSize = 8;
 const modalities = { text: '文本', image: '图片', audio: '音频', video: '视频' };
 
@@ -443,9 +443,9 @@ function Editor({ initial, onClose, onSaved, allPresets }) {
               const current = model.efforts || [];
               // Show common suggestions plus every variant/level this model's catalog or variants declares,
               // so catalog-native levels (e.g. max, xhigh, or future names) always appear and never vanish.
-              const candidates = [...new Set([...Object.keys(efforts), ...current, ...Object.keys(model.variants || {})])];
+              const candidates = [...new Set([...effortSuggestions, ...current, ...Object.keys(model.variants || {})])];
               return candidates.map(key => <label key={key} title={key}><input type="checkbox" checked={current.includes(key)}
-                onChange={e => change(model.id, { efforts: e.target.checked ? [...current, key] : current.filter(v => v !== key), effort_source: 'manual' })} />{efforts[key] || key}</label>);
+                onChange={e => change(model.id, { efforts: e.target.checked ? [...current, key] : current.filter(v => v !== key), effort_source: 'manual' })} />{key}</label>);
             })()}
           </div>
         </div>}

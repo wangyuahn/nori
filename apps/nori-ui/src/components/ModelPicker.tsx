@@ -3,7 +3,8 @@ import { Brain, Cpu, RotateCcw } from 'lucide-react';
 import { useCore } from '../core';
 import type { ModelSelection } from '../plugin-api';
 
-const levels: Record<string,string> = { none:'关闭', minimal:'极低', low:'低', medium:'中', high:'高', xhigh:'极高 (xhigh)', max:'Max', ultra:'Ultra' };
+// Effort levels are shown verbatim in English (low/medium/high/xhigh/max/ultra/persistent...), never translated.
+const DEFAULT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
 interface Props {
   label?: string;
@@ -23,7 +24,7 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
   const selection = override ?? settings;
   const model = selection.model ?? runtime.default_model ?? '';
   const option = models.find(m=>m.id===model);
-  const efforts = option?.efforts ?? Object.keys(levels);
+  const efforts = option?.efforts ?? DEFAULT_EFFORTS;
   const effort = selection.reasoning_effort ?? '';
   const title = option ? `${option.label}${option.context ? ` · ${option.context.toLocaleString()} tokens` : ''}${describeModalities(option)}` : '未配置模型';
   const save = async (next: ModelSelection | null) => {
@@ -54,7 +55,7 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
         onChange={e=>void save({model:selection.model,reasoning_effort:e.target.value||null})}>
         <option value="">{efforts.length ? '默认思考' : '默认'}</option>
         {effort && !efforts.includes(effort) && <option disabled value={effort}>档位不可用</option>}
-        {efforts.map(level=><option key={level} value={level}>{levels[level] ?? level}</option>)}
+        {efforts.map(level=><option key={level} value={level}>{level}</option>)}
       </select>
     </label>
     {override && <button className="btn-icon small" type="button" disabled={locked} title="恢复跟随 Task 默认" aria-label={`${label}恢复跟随 Task 默认`} onClick={()=>void save(null)}><RotateCcw size={14}/></button>}

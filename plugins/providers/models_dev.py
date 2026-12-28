@@ -261,6 +261,21 @@ def map_efforts(entry):
     return []
 
 
+def with_gpt_extra_efforts(model_id, efforts):
+    """models.dev omits Codex's `ultra` and `persistent` (Persistent Mode) levels from many GPT
+    reasoning_options lists. Keep every catalog-declared level verbatim and append those extras
+    for reasoning-capable GPT models so users can select them just like CC Switch / Codex."""
+    out = list(efforts or [])
+    if not out:
+        return out  # non-reasoning models (e.g. gpt-4o) stay without effort levels
+    seg = str(model_id or '').rsplit('/', 1)[-1].lower()
+    if seg.startswith('gpt-') or seg.startswith('gpt.'):
+        for extra in ('ultra', 'persistent'):
+            if extra not in out:
+                out.append(extra)
+    return out
+
+
 def from_catalog_entry(model_key, entry):
     limit = entry.get('limit') or {}
     context = limit.get('context')
@@ -269,10 +284,11 @@ def from_catalog_entry(model_key, entry):
     mods = entry.get('modalities') if isinstance(entry.get('modalities'), dict) else {}
     inputs = map_modalities(mods, 'input')
     outputs = map_modalities(mods, 'output')
+    mid = str(entry.get('id') or model_key)
     return {
-        'id': str(entry.get('id') or model_key),
+        'id': mid,
         'context': context,
-        'efforts': map_efforts(entry),
+        'efforts': with_gpt_extra_efforts(mid, map_efforts(entry)),
         'modalities': {'input': inputs, 'output': outputs},
         'modality_sources': {
             'input': 'auto' if inputs is not None else 'unknown',
@@ -456,17 +472,20 @@ def enrich_model(row, raw_id, provider_base, catalog, upstream_levels=None):
     out = dict(row)
     esrc = out.get('effort_source') if out.get('effort_source') in ('auto', 'manual') else 'auto'
     out['effort_source'] = esrc
+    if found:
+        _, _, entry = found
+        md = from_catalog_entry(str(entry.get('id') or raw_id), entry)
+        if out.get('context') is None and md['context'] is not None:
+            out['context'] = md['context']
+        if not out.get('variants') and esrc != 'manual':
+            if upstream_levels:
+                out['efforts'] = list(dict.fromkeys(e for e in upstream_levels if isinstance(e, str)))
+            elif md['efforts']:
+                out['efforts'] = list(md['efforts'])
+    if esrc != 'manual':
+        out['efforts'] = with_gpt_extra_efforts(raw_id, out.get('efforts'))
     if not found:
         return out
-    _, _, entry = found
-    md = from_catalog_entry(str(entry.get('id') or raw_id), entry)
-    if out.get('context') is None and md['context'] is not None:
-        out['context'] = md['context']
-    if not out.get('variants') and esrc != 'manual':
-        if upstream_levels:
-            out['efforts'] = list(dict.fromkeys(e for e in upstream_levels if isinstance(e, str)))
-        elif md['efforts']:
-            out['efforts'] = list(md['efforts'])
     mods = dict(out.get('modalities') or {'input': None, 'output': None})
     sources = dict(out.get('modality_sources') or {'input': 'unknown', 'output': 'unknown'})
     for side in ('input', 'output'):
