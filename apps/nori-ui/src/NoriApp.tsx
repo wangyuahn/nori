@@ -76,13 +76,26 @@ export function NoriApp() {
     let active = true;
     const poll = () => {
       void client.listBackground().then(list => { if (active) setBgTaskCount(list.length); }, () => undefined);
+      void client.listSessions().then(list => {
+        if (!active) return;
+        setSessions(prev => {
+          const sig = (arr: Session[]) => arr.map(s => `${s.id}:${s.status}:${s.updated_at_ms}:${s.title}`).join('|');
+          return sig(prev) === sig(list) ? prev : list;
+        });
+      }, () => undefined);
     };
     poll();
-    const timer = window.setInterval(poll, 5000);
+    const timer = window.setInterval(poll, 4000);
     return () => { active = false; window.clearInterval(timer); };
   }, [client]);
 
-  const hasActivities = sessions.some(session => !session.profile) || bgTaskCount > 0;
+  // Status dot: red when failed activities exist (takes priority), yellow when something is running.
+  // Idle sessions alone never light the dot.
+  const activityDot: 'failed' | 'running' | null = sessions.some(session => !session.profile && session.status === 'failed')
+    ? 'failed'
+    : sessions.some(session => !session.profile && session.status === 'running') || bgTaskCount > 0
+      ? 'running'
+      : null;
 
   const canLeaveContext = useCallback(() => !contextDirty.current || window.confirm('放弃未保存的上下文修改？'), []);
   const togglePanel = useCallback((next: typeof panel) => {
@@ -464,7 +477,7 @@ export function NoriApp() {
           {renderSlot('topbar')}
           <button title="新建活动" aria-label="新建活动" onClick={() => openSession(null)}><SquarePen size={17}/></button>
           {home && <button title="上下文文件" aria-label="上下文文件" aria-pressed={panel === 'context'} onClick={() => togglePanel('context')}><FileJson size={17}/><span>上下文</span></button>}
-          <button title="活动" aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span>{hasActivities && <i className="activity-badge-dot" aria-hidden="true"/>}</button>
+          <button title={activityDot === 'failed' ? '活动（有失败的活动）' : activityDot === 'running' ? '活动（有正在运行的活动）' : '活动'} aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span>{activityDot && <i className="activity-badge-dot" data-kind={activityDot} aria-hidden="true"/>}</button>
           {nav('settings')}
         </div>
         <WindowControls/>
