@@ -95,6 +95,8 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const markUserScroll = () => { userScrollAt.current = performance.now(); };
 
   const pendingDeltas = useRef<Array<{ kind: 'text' | 'reasoning'; text: string } | { kind: 'tool_output'; callId: string; chunk: string }>>([]);
+  // Last message sent from this composer; used to restore it to draft if cancelled before any model reply.
+  const lastSentRef = useRef<{ sessionId: string; text: string; attachments: AttachedFile[] } | null>(null);
   const deltaTimer = useRef<number | null>(null);
   const flushDeltas = useCallback(() => {
     if (deltaTimer.current !== null) {
@@ -265,6 +267,27 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
             setRunning(false);
             setLiveBlocks([]);
             if (!loaded) return;
+            // If cancel happened before any model reply, core withdrew the unanswered user item:
+            // return it (and its attachments) to the composer instead of leaving it lost.
+            const lastSent = lastSentRef.current;
+            if (event.type === 'turn_finished' && event.outcome === 'cancelled' && lastSent && lastSent.sessionId === sessionId) {
+              let lastUserIdx = -1;
+              for (let i = loaded.items.length - 1; i >= 0; i -= 1) {
+                if (isUserMessage(loaded.items[i])) { lastUserIdx = i; break; }
+              }
+              const keptInContext = lastUserIdx >= 0 && loaded.items[lastUserIdx].content === lastSent.text;
+              if (!keptInContext) {
+                lastSentRef.current = null;
+                const typedSince = drafts.current.get(sessionId) || '';
+                setDraft(typedSince ? `${lastSent.text}\n${typedSince}` : lastSent.text);
+                if (lastSent.attachments.length) {
+                  const existingAtt = attachmentDrafts.get(sessionId) || [];
+                  const nextAtt = [...lastSent.attachments, ...existingAtt.filter(a => !lastSent.attachments.some(s => s.id === a.id))];
+                  attachmentDrafts.set(sessionId, nextAtt);
+                  setAttachments(nextAtt);
+                }
+              }
+            }
             const finishedTurn = Math.max(0, countUserMessages(loaded.items) - 1);
             setSettledTurns(finishedBlocks.length && blocksMatchTurnItems(finishedBlocks, itemsOfTurn(loaded.items, finishedTurn))
               ? { [finishedTurn]: finishedBlocks }
@@ -329,6 +352,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         id = session.id;
       }
       if (currentId.current === sessionId) {setDraft('');setAttachments([]);attachmentDrafts.delete(sessionId);}
+      lastSentRef.current = { sessionId: id, text, attachments: pendingAttachments };
       setStick(true);
       setScrolled(false);
       await client.sendMessage(id,text,pendingAttachments);

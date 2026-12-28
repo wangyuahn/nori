@@ -519,6 +519,14 @@ impl ContextFile {
         self.items.push(item);
     }
 
+    pub fn remove_at(&mut self, index: usize) -> Option<ContextItem> {
+        if index < self.items.len() {
+            Some(self.items.remove(index))
+        } else {
+            None
+        }
+    }
+
     pub fn path(&self) -> PathBuf {
         self.store.transcript_path(&self.session)
     }

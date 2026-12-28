@@ -1864,6 +1864,22 @@ async fn finish_cancelled(
 ) -> CoreResult<TurnOutcome> {
     // Adopt context-file edits made while the turn was running before saving the closing results.
     context.reload_if_edited("on cancellation").await?;
+    if context.open_tool_calls().is_empty()
+        && let Some(pos) = context.items().iter().rposition(|i| {
+            i.role == Role::User && i.name().is_none() && !i.content.starts_with("[harness]")
+        })
+        && !context.items()[pos + 1..].iter().any(|i| i.role == Role::Assistant)
+    {
+        // Cancelled before the provider produced any reply: withdraw the unanswered user message
+        // so the UI can return it to the composer draft without leaving a duplicate in context.
+        let removed = context.remove_at(pos).expect("index from items()");
+        context
+            .journal(
+                "cancel_unanswered",
+                json!({ "text": removed.content, "attachments": removed.attachments().len() }),
+            )
+            .await?;
+    }
     let open_before = context.open_tool_calls();
     let mut interrupted_id = None;
     if let Some(running) = running_call
