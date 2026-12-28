@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Brain, Check, ChevronDown, Cpu, RotateCcw, Search, X } from 'lucide-react';
+import { Brain, Check, ChevronDown, Cpu, RotateCcw, Search } from 'lucide-react';
 import { useCore } from '../core';
 import type { ModelSelection } from '../plugin-api';
 import type { ModelOption } from '../api';
@@ -39,7 +39,7 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [pos, setPos] = useState<{left:number; width:number; maxHeight:number; top?:number; bottom?:number}|null>(null);
-  const [effortTip, setEffortTip] = useState<string | null>(null);
+  const [hoverTip, setHoverTip] = useState<{ text: string; left: number; top?: number; bottom?: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -59,21 +59,29 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
     : model ? `当前模型 ID：${model}（不在当前服务商模型列表中）` : '未配置模型';
   const locked = saving || disabled;
 
-  // Compute why the effort select is disabled, with actionable guidance for the user.
+  // Concise explanation shown ONLY on hover over a disabled effort control (nothing shown otherwise).
   const effortDisabledReason = saving
-    ? '正在保存思考档位设置，请稍候…'
+    ? '正在保存设置，请稍候…'
     : locked
-      ? '当前活动正在生成回复（或正在加载会话），暂时不能修改思考强度。等本轮回复结束后再切换即可。'
+      ? '正在生成回复，本轮结束后可修改思考强度'
       : !model
-        ? '还没有选择模型，所以思考强度暂时不能设置。请先点击旁边的模型按钮选择一个模型。'
+        ? '尚未选择模型：请先选择模型再设置思考强度'
         : (!efforts.length && !effort)
-          ? '当前模型没有声明/配置支持的思考档位，所以无法切换。请到「设置 → 模型服务商」编辑对应服务商，展开此模型的「参数」，在「支持的档位」里勾选需要的档位（如 low、medium、high、max、ultra）并保存。'
+          ? '当前模型未配置思考档位：可在「设置 → 模型服务商 → 模型参数」中勾选'
           : '';
   const effortDisabled = Boolean(effortDisabledReason);
-  const effortShortHint = !effortDisabled ? '' : !model ? '需先选模型' : (!efforts.length && !effort) ? '未配置档位' : '暂不可改';
 
-  // Auto-dismiss inline hint when effort becomes enabled or selection changes.
-  useEffect(() => { setEffortTip(null); }, [model, effortDisabled]);
+  // Hide hover tooltip if control becomes enabled / selection changes.
+  useEffect(() => { setHoverTip(null); }, [model, effortDisabled]);
+
+  function showEffortHoverTip(e: React.MouseEvent<HTMLElement>) {
+    if (!effortDisabled) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const left = Math.max(12, Math.min(r.left, vw - 312));
+    if (r.top > 120) setHoverTip({ text: effortDisabledReason, left, bottom: vh - r.top + 6 });
+    else setHoverTip({ text: effortDisabledReason, left, top: r.bottom + 6 });
+  }
 
   function computePos() {
     const btn = triggerRef.current;
@@ -174,7 +182,7 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
       <Cpu size={15}/>
       <button type="button" ref={triggerRef} className="model-trigger" aria-haspopup="listbox" aria-expanded={pickerOpen}
         aria-label={`${label}模型`} onClick={() => {
-          if (locked) { setEffortTip('当前正在生成回复或保存设置，暂时不能切换模型。'); return; }
+          if (locked) return;
           const next = !pickerOpen;
           if (next) { setQuery(''); setActiveIndex(Math.max(0, models.findIndex(m => m.id === model))); setPos(computePos()); }
           setPickerOpen(next);
@@ -211,25 +219,22 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
       </div>}
     </div>
 
-    <div className="composer-model effort-field" title={effortDisabled ? effortDisabledReason : '思考程度（显示模型支持的原生档位，如 low / high / max）'}
-      onClick={() => { if (effortDisabled) setEffortTip(prev => prev ? null : effortDisabledReason); }}>
+    <div className="composer-model effort-field" style={effortDisabled ? { cursor: 'not-allowed' } : undefined}
+      onMouseEnter={showEffortHoverTip} onMouseLeave={() => setHoverTip(null)}>
       <Brain size={15}/>
       <select aria-label={`${label}思考程度`} disabled={effortDisabled} value={effort}
+        title={effortDisabled ? undefined : '思考程度（如 low / medium / high / max）'}
         style={effortDisabled ? { pointerEvents: 'none' } : undefined}
         onChange={e=>void save({model:selection?.model ?? null,reasoning_effort:e.target.value||null})}>
         <option value="">{efforts.length ? '默认思考' : '默认'}</option>
         {effort && !efforts.includes(effort) && <option disabled value={effort}>{effort}（不可用）</option>}
         {efforts.map(level=><option key={level} value={level}>{level}</option>)}
       </select>
-      {effortShortHint && <small className="effort-state-hint" role="note">{effortShortHint}</small>}
     </div>
 
     {override && <button className="btn-icon small" type="button" disabled={locked} title="恢复跟随 Task 默认" aria-label={`${label}恢复跟随 Task 默认`} onClick={()=>void save(null)}><RotateCcw size={14}/></button>}
     {local && !profile && <small className="local-model">仅此活动</small>}
-    {effortTip && <div className="model-effort-tip" role="status">
-      <span>{effortTip}</span>
-      <button type="button" className="btn-icon small" aria-label="关闭提示" title="关闭提示" onClick={() => setEffortTip(null)}><X size={13}/></button>
-    </div>}
+    {hoverTip && effortDisabled && <div className="effort-hover-tip" role="tooltip" style={{ left: hoverTip.left, ...(hoverTip.top !== undefined ? { top: hoverTip.top } : { bottom: hoverTip.bottom }) }}>{hoverTip.text}</div>}
   </div>;
 }
 
