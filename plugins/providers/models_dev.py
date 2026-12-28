@@ -35,15 +35,15 @@ PROVIDER_OVERRIDES = {
         'base': None,
         'protocol': 'chat',
         'order': 6,
-        'name': 'Kimi Coding Plan (kimi.com)',
-        'aliases': ['Kimi For Coding', 'Kimi Coding Plan', '月之暗面'],
+        # Display name stays verbatim from models.dev ('Kimi For Coding (kimi.com)'); aliases are
+        # search-only keywords and never change what the UI displays.
+        'aliases': ['Kimi Coding Plan'],
     },
     'kimi-code-plan-global': {
         'base': None,
         'protocol': 'chat',
         'order': 7,
-        'name': 'Kimi Coding Plan (kimi.ai)',
-        'aliases': ['Kimi For Coding', 'Kimi Coding Plan'],
+        'aliases': ['Kimi Coding Plan'],
     },
     'zai-coding-plan': {'base': None, 'protocol': 'chat', 'order': 8},
     'zai': {'base': None, 'protocol': 'chat', 'order': 9},
@@ -311,7 +311,7 @@ def list_presets(catalog):
         used.add(pid)
         presets.append({
             'id': pid,
-            'name': ov.get('name') or entry.get('name') or pid,
+            'name': entry.get('name') or pid,
             'base': base,
             'protocol': protocol,
             'reasoning_passthrough': 'auto',

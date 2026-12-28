@@ -153,7 +153,7 @@ def check_presets():
     assert 'kimi-code-plan-cn' in by_id
     kimi = by_id['kimi-code-plan-cn']
     assert kimi['popular'] and kimi['base'] == 'https://api.kimi.com/coding/v1' and kimi['protocol'] == 'chat'
-    assert kimi['name'] == 'Kimi Coding Plan (kimi.com)' and 'Kimi For Coding' in kimi['aliases']
+    assert kimi['name'] == 'Kimi For Coding (kimi.com)' and 'Kimi Coding Plan' in kimi['aliases']
     non_popular = [p for p in presets if not p['popular']]
     assert len(non_popular) == 150, f'catalog providers must not be truncated at 120, got {len(non_popular)}'
 
