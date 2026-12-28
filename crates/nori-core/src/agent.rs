@@ -437,6 +437,9 @@ impl Agent {
         let input_modalities = self
             .input_modalities(settings.selection(session).model.as_deref())
             .await;
+        // Only the persona header differs between plain and profile sessions; tools, prompt
+        // sections and trailing context rules are appended once on the shared tail below so
+        // profile sessions (e.g. Manager) never drift from the actual tools sent to the model.
         let mut system = if let Some(profile) = profile {
             let choice = session
                 .profile
@@ -456,10 +459,23 @@ impl Agent {
                 workspace: &session.workspace,
                 transcript_path: context_path,
                 tools,
-                sections: &sections,
+                sections: &[],
                 input_modalities: input_modalities.as_deref(),
             })
         };
+        let tool_names = tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        system.push_str(&format!("\nTools: {tool_names}"));
+        for section in &sections {
+            system.push_str(&format!(
+                "\n\n## {}\n\n{}",
+                section.name,
+                section.text.trim_end()
+            ));
+        }
         if session.profile.is_none() {
             system.push_str("\nMessage sources in this activity: in transcript.json, direct user items omit sender (sender defaults to user); items with sender=manager are task assignments or feedback from the Manager administrator (shown to you as user messages named manager). Treat manager assignments as delegated requirements, distinguish them from direct user instructions, report conflicts or missing authority instead of silently overriding the user, and keep the sender field of existing items when editing or consolidating transcript.json.");
         }

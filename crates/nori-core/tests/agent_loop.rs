@@ -3066,3 +3066,77 @@ async fn read_image_requires_context_reason_and_round_summary_has_no_token_dump(
     assert!(requests[1].items.iter().all(|i| i.attachments().is_empty()));
     assert!(requests[2].items.iter().any(|i| !i.attachments().is_empty()));
 }
+
+struct WebSearchStubTool;
+
+#[async_trait]
+impl Tool for WebSearchStubTool {
+    fn name(&self) -> &str { "web_search" }
+    fn description(&self) -> &str { "Search public docs." }
+    fn parameters(&self) -> Value { json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]}) }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        Ok(ToolResult::success("[]"))
+    }
+}
+
+struct SearchStubPlugin;
+
+#[async_trait]
+impl Plugin for SearchStubPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "search".into(), version: "1".into(), display_name: "Search".into(),
+            description: "Search plugin".into(), priority: 0, hooks_global: false,
+        }
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> { vec![Arc::new(WebSearchStubTool)] }
+}
+
+struct TesterProfilePlugin;
+
+#[async_trait]
+impl Plugin for TesterProfilePlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "tester".into(), version: "1".into(), display_name: "Tester".into(),
+            description: "Profile test".into(), priority: 0, hooks_global: false,
+        }
+    }
+    fn profile(&self) -> Option<ChatProfile> {
+        Some(ChatProfile {
+            independent_model: false, inherit_tools: true, label: "Tester".into(),
+            system: "PERSONA_HEADER".into(), default: false, color: None, choices: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn profile_and_plain_system_prompts_both_carry_tools_and_sections_once() {
+    for profile in [Some("tester".to_owned()), None] {
+        let dir = tempdir().unwrap();
+        let model = Arc::new(ScriptedModel::new(vec![vec![Ok(ModelEvent::TextDelta("done".into())), Ok(ModelEvent::Finished)]]));
+        let agent = Agent::builder(
+            model.clone(),
+            Arc::new(FileContextStore::new(dir.path())),
+            Arc::new(JsonSessionStore::new(dir.path())),
+        )
+        .plugin(Arc::new(SearchStubPlugin))
+        .unwrap()
+        .plugin(Arc::new(TesterProfilePlugin))
+        .unwrap()
+        .prompt_section(PromptSection { name: "ExtraGuide".into(), text: "EXTRA_GUIDE_BODY".into(), priority: 1 })
+        .build();
+        let session = agent.create_profile_session("p", dir.path(), profile.clone()).await.unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        agent.send_user_message(&session.id, "hi", CancellationToken::new(), tx).await.unwrap();
+        let requests = model.requests.lock().await;
+        let system = &requests[0].system;
+        assert_eq!(system.matches("\nTools:").count(), 1, "exactly one Tools line for {profile:?}: {system}");
+        assert!(system.contains("web_search"), "web_search named in system prompt for {profile:?}");
+        assert_eq!(system.matches("## ExtraGuide").count(), 1, "prompt section appended once for {profile:?}");
+        assert!(system.contains("EXTRA_GUIDE_BODY"));
+        if profile.is_some() {
+            assert!(system.starts_with("PERSONA_HEADER"));
+        }
+    }
+}

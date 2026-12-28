@@ -35,12 +35,6 @@ pub struct DefaultPrompt;
 
 impl PromptBuilder for DefaultPrompt {
     fn build(&self, context: &PromptContext<'_>) -> String {
-        let tools = context
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
         let shell = match crate::tools::BashTool::shell_path() {
             Ok(path) => format!("{} (invoked as shell -c, non-login)", path.display()),
             Err(error) => format!("unavailable ({error})"),
@@ -52,14 +46,13 @@ impl PromptBuilder for DefaultPrompt {
             Some(_) => "Model input modalities: provider catalog reported an empty/unconfirmed list. Images attached via read/context_insert are sent optimistically and you see them on the next call if the API accepts them.".to_owned(),
             None => "Model input modalities: not reported by provider. Images attached via read/context_insert are sent optimistically, and the API response confirms whether image input works.".to_owned(),
         };
-        let mut prompt = format!(
+        let prompt = format!(
             "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation \
              to you, executes the tools you call, and appends their results. Nothing else is decided for you. \
              How you approach the task, how you use your context, and so on are all yours to manage.\n\n\
              Workspace: {}\n\
              Platform: {} ({})\n\
              Shell: {}\n\
-             Tools: {}\n\
              {modalities_line}\n\n\
              Your editable context is stored in {}. The framework writes it after every round. You can edit \
              it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent \
@@ -82,16 +75,8 @@ impl PromptBuilder for DefaultPrompt {
             std::env::consts::OS,
             std::env::consts::ARCH,
             shell,
-            tools,
             context.transcript_path.display(),
         );
-        for section in context.sections {
-            prompt.push_str(&format!(
-                "\n\n## {}\n\n{}",
-                section.name,
-                section.text.trim_end()
-            ));
-        }
         prompt
     }
 }
