@@ -71,6 +71,19 @@ export function NoriApp() {
   const [runtime,setRuntime]=useState<Runtime|null>(null);
   const [models,setModels]=useState<ModelOption[]>([]);
   const contextDirty = useRef(false);
+  const [bgTaskCount, setBgTaskCount] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const poll = () => {
+      void client.listBackground().then(list => { if (active) setBgTaskCount(list.length); }, () => undefined);
+    };
+    poll();
+    const timer = window.setInterval(poll, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [client]);
+
+  const hasActivities = sessions.some(session => !session.profile) || bgTaskCount > 0;
+
   const canLeaveContext = useCallback(() => !contextDirty.current || window.confirm('放弃未保存的上下文修改？'), []);
   const togglePanel = useCallback((next: typeof panel) => {
     if (!canLeaveContext()) return;
@@ -147,6 +160,12 @@ export function NoriApp() {
   const refreshSessions = useCallback(async () => {
     setSessions(await client.listSessions());
   }, [client]);
+
+  // Keep the top-bar activity dot in sync when the activity panel is opened or closed.
+  useEffect(() => {
+    void refreshSessions().catch(() => undefined);
+    void client.listBackground().then(list => setBgTaskCount(list.length)).catch(() => undefined);
+  }, [panel, refreshSessions, client]);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -445,7 +464,7 @@ export function NoriApp() {
           {renderSlot('topbar')}
           <button title="新建活动" aria-label="新建活动" onClick={() => openSession(null)}><SquarePen size={17}/></button>
           {home && <button title="上下文文件" aria-label="上下文文件" aria-pressed={panel === 'context'} onClick={() => togglePanel('context')}><FileJson size={17}/><span>上下文</span></button>}
-          <button title="活动" aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span></button>
+          <button title="活动" aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span>{hasActivities && <i className="activity-badge-dot" aria-hidden="true"/>}</button>
           {nav('settings')}
         </div>
         <WindowControls/>

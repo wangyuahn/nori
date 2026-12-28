@@ -140,7 +140,8 @@ button svg, .lucide { flex-shrink: 0; }
 .directory span:last-child { margin-left: 3px; color: var(--border-strong); }
 .top-bar strong { font-weight: 550; font-size: 14px; }
 .top-bar-actions { margin-left: auto; gap: 6px; overflow-x: auto; scrollbar-width:none; flex-shrink:0; max-width:65%; }
-.top-bar-actions > button { padding: 0 10px; }
+.top-bar-actions > button { position: relative; padding: 0 10px; }
+.activity-badge-dot { position: absolute; top: 5px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: #eab308; box-shadow: 0 0 0 1.5px var(--bg); pointer-events: none; }
 .top-bar-drag { flex: 1; min-width: 16px; align-self: stretch; }
 .window-controls { display: flex; align-self: stretch; flex: none; margin-right: -24px; }
 .window-controls button { display: grid; place-items: center; width: 44px; border-radius: 0; color: var(--text-secondary); }
