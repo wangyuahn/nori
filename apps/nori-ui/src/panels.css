@@ -40,8 +40,10 @@
 .panel-actions { padding: 12px 14px; }
 .panel-stat { color: var(--text-muted); font-size: 12px; margin-right: auto; }
 .context-panel .banner { margin: 0 14px 10px; }
-.context-panel .context-editor { flex: 1; min-height: 0; resize: none; margin: 0 14px 14px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font: 13px/1.65 var(--mono); tab-size: 2; outline: none; }
+.context-panel .context-editor { flex: 1; min-height: 0; overflow: auto; margin: 0 14px 14px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font: 13px/1.65 var(--mono); tab-size: 2; outline: none; white-space: pre; }
 .context-panel .context-editor:focus { border-color: var(--focus); }
+.context-panel .context-ce-line { white-space: pre; min-height: 1.65em; content-visibility: auto; contain-intrinsic-size: auto 1.65em; }
+.context-panel .context-ce.wrap-soft .context-ce-line { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .panel-cursor { color: var(--text-muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; margin-right: 0; }
 
 /* Native modal windows */
