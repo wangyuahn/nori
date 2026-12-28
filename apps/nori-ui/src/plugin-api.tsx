@@ -313,7 +313,7 @@ export interface WorkRow {
 /** The one container that holds everything an agent did in a turn before its reply. */
 export interface WorkGroupProps {
   host: PluginHostApi;
-  /** Some row is still being produced. */
+  /** Still actively producing this trailing work segment (no message bubble after it yet). */
   live: boolean;
   /** How long the turn has taken, in ms; `null` when it is not known. */
   durationMs: number | null;

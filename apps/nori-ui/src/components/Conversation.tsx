@@ -415,14 +415,18 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   let groups = 0;
   let open: { steps: WorkRow[]; nodes: React.ReactNode[] } | null = null;
 
-  const closeWork = () => {
+  const closeWork = (afterBubble = false) => {
     if (!open) return;
     const group = open;
     open = null;
+    // Fold bound to emitting a message bubble: once a bubble follows this work segment, its
+    // work is done and folds immediately — even while the overall turn is still running.
+    // Only the trailing segment with no bubble after it yet stays live during the turn.
+    const groupLive = !afterBubble && isLive(turn);
     const core = <CoreWorkGroup
       key={`work-${groups++}`}
       host={host}
-      live={isLive(turn)}
+      live={groupLive}
       durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}
       rows={group.steps}
     >{group.nodes}</CoreWorkGroup>;
@@ -432,7 +436,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       : <PluginBoundary key={`work-${groups}`} label="工作过程容器" fallback={core}>
         <WorkGroup
           host={host}
-          live={isLive(turn)}
+          live={groupLive}
           durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}
           rows={group.steps}
         >{group.nodes}</WorkGroup>
@@ -454,7 +458,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       open.nodes.push(node);
       return;
     }
-    closeWork();
+    closeWork(true);
     rows.push(node);
     if (view.item.role === 'assistant' && !view.call && view.reasoning === undefined && !view.live && view.item.content) {
       rows.push(<CopyButton key={`${key}-copy`} text={view.item.content}/>);

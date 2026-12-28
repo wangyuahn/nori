@@ -113,7 +113,7 @@ export function CoreTurnHeader({ durationMs, live, agentLabel }: TurnHeaderProps
 }
 
 /** Everything the agent did in a turn, in one container that can be folded away. */
-/** Open while the turn is running; folded to its summary line once the turn is over. */
+/** Open while this work segment is still trailing with no message bubble after it; folds once a bubble follows or the turn ends. */
 const FOLD_MS = 180;
 
 export function CoreWorkGroup({ live, rows, children }: WorkGroupProps) {
