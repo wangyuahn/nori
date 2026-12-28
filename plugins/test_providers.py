@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -89,9 +90,11 @@ def run(home):
         for protocol in ['chat', 'responses', 'anthropic']:
             draft = dict(base=f'http://127.0.0.1:{fixture.server_port}/v1', name=protocol, protocol=protocol, key='fixture')
             draft['models'] = config('discover', provider=draft)
-            assert draft['models'][0] == dict(id='vendor/shared',context=65536,efforts=['low','high'],
-                modalities={'input':['text','image','audio','video'],'output':['text','image']},
-                modality_sources={'input':'auto','output':'auto'})
+            row = draft['models'][0]
+            for key, val in dict(id='vendor/shared', context=65536, efforts=['low', 'high'],
+                    modalities={'input': ['text', 'image', 'audio', 'video'], 'output': ['text', 'image']},
+                    modality_sources={'input': 'auto', 'output': 'auto'}).items():
+                assert row.get(key) == val, (key, row)
             assert draft['models'][1]['modality_sources']=={'input':'unknown','output':'unknown'}
             draft['models'][1]['modalities']={'input':['text','audio'],'output':['text']}
             draft['models'][1]['modality_sources']={'input':'manual','output':'manual'}
@@ -134,6 +137,28 @@ def run(home):
         fixture.shutdown()
 
 
+def check_presets():
+    sys.path.insert(0, str(ROOT / 'plugins' / 'providers'))
+    import models_dev
+    catalog = {
+        f'aaa-vendor-{i:03d}': {'name': f'AAA Vendor {i:03d}', 'api': f'https://v{i}.example.com/v1', 'npm': '@ai-sdk/openai-compatible', 'models': {}}
+        for i in range(150)
+    }
+    catalog['kimi-code-plan-cn'] = {
+        'name': 'Kimi For Coding (kimi.com)', 'api': 'https://api.kimi.com/coding/v1',
+        'npm': '@ai-sdk/openai-compatible', 'env': ['KIMI_API_KEY'], 'models': {},
+    }
+    presets = models_dev.list_presets(catalog)
+    by_id = {p['id']: p for p in presets}
+    assert 'kimi-code-plan-cn' in by_id
+    kimi = by_id['kimi-code-plan-cn']
+    assert kimi['popular'] and kimi['base'] == 'https://api.kimi.com/coding/v1' and kimi['protocol'] == 'chat'
+    assert kimi['name'] == 'Kimi Coding Plan (kimi.com)' and 'Kimi For Coding' in kimi['aliases']
+    non_popular = [p for p in presets if not p['popular']]
+    assert len(non_popular) == 150, f'catalog providers must not be truncated at 120, got {len(non_popular)}'
+
+
 if __name__ == '__main__':
+    check_presets()
     with tempfile.TemporaryDirectory() as directory:
         run(directory)

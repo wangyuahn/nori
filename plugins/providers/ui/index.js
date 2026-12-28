@@ -3,13 +3,13 @@ var R = globalThis.__NORI__.react;
 var react_default = R;
 var { Activity, Children, Component, Fragment, Profiler, PureComponent, StrictMode, Suspense, ViewTransition, __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE, __COMPILER_RUNTIME, act, addTransitionType, cache, cacheSignal, captureOwnerStack, cloneElement, createContext, createElement, createRef, forwardRef, isValidElement, lazy, memo, startTransition, unstable_useCacheRefresh, use, useActionState, useCallback, useContext, useDebugValue, useDeferredValue, useEffect, useEffectEvent, useId, useImperativeHandle, useInsertionEffect, useLayoutEffect, useMemo, useOptimistic, useReducer, useRef, useState, useSyncExternalStore, useTransition, version } = R;
 
-// node_modules/lucide-react/dist/esm/shared/src/utils.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/shared/src/utils.js
 var toKebabCase = (string) => string.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
 var mergeClasses = (...classes) => classes.filter((className, index, array) => {
   return Boolean(className) && className.trim() !== "" && array.indexOf(className) === index;
 }).join(" ").trim();
 
-// node_modules/lucide-react/dist/esm/defaultAttributes.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/defaultAttributes.js
 var defaultAttributes = {
   xmlns: "http://www.w3.org/2000/svg",
   width: 24,
@@ -22,7 +22,7 @@ var defaultAttributes = {
   strokeLinejoin: "round"
 };
 
-// node_modules/lucide-react/dist/esm/Icon.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/Icon.js
 var Icon = forwardRef(
   ({
     color = "currentColor",
@@ -54,7 +54,7 @@ var Icon = forwardRef(
   }
 );
 
-// node_modules/lucide-react/dist/esm/createLucideIcon.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/createLucideIcon.js
 var createLucideIcon = (iconName, iconNode) => {
   const Component2 = forwardRef(
     ({ className, ...props }, ref) => createElement(Icon, {
@@ -68,32 +68,35 @@ var createLucideIcon = (iconName, iconNode) => {
   return Component2;
 };
 
-// node_modules/lucide-react/dist/esm/icons/chevron-down.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/check.js
+var Check = createLucideIcon("Check", [["path", { d: "M20 6 9 17l-5-5", key: "1gmf2c" }]]);
+
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/chevron-down.js
 var ChevronDown = createLucideIcon("ChevronDown", [
   ["path", { d: "m6 9 6 6 6-6", key: "qrunsl" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/chevron-left.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/chevron-left.js
 var ChevronLeft = createLucideIcon("ChevronLeft", [
   ["path", { d: "m15 18-6-6 6-6", key: "1wnfg3" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/chevron-right.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/chevron-right.js
 var ChevronRight = createLucideIcon("ChevronRight", [
   ["path", { d: "m9 18 6-6-6-6", key: "mthhwq" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/chevron-up.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/chevron-up.js
 var ChevronUp = createLucideIcon("ChevronUp", [["path", { d: "m18 15-6-6-6 6", key: "153udz" }]]);
 
-// node_modules/lucide-react/dist/esm/icons/download.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/download.js
 var Download = createLucideIcon("Download", [
   ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", key: "ih7n3h" }],
   ["polyline", { points: "7 10 12 15 17 10", key: "2ggqvy" }],
   ["line", { x1: "12", x2: "12", y1: "15", y2: "3", key: "1vk2je" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/pencil.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/pencil.js
 var Pencil = createLucideIcon("Pencil", [
   [
     "path",
@@ -105,13 +108,13 @@ var Pencil = createLucideIcon("Pencil", [
   ["path", { d: "m15 5 4 4", key: "1mk7zo" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/plus.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/plus.js
 var Plus = createLucideIcon("Plus", [
   ["path", { d: "M5 12h14", key: "1ays0h" }],
   ["path", { d: "M12 5v14", key: "s699le" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/save.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/save.js
 var Save = createLucideIcon("Save", [
   [
     "path",
@@ -124,7 +127,13 @@ var Save = createLucideIcon("Save", [
   ["path", { d: "M7 3v4a1 1 0 0 0 1 1h7", key: "t51u73" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/trash-2.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/search.js
+var Search = createLucideIcon("Search", [
+  ["circle", { cx: "11", cy: "11", r: "8", key: "4ej97u" }],
+  ["path", { d: "m21 21-4.3-4.3", key: "1qie3q" }]
+]);
+
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/trash-2.js
 var Trash2 = createLucideIcon("Trash2", [
   ["path", { d: "M3 6h18", key: "d0wm0j" }],
   ["path", { d: "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6", key: "4alrt4" }],
@@ -133,13 +142,13 @@ var Trash2 = createLucideIcon("Trash2", [
   ["line", { x1: "14", x2: "14", y1: "11", y2: "17", key: "xtxkd" }]
 ]);
 
-// node_modules/lucide-react/dist/esm/icons/x.js
+// ../../apps/nori-ui/node_modules/lucide-react/dist/esm/icons/x.js
 var X = createLucideIcon("X", [
   ["path", { d: "M18 6 6 18", key: "1bl5f8" }],
   ["path", { d: "m6 6 12 12", key: "d8bk6v" }]
 ]);
 
-// ../../plugins/providers/src/index.jsx
+// src/index.jsx
 var offlinePresets = [
   { id: "deepseek", name: "DeepSeek", base: "https://api.deepseek.com/v1", protocol: "chat", env: ["DEEPSEEK_API_KEY"], models: [], popular: true },
   { id: "openai", name: "OpenAI", base: "https://api.openai.com/v1", protocol: "responses", env: ["OPENAI_API_KEY"], models: [], popular: true },
@@ -193,6 +202,192 @@ function modelSummary(model) {
   const modLabel = Array.isArray(mods) ? mods.map((m) => modalities[m] || m).join("+") : "\u6A21\u6001\u81EA\u52A8/\u672A\u77E5";
   const effLabel = model.efforts?.length ? `\u601D\u8003 ${model.efforts.length} \u6863` : "\u6807\u51C6";
   return `${formatContext(model.context)} \xB7 ${modLabel} \xB7 ${effLabel}`;
+}
+function normalizePresetSearch(text) {
+  return String(text || "").toLowerCase().replace(/[-_.()[\]/]/g, " ");
+}
+function presetSearchHaystack(p) {
+  const models = (p.models || []).slice(0, 40).map((m) => typeof m === "string" ? m : m?.id || "").join(" ");
+  return normalizePresetSearch([p.name, p.id, p.base, ...p.aliases || [], models].filter(Boolean).join(" "));
+}
+function PresetSelect({ value, presets, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [pos, setPos] = useState(null);
+  const wrapRef = useRef(null);
+  const btnRef = useRef(null);
+  const listRef = useRef(null);
+  const inputRef = useRef(null);
+  const customPreset = presets.find((p) => p.custom) || { id: "custom", name: "\u81EA\u5B9A\u4E49 OpenAI / Anthropic \u517C\u5BB9" };
+  const current = presets.find((p) => p.id === value) || (value === "custom" ? customPreset : null);
+  const haystacks = useMemo(() => {
+    const map = /* @__PURE__ */ new Map();
+    for (const p of presets) map.set(p.id, presetSearchHaystack(p));
+    return map;
+  }, [presets]);
+  const terms = normalizePresetSearch(query).split(/\s+/).filter(Boolean);
+  const matches = (p) => !terms.length || terms.every((t) => (haystacks.get(p.id) || "").includes(t));
+  const popular = presets.filter((p) => p.popular && !p.custom).filter(matches);
+  const othersAll = presets.filter((p) => !p.popular && !p.custom).filter(matches);
+  const others = terms.length ? othersAll : othersAll.slice(0, 80);
+  const hiddenCount = othersAll.length - others.length;
+  const flat = useMemo(() => [...popular, ...others], [popular.length, others.length, query, presets]);
+  function computePos() {
+    const btn = btnRef.current;
+    if (!btn) return null;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.max(280, Math.min(Math.max(rect.width, 320), vw - 24));
+    const left = Math.max(12, Math.min(rect.left, vw - width - 12));
+    const gap = 6;
+    const belowSpace = vh - rect.bottom - 12 - gap;
+    const aboveSpace = rect.top - 12 - gap;
+    const preferAbove = belowSpace < 220 && aboveSpace > belowSpace;
+    const maxHeight = Math.max(140, Math.min(420, preferAbove ? aboveSpace : belowSpace));
+    return preferAbove ? { left, width, bottom: vh - rect.top + gap, maxHeight } : { left, width, top: rect.bottom + gap, maxHeight };
+  }
+  function toggle(next) {
+    const willOpen = next === void 0 ? !open : next;
+    if (willOpen) {
+      setQuery("");
+      setActiveIndex(0);
+      setPos(computePos());
+    }
+    setOpen(willOpen);
+  }
+  function pick(pid) {
+    setOpen(false);
+    btnRef.current?.focus({ preventScroll: true });
+    onChange(pid);
+  }
+  useEffect(() => {
+    if (!open) return;
+    inputRef.current?.focus({ preventScroll: true });
+    let raf = 0;
+    const reposition = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => setPos(computePos()));
+    };
+    const onPointerDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        btnRef.current?.focus({ preventScroll: true });
+      }
+    };
+    const onCancelCapture = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      btnRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener("resize", reposition);
+    window.addEventListener("scroll", reposition, true);
+    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("cancel", onCancelCapture, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("scroll", reposition, true);
+      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("cancel", onCancelCapture, true);
+    };
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const active = listRef.current?.querySelector('[data-active="true"]');
+    active?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, open, query]);
+  function onSearchKeyDown(e) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveIndex((i) => flat.length ? (i + 1) % flat.length : 0);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveIndex((i) => flat.length ? (i - 1 + flat.length) % flat.length : 0);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (flat[activeIndex]) pick(flat[activeIndex].id);
+    }
+  }
+  function renderOption(p, index) {
+    const selected = p.id === value;
+    const active = index === activeIndex;
+    return /* @__PURE__ */ react_default.createElement(
+      "button",
+      {
+        type: "button",
+        key: p.id,
+        role: "option",
+        "aria-selected": selected,
+        "data-active": active ? "true" : "false",
+        className: `preset-option${selected ? " selected" : ""}`,
+        onMouseEnter: () => setActiveIndex(index),
+        onClick: () => pick(p.id)
+      },
+      /* @__PURE__ */ react_default.createElement("span", { className: "preset-option-name" }, p.name),
+      /* @__PURE__ */ react_default.createElement("small", null, p.custom ? "\u624B\u52A8\u586B\u5199\u5730\u5740" : p.id),
+      selected && /* @__PURE__ */ react_default.createElement(Check, { size: 14, className: "preset-check" })
+    );
+  }
+  const popStyle = pos ? { left: pos.left, width: pos.width, maxHeight: pos.maxHeight, ...pos.top !== void 0 ? { top: pos.top } : { bottom: pos.bottom } } : { visibility: "hidden" };
+  return /* @__PURE__ */ react_default.createElement("div", { className: `preset-picker${open ? " open" : ""}`, ref: wrapRef }, /* @__PURE__ */ react_default.createElement(
+    "button",
+    {
+      type: "button",
+      ref: btnRef,
+      className: "preset-trigger",
+      "aria-haspopup": "listbox",
+      "aria-expanded": open,
+      "aria-label": "\u670D\u52A1\u5546\u9884\u8BBE",
+      onClick: () => toggle()
+    },
+    /* @__PURE__ */ react_default.createElement("span", { className: "preset-trigger-name" }, current ? current.name : "\u9009\u62E9\u670D\u52A1\u5546\u9884\u8BBE"),
+    /* @__PURE__ */ react_default.createElement(ChevronDown, { size: 15, className: "preset-trigger-chevron" })
+  ), open && /* @__PURE__ */ react_default.createElement("div", { className: "preset-pop", style: popStyle }, /* @__PURE__ */ react_default.createElement("div", { className: "preset-search" }, /* @__PURE__ */ react_default.createElement(Search, { size: 14 }), /* @__PURE__ */ react_default.createElement(
+    "input",
+    {
+      ref: inputRef,
+      value: query,
+      placeholder: "\u641C\u7D22\u540D\u79F0 / ID / \u6A21\u578B\uFF0C\u5982 Kimi Coding\u3001DeepSeek\u2026",
+      "aria-label": "\u641C\u7D22\u670D\u52A1\u5546",
+      onChange: (e) => {
+        setQuery(e.target.value);
+        setActiveIndex(0);
+      },
+      onKeyDown: onSearchKeyDown
+    }
+  ), query && /* @__PURE__ */ react_default.createElement("button", { type: "button", className: "preset-clear", title: "\u6E05\u7A7A\u641C\u7D22", "aria-label": "\u6E05\u7A7A\u641C\u7D22", onClick: () => {
+    setQuery("");
+    setActiveIndex(0);
+    inputRef.current?.focus({ preventScroll: true });
+  } }, /* @__PURE__ */ react_default.createElement(X, { size: 13 }))), /* @__PURE__ */ react_default.createElement("div", { className: "preset-list", ref: listRef, role: "listbox", "aria-label": "\u53EF\u9009\u670D\u52A1\u5546" }, popular.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-group" }, "\u63A8\u8350\u670D\u52A1\u5546"), popular.map((p, i) => renderOption(p, i)), others.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-group" }, "\u66F4\u591A\u76EE\u5F55\u670D\u52A1\u5546\uFF08models.dev\uFF09"), others.map((p, i) => renderOption(p, popular.length + i)), hiddenCount > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-hint" }, "\u8FD8\u6709 ", hiddenCount, " \u4E2A\u76EE\u5F55\u670D\u52A1\u5546\u672A\u5C55\u5F00\uFF0C\u8F93\u5165\u540D\u79F0\u6216\u5173\u952E\u5B57\u5373\u53EF\u641C\u7D22\u5168\u90E8\u3002"), !flat.length && /* @__PURE__ */ react_default.createElement("div", { className: "preset-empty" }, "\u6CA1\u6709\u5339\u914D\u300C", query, "\u300D\u7684\u670D\u52A1\u5546\uFF0C\u53EF\u4F7F\u7528\u4E0B\u65B9\u7684\u81EA\u5B9A\u4E49\u517C\u5BB9\u63A5\u53E3\u3002")), /* @__PURE__ */ react_default.createElement(
+    "div",
+    {
+      className: "preset-custom",
+      onClick: () => pick(customPreset.id),
+      role: "option",
+      "aria-selected": customPreset.id === value,
+      tabIndex: 0,
+      onKeyDown: (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          pick(customPreset.id);
+        }
+      }
+    },
+    /* @__PURE__ */ react_default.createElement("span", null, "\u81EA\u5B9A\u4E49 OpenAI / Anthropic \u517C\u5BB9\u2026"),
+    customPreset.id === value && /* @__PURE__ */ react_default.createElement(Check, { size: 14, className: "preset-check" })
+  )));
 }
 function Editor({ initial, onClose, onSaved, allPresets }) {
   const [draft, setDraft] = useState(initial);
@@ -309,7 +504,7 @@ function Editor({ initial, onClose, onSaved, allPresets }) {
     setNotice("\u65B0\u6A21\u578B\u5DF2\u6DFB\u52A0\uFF1B\u4FDD\u5B58\u65F6\u4F1A\u81EA\u52A8\u5C1D\u8BD5\u8865\u9F50\u5B83\u7684\u9ED8\u8BA4\u53C2\u6570\u3002");
     setManual("");
   }
-  return /* @__PURE__ */ react_default.createElement("fieldset", { className: "provider-editor", disabled: !!busy }, !draft.id && /* @__PURE__ */ react_default.createElement("label", null, "\u670D\u52A1\u5546\u9884\u8BBE", /* @__PURE__ */ react_default.createElement("select", { value: draft.preset || "custom", onChange: (e) => void applyPreset(e.target.value) }, /* @__PURE__ */ react_default.createElement("optgroup", { label: "\u63A8\u8350\u670D\u52A1\u5546" }, allPresets.filter((p) => p.popular).map((p) => /* @__PURE__ */ react_default.createElement("option", { key: p.id, value: p.id }, p.name))), /* @__PURE__ */ react_default.createElement("optgroup", { label: "\u66F4\u591A\u76EE\u5F55\u670D\u52A1\u5546\uFF08models.dev\uFF09" }, allPresets.filter((p) => !p.popular).map((p) => /* @__PURE__ */ react_default.createElement("option", { key: p.id, value: p.id }, p.name))), /* @__PURE__ */ react_default.createElement("option", { value: "custom" }, "\u81EA\u5B9A\u4E49 OpenAI / Anthropic \u517C\u5BB9\u2026"))), /* @__PURE__ */ react_default.createElement("label", null, "\u540D\u79F0", /* @__PURE__ */ react_default.createElement("input", { value: draft.name, placeholder: "\u670D\u52A1\u5546\u663E\u793A\u540D", onChange: (e) => patch({ name: e.target.value }) })), /* @__PURE__ */ react_default.createElement("label", null, "API \u6839\u5730\u5740", /* @__PURE__ */ react_default.createElement("input", { value: draft.base, placeholder: "https://\u2026/v1", spellCheck: false, onChange: (e) => patch({ base: e.target.value }) })), /* @__PURE__ */ react_default.createElement("div", { className: "provider-row" }, /* @__PURE__ */ react_default.createElement("label", null, "API \u5BC6\u94A5", /* @__PURE__ */ react_default.createElement(
+  return /* @__PURE__ */ react_default.createElement("fieldset", { className: "provider-editor", disabled: !!busy }, !draft.id && /* @__PURE__ */ react_default.createElement("div", { className: "provider-preset-field" }, /* @__PURE__ */ react_default.createElement("span", { className: "provider-field-label" }, "\u670D\u52A1\u5546\u9884\u8BBE"), /* @__PURE__ */ react_default.createElement(PresetSelect, { value: draft.preset || "custom", presets: allPresets, onChange: (pid) => void applyPreset(pid) })), /* @__PURE__ */ react_default.createElement("label", null, "\u540D\u79F0", /* @__PURE__ */ react_default.createElement("input", { value: draft.name, placeholder: "\u670D\u52A1\u5546\u663E\u793A\u540D", onChange: (e) => patch({ name: e.target.value }) })), /* @__PURE__ */ react_default.createElement("label", null, "API \u6839\u5730\u5740", /* @__PURE__ */ react_default.createElement("input", { value: draft.base, placeholder: "https://\u2026/v1", spellCheck: false, onChange: (e) => patch({ base: e.target.value }) })), /* @__PURE__ */ react_default.createElement("div", { className: "provider-row" }, /* @__PURE__ */ react_default.createElement("label", null, "API \u5BC6\u94A5", /* @__PURE__ */ react_default.createElement(
     "input",
     {
       type: "password",
@@ -438,7 +633,32 @@ var styles = `
   .provider-modality small[data-source=auto] {color:var(--success);border-color:color-mix(in srgb,var(--success) 40%,var(--border))}
   .provider-buttons {justify-content:flex-end;margin-top:6px;flex-wrap:wrap}
   .provider-buttons .danger {margin-right:auto}
-  @media(max-width:480px){.provider-editor>label,.provider-model-body>label,.provider-row label{grid-template-columns:70px minmax(0,1fr)}.provider-efforts span,.provider-modality-title{width:100%}.provider-entry small{font-size:10px}.provider-model-summary{margin-left:0;width:100%}}
+  .provider-preset-field {display:grid;grid-template-columns:84px minmax(0,1fr);align-items:center;gap:8px}
+  .provider-field-label {color:var(--text-secondary);font-size:13px}
+  .preset-picker {position:relative;min-width:0;width:100%}
+  .preset-trigger {width:100%;height:34px;display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);border-radius:6px;padding:0 10px;font:inherit;font-size:13px;text-align:left;cursor:pointer}
+  .preset-trigger:hover {background:var(--hover)}
+  .preset-picker.open .preset-trigger,.preset-trigger:focus-visible {border-color:var(--focus);outline:none}
+  .preset-trigger-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .preset-trigger-chevron {flex:none;color:var(--text-muted)}
+  .preset-pop {position:fixed;z-index:1000;display:flex;flex-direction:column;background:var(--raised,var(--surface));border:1px solid var(--border-strong);border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.45);overflow:hidden;color:var(--text);font-size:13px}
+  .preset-search {flex:none;display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border);color:var(--text-muted)}
+  .provider-settings .preset-search input {flex:1;min-width:0;width:auto;height:26px;padding:0;border:0;background:transparent;color:var(--text);font-size:13px;font-family:inherit;outline:none}
+  .provider-settings .preset-search input:focus {border:0;box-shadow:none}
+  .preset-clear {display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;color:var(--text-muted);cursor:pointer;flex:none}
+  .preset-clear:hover {background:var(--hover);color:var(--text)}
+  .preset-list {flex:1;min-height:0;overflow-y:auto;padding:4px;overscroll-behavior:contain}
+  .preset-group {padding:8px 10px 4px;font-size:11px;color:var(--text-muted)}
+  .preset-option {width:100%;display:flex;align-items:center;gap:8px;padding:7px 10px;border:0;background:transparent;color:var(--text);border-radius:6px;cursor:pointer;text-align:left;font:inherit;font-size:13px;line-height:1.3}
+  .preset-option[data-active=true],.preset-option:hover {background:var(--hover)}
+  .preset-option.selected .preset-option-name {color:var(--accent);font-weight:550}
+  .preset-option-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .preset-option small {margin-left:auto;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted);font-size:11px}
+  .preset-check {flex:none;color:var(--accent)}
+  .preset-hint,.preset-empty {padding:8px 10px;font-size:12px;color:var(--text-muted)}
+  .preset-custom {flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-top:1px solid var(--border);background:var(--surface);color:var(--text);font-size:12.5px;cursor:pointer}
+  .preset-custom:hover {background:var(--hover)}
+  @media(max-width:480px){.provider-preset-field{grid-template-columns:70px minmax(0,1fr)}.provider-editor>label,.provider-model-body>label,.provider-row label{grid-template-columns:70px minmax(0,1fr)}.provider-efforts span,.provider-modality-title{width:100%}.provider-entry small{font-size:10px}.provider-model-summary{margin-left:0;width:100%}}
 `;
 var index_default = {
   manifest: { id: "providers", name: "\u6A21\u578B\u670D\u52A1\u5546", version: "0.2.0" },
@@ -455,6 +675,7 @@ lucide-react/dist/esm/shared/src/utils.js:
 lucide-react/dist/esm/defaultAttributes.js:
 lucide-react/dist/esm/Icon.js:
 lucide-react/dist/esm/createLucideIcon.js:
+lucide-react/dist/esm/icons/check.js:
 lucide-react/dist/esm/icons/chevron-down.js:
 lucide-react/dist/esm/icons/chevron-left.js:
 lucide-react/dist/esm/icons/chevron-right.js:
@@ -463,6 +684,7 @@ lucide-react/dist/esm/icons/download.js:
 lucide-react/dist/esm/icons/pencil.js:
 lucide-react/dist/esm/icons/plus.js:
 lucide-react/dist/esm/icons/save.js:
+lucide-react/dist/esm/icons/search.js:
 lucide-react/dist/esm/icons/trash-2.js:
 lucide-react/dist/esm/icons/x.js:
 lucide-react/dist/esm/lucide-react.js:

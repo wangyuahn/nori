@@ -31,19 +31,33 @@ PROVIDER_OVERRIDES = {
     'anthropic': {'base': 'https://api.anthropic.com/v1', 'protocol': 'anthropic', 'order': 3},
     'moonshotai-cn': {'base': None, 'protocol': 'chat', 'order': 4},
     'moonshotai': {'base': None, 'protocol': 'chat', 'order': 5},
-    'zai-coding-plan': {'base': None, 'protocol': 'chat', 'order': 6},
-    'zai': {'base': None, 'protocol': 'chat', 'order': 7},
-    'zhipuai': {'base': None, 'protocol': 'chat', 'order': 8},
-    'alibaba-cn': {'base': None, 'protocol': 'chat', 'order': 9},
-    'alibaba': {'base': None, 'protocol': 'chat', 'order': 10},
-    'xai': {'base': 'https://api.x.ai/v1', 'protocol': 'chat', 'order': 11},
-    'groq': {'base': 'https://api.groq.com/openai/v1', 'protocol': 'chat', 'order': 12},
-    'openrouter': {'base': None, 'protocol': 'chat', 'order': 13},
-    'siliconflow': {'base': None, 'protocol': 'chat', 'order': 14},
-    'mistral': {'base': 'https://api.mistral.ai/v1', 'protocol': 'chat', 'order': 15},
-    'togetherai': {'base': 'https://api.together.xyz/v1', 'protocol': 'chat', 'order': 16},
-    'vercel': {'base': 'https://ai-gateway.vercel.sh/v1', 'protocol': 'chat', 'order': 17},
-    'ollama-cloud': {'base': None, 'protocol': 'chat', 'order': 18},
+    'kimi-code-plan-cn': {
+        'base': None,
+        'protocol': 'chat',
+        'order': 6,
+        'name': 'Kimi Coding Plan (kimi.com)',
+        'aliases': ['Kimi For Coding', 'Kimi Coding Plan', '月之暗面'],
+    },
+    'kimi-code-plan-global': {
+        'base': None,
+        'protocol': 'chat',
+        'order': 7,
+        'name': 'Kimi Coding Plan (kimi.ai)',
+        'aliases': ['Kimi For Coding', 'Kimi Coding Plan'],
+    },
+    'zai-coding-plan': {'base': None, 'protocol': 'chat', 'order': 8},
+    'zai': {'base': None, 'protocol': 'chat', 'order': 9},
+    'zhipuai': {'base': None, 'protocol': 'chat', 'order': 10},
+    'alibaba-cn': {'base': None, 'protocol': 'chat', 'order': 11},
+    'alibaba': {'base': None, 'protocol': 'chat', 'order': 12},
+    'xai': {'base': 'https://api.x.ai/v1', 'protocol': 'chat', 'order': 13},
+    'groq': {'base': 'https://api.groq.com/openai/v1', 'protocol': 'chat', 'order': 14},
+    'openrouter': {'base': None, 'protocol': 'chat', 'order': 15},
+    'siliconflow': {'base': None, 'protocol': 'chat', 'order': 16},
+    'mistral': {'base': 'https://api.mistral.ai/v1', 'protocol': 'chat', 'order': 17},
+    'togetherai': {'base': 'https://api.together.xyz/v1', 'protocol': 'chat', 'order': 18},
+    'vercel': {'base': 'https://ai-gateway.vercel.sh/v1', 'protocol': 'chat', 'order': 19},
+    'ollama-cloud': {'base': None, 'protocol': 'chat', 'order': 20},
 }
 
 COMPATIBLE_NPMS = {
@@ -297,12 +311,13 @@ def list_presets(catalog):
         used.add(pid)
         presets.append({
             'id': pid,
-            'name': entry.get('name') or pid,
+            'name': ov.get('name') or entry.get('name') or pid,
             'base': base,
             'protocol': protocol,
             'reasoning_passthrough': 'auto',
             'env': list(entry.get('env') or []),
             'popular': True,
+            'aliases': list(ov.get('aliases') or []),
             'models': _preset_model_rows(entry),
         })
     # Also offer other catalog providers that directly speak OpenAI-compatible chat and expose a URL.
@@ -318,7 +333,9 @@ def list_presets(catalog):
             continue
         extra.append((str(entry.get('name') or pid).lower(), pid, entry, base, protocol))
     extra.sort(key=lambda x: x[0])
-    for _, pid, entry, base, protocol in extra[:120]:
+    # Include every OpenAI-compatible catalog provider (no [:120] cutoff): the UI filters/searches
+    # this list client-side, and cutting alphabetically hid providers past 'Kenari' such as Kimi.
+    for _, pid, entry, base, protocol in extra:
         presets.append({
             'id': pid,
             'name': entry.get('name') or pid,
@@ -327,6 +344,7 @@ def list_presets(catalog):
             'reasoning_passthrough': 'auto',
             'env': list(entry.get('env') or []),
             'popular': False,
+            'aliases': [],
             'models': _preset_model_rows(entry),
         })
     return presets

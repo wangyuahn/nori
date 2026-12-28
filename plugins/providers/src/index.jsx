@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Download, Pencil, Plus, Save, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Download, Pencil, Plus, Save, Search, Trash2, X } from 'lucide-react';
 
 // Offline fallback presets used only when models.dev catalog cannot be fetched and has no cache.
 const offlinePresets = [
@@ -59,6 +59,199 @@ function modelSummary(model) {
   const modLabel = Array.isArray(mods) ? mods.map(m => modalities[m] || m).join('+') : '模态自动/未知';
   const effLabel = model.efforts?.length ? `思考 ${model.efforts.length} 档` : '标准';
   return `${formatContext(model.context)} · ${modLabel} · ${effLabel}`;
+}
+
+function normalizePresetSearch(text) {
+  return String(text || '').toLowerCase().replace(/[-_.()[\]/]/g, ' ');
+}
+
+function presetSearchHaystack(p) {
+  const models = (p.models || []).slice(0, 40).map(m => (typeof m === 'string' ? m : m?.id || '')).join(' ');
+  return normalizePresetSearch([p.name, p.id, p.base, ...(p.aliases || []), models].filter(Boolean).join(' '));
+}
+
+/**
+ * Searchable, themed replacement for native <select> over hundreds of providers.
+ * - Uses position:fixed inside the owning <dialog> (never portaled to body, which would sit below
+ *   a modal dialog's top layer), clamped to the viewport so it never overflows the desktop bottom.
+ * - Flips above the trigger when there is more room above; list scrolls internally.
+ * - Keyboard friendly (ArrowUp/Down, Enter, Escape) and IME-safe (ignores Enter/Escape while composing).
+ */
+function PresetSelect({ value, presets, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [pos, setPos] = useState(null);
+  const wrapRef = useRef(null);
+  const btnRef = useRef(null);
+  const listRef = useRef(null);
+  const inputRef = useRef(null);
+
+  const customPreset = presets.find(p => p.custom) || { id: 'custom', name: '自定义 OpenAI / Anthropic 兼容' };
+  const current = presets.find(p => p.id === value) || (value === 'custom' ? customPreset : null);
+  const haystacks = useMemo(() => {
+    const map = new Map();
+    for (const p of presets) map.set(p.id, presetSearchHaystack(p));
+    return map;
+  }, [presets]);
+
+  const terms = normalizePresetSearch(query).split(/\s+/).filter(Boolean);
+  const matches = p => !terms.length || terms.every(t => (haystacks.get(p.id) || '').includes(t));
+  const popular = presets.filter(p => p.popular && !p.custom).filter(matches);
+  const othersAll = presets.filter(p => !p.popular && !p.custom).filter(matches);
+  // Without a query show the first 80 directory entries to keep DOM small, plus a hint to search the rest.
+  const others = terms.length ? othersAll : othersAll.slice(0, 80);
+  const hiddenCount = othersAll.length - others.length;
+  const flat = useMemo(() => [...popular, ...others], [popular.length, others.length, query, presets]);
+
+  function computePos() {
+    const btn = btnRef.current;
+    if (!btn) return null;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.max(280, Math.min(Math.max(rect.width, 320), vw - 24));
+    const left = Math.max(12, Math.min(rect.left, vw - width - 12));
+    const gap = 6;
+    const belowSpace = vh - rect.bottom - 12 - gap;
+    const aboveSpace = rect.top - 12 - gap;
+    const preferAbove = belowSpace < 220 && aboveSpace > belowSpace;
+    const maxHeight = Math.max(140, Math.min(420, preferAbove ? aboveSpace : belowSpace));
+    return preferAbove
+      ? { left, width, bottom: vh - rect.top + gap, maxHeight }
+      : { left, width, top: rect.bottom + gap, maxHeight };
+  }
+
+  function toggle(next) {
+    const willOpen = next === undefined ? !open : next;
+    if (willOpen) {
+      setQuery('');
+      setActiveIndex(0);
+      setPos(computePos());
+    }
+    setOpen(willOpen);
+  }
+
+  function pick(pid) {
+    setOpen(false);
+    btnRef.current?.focus({ preventScroll: true });
+    onChange(pid);
+  }
+
+  useEffect(() => {
+    if (!open) return;
+    inputRef.current?.focus({ preventScroll: true });
+    let raf = 0;
+    const reposition = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => setPos(computePos()));
+    };
+    const onPointerDown = e => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    };
+    const onKeyDown = e => {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        btnRef.current?.focus({ preventScroll: true });
+      }
+    };
+    // Chromium's CloseWatcher fires dialog `cancel` even when keydown was prevented; capture `cancel`
+    // at document level so Escape closes ONLY this dropdown, never the enclosing settings <dialog>.
+    const onCancelCapture = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      btnRef.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('cancel', onCancelCapture, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('cancel', onCancelCapture, true);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const active = listRef.current?.querySelector('[data-active="true"]');
+    active?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, open, query]);
+
+  function onSearchKeyDown(e) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex(i => (flat.length ? (i + 1) % flat.length : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex(i => (flat.length ? (i - 1 + flat.length) % flat.length : 0));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (flat[activeIndex]) pick(flat[activeIndex].id);
+    }
+  }
+
+  function renderOption(p, index) {
+    const selected = p.id === value;
+    const active = index === activeIndex;
+    return <button
+      type="button"
+      key={p.id}
+      role="option"
+      aria-selected={selected}
+      data-active={active ? 'true' : 'false'}
+      className={`preset-option${selected ? ' selected' : ''}`}
+      onMouseEnter={() => setActiveIndex(index)}
+      onClick={() => pick(p.id)}
+    >
+      <span className="preset-option-name">{p.name}</span>
+      <small>{p.custom ? '手动填写地址' : p.id}</small>
+      {selected && <Check size={14} className="preset-check" />}
+    </button>;
+  }
+
+  const popStyle = pos
+    ? { left: pos.left, width: pos.width, maxHeight: pos.maxHeight, ...(pos.top !== undefined ? { top: pos.top } : { bottom: pos.bottom }) }
+    : { visibility: 'hidden' };
+
+  return <div className={`preset-picker${open ? ' open' : ''}`} ref={wrapRef}>
+    <button type="button" ref={btnRef} className="preset-trigger" aria-haspopup="listbox" aria-expanded={open} aria-label="服务商预设"
+      onClick={() => toggle()}>
+      <span className="preset-trigger-name">{current ? current.name : '选择服务商预设'}</span>
+      <ChevronDown size={15} className="preset-trigger-chevron" />
+    </button>
+    {open && <div className="preset-pop" style={popStyle}>
+      <div className="preset-search">
+        <Search size={14} />
+        <input ref={inputRef} value={query} placeholder="搜索名称 / ID / 模型，如 Kimi Coding、DeepSeek…" aria-label="搜索服务商"
+          onChange={e => { setQuery(e.target.value); setActiveIndex(0); }}
+          onKeyDown={onSearchKeyDown} />
+        {query && <button type="button" className="preset-clear" title="清空搜索" aria-label="清空搜索" onClick={() => { setQuery(''); setActiveIndex(0); inputRef.current?.focus({ preventScroll: true }); }}><X size={13} /></button>}
+      </div>
+      <div className="preset-list" ref={listRef} role="listbox" aria-label="可选服务商">
+        {popular.length > 0 && <div className="preset-group">推荐服务商</div>}
+        {popular.map((p, i) => renderOption(p, i))}
+        {others.length > 0 && <div className="preset-group">更多目录服务商（models.dev）</div>}
+        {others.map((p, i) => renderOption(p, popular.length + i))}
+        {hiddenCount > 0 && <div className="preset-hint">还有 {hiddenCount} 个目录服务商未展开，输入名称或关键字即可搜索全部。</div>}
+        {!flat.length && <div className="preset-empty">没有匹配「{query}」的服务商，可使用下方的自定义兼容接口。</div>}
+      </div>
+      <div className="preset-custom" onClick={() => pick(customPreset.id)} role="option" aria-selected={customPreset.id === value} tabIndex={0}
+        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); pick(customPreset.id); } }}>
+        <span>自定义 OpenAI / Anthropic 兼容…</span>
+        {customPreset.id === value && <Check size={14} className="preset-check" />}
+      </div>
+    </div>}
+  </div>;
 }
 
 function Editor({ initial, onClose, onSaved, allPresets }) {
@@ -176,11 +369,10 @@ function Editor({ initial, onClose, onSaved, allPresets }) {
   }
 
   return <fieldset className="provider-editor" disabled={!!busy}>
-    {!draft.id && <label>服务商预设<select value={draft.preset || 'custom'} onChange={e => void applyPreset(e.target.value)}>
-      <optgroup label="推荐服务商">{allPresets.filter(p => p.popular).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>
-      <optgroup label="更多目录服务商（models.dev）">{allPresets.filter(p => !p.popular).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>
-      <option value="custom">自定义 OpenAI / Anthropic 兼容…</option>
-    </select></label>}
+    {!draft.id && <div className="provider-preset-field">
+      <span className="provider-field-label">服务商预设</span>
+      <PresetSelect value={draft.preset || 'custom'} presets={allPresets} onChange={pid => void applyPreset(pid)} />
+    </div>}
     <label>名称<input value={draft.name} placeholder="服务商显示名" onChange={e => patch({ name: e.target.value })} /></label>
     <label>API 根地址<input value={draft.base} placeholder="https://…/v1" spellCheck={false} onChange={e => patch({ base: e.target.value })} /></label>
     <div className="provider-row">
@@ -335,7 +527,32 @@ const styles = `
   .provider-modality small[data-source=auto] {color:var(--success);border-color:color-mix(in srgb,var(--success) 40%,var(--border))}
   .provider-buttons {justify-content:flex-end;margin-top:6px;flex-wrap:wrap}
   .provider-buttons .danger {margin-right:auto}
-  @media(max-width:480px){.provider-editor>label,.provider-model-body>label,.provider-row label{grid-template-columns:70px minmax(0,1fr)}.provider-efforts span,.provider-modality-title{width:100%}.provider-entry small{font-size:10px}.provider-model-summary{margin-left:0;width:100%}}
+  .provider-preset-field {display:grid;grid-template-columns:84px minmax(0,1fr);align-items:center;gap:8px}
+  .provider-field-label {color:var(--text-secondary);font-size:13px}
+  .preset-picker {position:relative;min-width:0;width:100%}
+  .preset-trigger {width:100%;height:34px;display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);border-radius:6px;padding:0 10px;font:inherit;font-size:13px;text-align:left;cursor:pointer}
+  .preset-trigger:hover {background:var(--hover)}
+  .preset-picker.open .preset-trigger,.preset-trigger:focus-visible {border-color:var(--focus);outline:none}
+  .preset-trigger-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .preset-trigger-chevron {flex:none;color:var(--text-muted)}
+  .preset-pop {position:fixed;z-index:1000;display:flex;flex-direction:column;background:var(--raised,var(--surface));border:1px solid var(--border-strong);border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.45);overflow:hidden;color:var(--text);font-size:13px}
+  .preset-search {flex:none;display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border);color:var(--text-muted)}
+  .provider-settings .preset-search input {flex:1;min-width:0;width:auto;height:26px;padding:0;border:0;background:transparent;color:var(--text);font-size:13px;font-family:inherit;outline:none}
+  .provider-settings .preset-search input:focus {border:0;box-shadow:none}
+  .preset-clear {display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;color:var(--text-muted);cursor:pointer;flex:none}
+  .preset-clear:hover {background:var(--hover);color:var(--text)}
+  .preset-list {flex:1;min-height:0;overflow-y:auto;padding:4px;overscroll-behavior:contain}
+  .preset-group {padding:8px 10px 4px;font-size:11px;color:var(--text-muted)}
+  .preset-option {width:100%;display:flex;align-items:center;gap:8px;padding:7px 10px;border:0;background:transparent;color:var(--text);border-radius:6px;cursor:pointer;text-align:left;font:inherit;font-size:13px;line-height:1.3}
+  .preset-option[data-active=true],.preset-option:hover {background:var(--hover)}
+  .preset-option.selected .preset-option-name {color:var(--accent);font-weight:550}
+  .preset-option-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .preset-option small {margin-left:auto;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-muted);font-size:11px}
+  .preset-check {flex:none;color:var(--accent)}
+  .preset-hint,.preset-empty {padding:8px 10px;font-size:12px;color:var(--text-muted)}
+  .preset-custom {flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-top:1px solid var(--border);background:var(--surface);color:var(--text);font-size:12.5px;cursor:pointer}
+  .preset-custom:hover {background:var(--hover)}
+  @media(max-width:480px){.provider-preset-field{grid-template-columns:70px minmax(0,1fr)}.provider-editor>label,.provider-model-body>label,.provider-row label{grid-template-columns:70px minmax(0,1fr)}.provider-efforts span,.provider-modality-title{width:100%}.provider-entry small{font-size:10px}.provider-model-summary{margin-left:0;width:100%}}
 `;
 
 export default {
