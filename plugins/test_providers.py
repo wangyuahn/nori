@@ -144,6 +144,8 @@ def check_presets():
         f'aaa-vendor-{i:03d}': {'name': f'AAA Vendor {i:03d}', 'api': f'https://v{i}.example.com/v1', 'npm': '@ai-sdk/openai-compatible', 'models': {}}
         for i in range(150)
     }
+    catalog['zzz-anthropic-only'] = {'name': 'ZZZ Anthropic', 'api': 'https://anth.example.com/anthropic/v1', 'npm': '@ai-sdk/anthropic', 'models': {}}
+    catalog['zzz-no-api'] = {'name': 'ZZZ No API', 'api': None, 'npm': '@ai-sdk/azure', 'models': {}}
     catalog['kimi-code-plan-cn'] = {
         'name': 'Kimi For Coding (kimi.com)', 'api': 'https://api.kimi.com/coding/v1',
         'npm': '@ai-sdk/openai-compatible', 'env': ['KIMI_API_KEY'], 'models': {},
@@ -154,8 +156,9 @@ def check_presets():
     kimi = by_id['kimi-code-plan-cn']
     assert kimi['popular'] and kimi['base'] == 'https://api.kimi.com/coding/v1' and kimi['protocol'] == 'chat'
     assert kimi['name'] == 'Kimi For Coding (kimi.com)' and 'Kimi Coding Plan' in kimi['aliases']
-    non_popular = [p for p in presets if not p['popular']]
-    assert len(non_popular) == 150, f'catalog providers must not be truncated at 120, got {len(non_popular)}'
+    assert len(presets) == len(catalog), f'every catalog provider must be returned untruncated: {len(presets)} != {len(catalog)}'
+    assert by_id['zzz-anthropic-only']['protocol'] == 'anthropic'
+    assert by_id['zzz-no-api']['name'] == 'ZZZ No API'
 
 
 if __name__ == '__main__':

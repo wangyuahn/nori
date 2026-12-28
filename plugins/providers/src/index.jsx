@@ -98,10 +98,8 @@ function PresetSelect({ value, presets, onChange }) {
   const terms = normalizePresetSearch(query).split(/\s+/).filter(Boolean);
   const matches = p => !terms.length || terms.every(t => (haystacks.get(p.id) || '').includes(t));
   const popular = presets.filter(p => p.popular && !p.custom).filter(matches);
-  const othersAll = presets.filter(p => !p.popular && !p.custom).filter(matches);
-  // Without a query show the first 80 directory entries to keep DOM small, plus a hint to search the rest.
-  const others = terms.length ? othersAll : othersAll.slice(0, 80);
-  const hiddenCount = othersAll.length - others.length;
+  // No slice/truncation: every matching catalog provider is rendered in the scrollable list.
+  const others = presets.filter(p => !p.popular && !p.custom).filter(matches);
   const flat = useMemo(() => [...popular, ...others], [popular.length, others.length, query, presets]);
 
   function computePos() {
@@ -240,9 +238,8 @@ function PresetSelect({ value, presets, onChange }) {
       <div className="preset-list" ref={listRef} role="listbox" aria-label="可选服务商">
         {popular.length > 0 && <div className="preset-group">推荐服务商</div>}
         {popular.map((p, i) => renderOption(p, i))}
-        {others.length > 0 && <div className="preset-group">更多目录服务商（models.dev）</div>}
+        {others.length > 0 && <div className="preset-group">更多目录服务商（models.dev 全量）</div>}
         {others.map((p, i) => renderOption(p, popular.length + i))}
-        {hiddenCount > 0 && <div className="preset-hint">还有 {hiddenCount} 个目录服务商未展开，输入名称或关键字即可搜索全部。</div>}
         {!flat.length && <div className="preset-empty">没有匹配「{query}」的服务商，可使用下方的自定义兼容接口。</div>}
       </div>
       <div className="preset-custom" onClick={() => pick(customPreset.id)} role="option" aria-selected={customPreset.id === value} tabIndex={0}

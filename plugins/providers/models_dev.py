@@ -320,21 +320,25 @@ def list_presets(catalog):
             'aliases': list(ov.get('aliases') or []),
             'models': _preset_model_rows(entry),
         })
-    # Also offer other catalog providers that directly speak OpenAI-compatible chat and expose a URL.
+    # Every remaining provider in models.dev catalog — never cut by [:N] or filtered to a subset
+    # of SDK packages. A cutoff of an alphabetical slice is not "popularity" and hid major vendors
+    # (like Kimi). Popular presets above carry the curated recommendation order; below we simply
+    # list the entire rest of the catalog with verbatim upstream names.
     extra = []
     for pid, entry in catalog.items():
         if pid in used or not isinstance(entry, dict):
             continue
         npm = entry.get('npm') or ''
-        if npm not in ('@ai-sdk/openai-compatible',):
-            continue
-        base, protocol = provider_base_for_preset(entry, None)
-        if not base:
-            continue
+        protocol = protocol_for_entry(entry, None)
+        if not protocol:
+            if 'anthropic' in npm:
+                protocol = 'anthropic'
+            else:
+                protocol = 'chat'
+        api = entry.get('api')
+        base = normalize_base(api, protocol) if api else ''
         extra.append((str(entry.get('name') or pid).lower(), pid, entry, base, protocol))
     extra.sort(key=lambda x: x[0])
-    # Include every OpenAI-compatible catalog provider (no [:120] cutoff): the UI filters/searches
-    # this list client-side, and cutting alphabetically hid providers past 'Kenari' such as Kimi.
     for _, pid, entry, base, protocol in extra:
         presets.append({
             'id': pid,

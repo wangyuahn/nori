@@ -229,9 +229,7 @@ function PresetSelect({ value, presets, onChange }) {
   const terms = normalizePresetSearch(query).split(/\s+/).filter(Boolean);
   const matches = (p) => !terms.length || terms.every((t) => (haystacks.get(p.id) || "").includes(t));
   const popular = presets.filter((p) => p.popular && !p.custom).filter(matches);
-  const othersAll = presets.filter((p) => !p.popular && !p.custom).filter(matches);
-  const others = terms.length ? othersAll : othersAll.slice(0, 80);
-  const hiddenCount = othersAll.length - others.length;
+  const others = presets.filter((p) => !p.popular && !p.custom).filter(matches);
   const flat = useMemo(() => [...popular, ...others], [popular.length, others.length, query, presets]);
   function computePos() {
     const btn = btnRef.current;
@@ -370,7 +368,7 @@ function PresetSelect({ value, presets, onChange }) {
     setQuery("");
     setActiveIndex(0);
     inputRef.current?.focus({ preventScroll: true });
-  } }, /* @__PURE__ */ react_default.createElement(X, { size: 13 }))), /* @__PURE__ */ react_default.createElement("div", { className: "preset-list", ref: listRef, role: "listbox", "aria-label": "\u53EF\u9009\u670D\u52A1\u5546" }, popular.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-group" }, "\u63A8\u8350\u670D\u52A1\u5546"), popular.map((p, i) => renderOption(p, i)), others.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-group" }, "\u66F4\u591A\u76EE\u5F55\u670D\u52A1\u5546\uFF08models.dev\uFF09"), others.map((p, i) => renderOption(p, popular.length + i)), hiddenCount > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-hint" }, "\u8FD8\u6709 ", hiddenCount, " \u4E2A\u76EE\u5F55\u670D\u52A1\u5546\u672A\u5C55\u5F00\uFF0C\u8F93\u5165\u540D\u79F0\u6216\u5173\u952E\u5B57\u5373\u53EF\u641C\u7D22\u5168\u90E8\u3002"), !flat.length && /* @__PURE__ */ react_default.createElement("div", { className: "preset-empty" }, "\u6CA1\u6709\u5339\u914D\u300C", query, "\u300D\u7684\u670D\u52A1\u5546\uFF0C\u53EF\u4F7F\u7528\u4E0B\u65B9\u7684\u81EA\u5B9A\u4E49\u517C\u5BB9\u63A5\u53E3\u3002")), /* @__PURE__ */ react_default.createElement(
+  } }, /* @__PURE__ */ react_default.createElement(X, { size: 13 }))), /* @__PURE__ */ react_default.createElement("div", { className: "preset-list", ref: listRef, role: "listbox", "aria-label": "\u53EF\u9009\u670D\u52A1\u5546" }, popular.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-group" }, "\u63A8\u8350\u670D\u52A1\u5546"), popular.map((p, i) => renderOption(p, i)), others.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "preset-group" }, "\u66F4\u591A\u76EE\u5F55\u670D\u52A1\u5546\uFF08models.dev \u5168\u91CF\uFF09"), others.map((p, i) => renderOption(p, popular.length + i)), !flat.length && /* @__PURE__ */ react_default.createElement("div", { className: "preset-empty" }, "\u6CA1\u6709\u5339\u914D\u300C", query, "\u300D\u7684\u670D\u52A1\u5546\uFF0C\u53EF\u4F7F\u7528\u4E0B\u65B9\u7684\u81EA\u5B9A\u4E49\u517C\u5BB9\u63A5\u53E3\u3002")), /* @__PURE__ */ react_default.createElement(
     "div",
     {
       className: "preset-custom",
