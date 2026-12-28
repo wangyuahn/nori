@@ -1,10 +1,12 @@
-import { useState } from 'react';
-import { Brain, Cpu, RotateCcw } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Brain, Check, ChevronDown, Cpu, RotateCcw, Search, X } from 'lucide-react';
 import { useCore } from '../core';
 import type { ModelSelection } from '../plugin-api';
+import type { ModelOption } from '../api';
 
 // Effort levels are shown verbatim in English (low/medium/high/xhigh/max/ultra/persistent...), never translated.
 const DEFAULT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+const PLUGIN_MODEL_PREFIX = 'plugin://providers/';
 
 interface Props {
   label?: string;
@@ -14,20 +16,143 @@ interface Props {
   disabled?: boolean;
 }
 
+/** Split a model option into its exact model ID/name and its provider name (for dropdown annotation only). */
+function splitModelLabel(m?: ModelOption): { model: string; provider: string } {
+  if (!m) return { model: '', provider: '' };
+  const label = m.label || m.id;
+  const sep = label.lastIndexOf(' · ');
+  const provider = sep > 0 ? label.slice(0, sep) : '';
+  const fromLabel = sep > 0 ? label.slice(sep + 3) : label;
+  let fromId = '';
+  if (m.id.startsWith(PLUGIN_MODEL_PREFIX)) {
+    const rest = m.id.slice(PLUGIN_MODEL_PREFIX.length);
+    const slash = rest.indexOf('/');
+    if (slash >= 0) fromId = rest.slice(slash + 1);
+  }
+  return { model: fromId || fromLabel || m.id, provider };
+}
+
 export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Props) {
   const { runtime,models,updateSettings } = useCore();
   const [saving,setSaving] = useState(false);
-  if (!runtime) return null;
-  const settings = runtime.settings;
-  const personal = profile && runtime.profiles[profile]?.independent_model ? profile : null;
-  const override = personal ? settings.profile_models?.[personal] : local;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [pos, setPos] = useState<{left:number; width:number; maxHeight:number; top?:number; bottom?:number}|null>(null);
+  const [effortTip, setEffortTip] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  // Never early-return before hooks: runtime transitions null -> loaded on mount, and hook order must be stable.
+  const settings = runtime?.settings ?? null;
+  const personal = profile && runtime?.profiles[profile]?.independent_model ? profile : null;
+  const override = personal ? settings?.profile_models?.[personal] : local;
   const selection = override ?? settings;
-  const model = selection.model ?? runtime.default_model ?? '';
+  const model = (selection?.model ?? runtime?.default_model ?? '') || '';
   const option = models.find(m=>m.id===model);
   const efforts = option?.efforts ?? DEFAULT_EFFORTS;
-  const effort = selection.reasoning_effort ?? '';
-  const title = option ? `${option.label}${option.context ? ` · ${option.context.toLocaleString()} tokens` : ''}${describeModalities(option)}` : '未配置模型';
+  const effort = selection?.reasoning_effort ?? '';
+  const currentParts = option ? splitModelLabel(option) : { model: model ? model.replace(PLUGIN_MODEL_PREFIX, '').split('/').slice(1).join('/') || model : '', provider: '' };
+  const modelTitle = option
+    ? `${option.label}${option.context ? ` · ${option.context.toLocaleString()} tokens` : ''}${describeModalities(option)}`
+    : model ? `当前模型 ID：${model}（不在当前服务商模型列表中）` : '未配置模型';
+  const locked = saving || disabled;
+
+  // Compute why the effort select is disabled, with actionable guidance for the user.
+  const effortDisabledReason = saving
+    ? '正在保存思考档位设置，请稍候…'
+    : locked
+      ? '当前活动正在生成回复（或正在加载会话），暂时不能修改思考强度。等本轮回复结束后再切换即可。'
+      : !model
+        ? '还没有选择模型，所以思考强度暂时不能设置。请先点击旁边的模型按钮选择一个模型。'
+        : (!efforts.length && !effort)
+          ? '当前模型没有声明/配置支持的思考档位，所以无法切换。请到「设置 → 模型服务商」编辑对应服务商，展开此模型的「参数」，在「支持的档位」里勾选需要的档位（如 low、medium、high、max、ultra）并保存。'
+          : '';
+  const effortDisabled = Boolean(effortDisabledReason);
+  const effortShortHint = !effortDisabled ? '' : !model ? '需先选模型' : (!efforts.length && !effort) ? '未配置档位' : '暂不可改';
+
+  // Auto-dismiss inline hint when effort becomes enabled or selection changes.
+  useEffect(() => { setEffortTip(null); }, [model, effortDisabled]);
+
+  function computePos() {
+    const btn = triggerRef.current;
+    if (!btn) return null;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.max(280, Math.min(Math.max(rect.width, 360), vw - 24));
+    const left = Math.max(12, Math.min(rect.left, vw - width - 12));
+    const gap = 6;
+    const belowSpace = vh - rect.bottom - 12 - gap;
+    const aboveSpace = rect.top - 12 - gap;
+    const preferAbove = belowSpace < 220 && aboveSpace > belowSpace;
+    const maxHeight = Math.max(160, Math.min(420, preferAbove ? aboveSpace : belowSpace));
+    return preferAbove
+      ? { left, width, bottom: vh - rect.top + gap, maxHeight }
+      : { left, width, top: rect.bottom + gap, maxHeight };
+  }
+
+  const filteredModels = useMemo(() => {
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return models;
+    return models.filter(m => {
+      const parts = splitModelLabel(m);
+      const hay = `${parts.model} ${parts.provider} ${m.id}`.toLowerCase();
+      return terms.every(t => hay.includes(t));
+    });
+  }, [models, query]);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    searchRef.current?.focus({ preventScroll: true });
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPickerOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+    };
+    // Prevent an enclosing settings <dialog> from also closing on Escape.
+    const onCancelCapture = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setPickerOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+    };
+    const reposition = () => setPos(computePos());
+    window.addEventListener('scroll', reposition, true);
+    window.addEventListener('resize', reposition);
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('cancel', onCancelCapture, true);
+    return () => {
+      window.removeEventListener('scroll', reposition, true);
+      window.removeEventListener('resize', reposition);
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('cancel', onCancelCapture, true);
+    };
+  }, [pickerOpen]);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    listRef.current?.querySelector(`[data-index="${activeIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, pickerOpen, query]);
+
+  const pickModel = async (id: string) => {
+    setPickerOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+    const allowed = models.find(m=>m.id===id)?.efforts;
+    await save({ model: id, reasoning_effort: allowed && !allowed.includes(effort) ? null : selection?.reasoning_effort ?? null });
+  };
+
   const save = async (next: ModelSelection | null) => {
+    if (!settings) return;
     setSaving(true);
     try {
       if (personal) {
@@ -38,28 +163,73 @@ export function ModelPicker({label='',profile,local,onLocalChange,disabled}:Prop
       else if (next) await updateSettings(next);
     } finally { setSaving(false); }
   };
-  const locked = saving || disabled;
-  return <div className="model-picker">
-    <label className="composer-model" title={title}><Cpu size={15}/>
-      <select aria-label={`${label}模型`} value={model} disabled={locked || !models.length} onChange={e=>{
-        const id=e.target.value;
-        const allowed=models.find(m=>m.id===id)?.efforts;
-        void save({model:id,reasoning_effort:allowed && !allowed.includes(effort) ? null : selection.reasoning_effort});
-      }}>
-        {!option && <option value={model} disabled>{model ? (model.startsWith('plugin://') ? '模型不可用' : model) : '选择模型'}</option>}
-        {models.map(m=><option value={m.id} key={m.id}>{m.label}</option>)}
-      </select>
-    </label>
-    <label className="composer-model" title="思考程度"><Brain size={15}/>
-      <select aria-label={`${label}思考程度`} disabled={locked || !model || (!efforts.length && !effort)} value={effort}
-        onChange={e=>void save({model:selection.model,reasoning_effort:e.target.value||null})}>
+
+  const popStyle = pos
+    ? { left: pos.left, width: pos.width, maxHeight: pos.maxHeight, ...(pos.top !== undefined ? { top: pos.top } : { bottom: pos.bottom }) }
+    : { visibility: 'hidden' as const };
+
+  if (!runtime || !settings) return null;
+  return <div className="model-picker" ref={rootRef}>
+    <div className="composer-model model-field" title={modelTitle}>
+      <Cpu size={15}/>
+      <button type="button" ref={triggerRef} className="model-trigger" aria-haspopup="listbox" aria-expanded={pickerOpen}
+        aria-label={`${label}模型`} onClick={() => {
+          if (locked) { setEffortTip('当前正在生成回复或保存设置，暂时不能切换模型。'); return; }
+          const next = !pickerOpen;
+          if (next) { setQuery(''); setActiveIndex(Math.max(0, models.findIndex(m => m.id === model))); setPos(computePos()); }
+          setPickerOpen(next);
+        }}>
+        <span className="model-trigger-name">{currentParts.model || '选择模型'}</span>
+        <ChevronDown size={14} className="model-trigger-chevron"/>
+      </button>
+      {pickerOpen && <div className="model-pop" style={popStyle}>
+        <div className="model-pop-search">
+          <Search size={13}/>
+          <input ref={searchRef} value={query} placeholder="搜索模型名或厂商…" aria-label="搜索模型"
+            onChange={e => { setQuery(e.target.value); setActiveIndex(0); }}
+            onKeyDown={e => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'ArrowDown') { e.preventDefault(); setActiveIndex(i => filteredModels.length ? (i + 1) % filteredModels.length : 0); }
+              else if (e.key === 'ArrowUp') { e.preventDefault(); setActiveIndex(i => filteredModels.length ? (i - 1 + filteredModels.length) % filteredModels.length : 0); }
+              else if (e.key === 'Enter') { e.preventDefault(); if (filteredModels[activeIndex]) void pickModel(filteredModels[activeIndex].id); }
+            }}/>
+        </div>
+        <div className="model-pop-list" ref={listRef} role="listbox" aria-label={`${label}可选模型`}>
+          {!filteredModels.length && <div className="model-pop-empty">{models.length ? '没有匹配的模型' : '还没有可用模型。请到「设置 → 模型服务商」添加服务商并拉取模型。'}</div>}
+          {filteredModels.map((m, i) => {
+            const parts = splitModelLabel(m);
+            return <button type="button" key={m.id} role="option" aria-selected={m.id === model} data-index={i}
+              data-active={i === activeIndex ? 'true' : 'false'}
+              className={`model-option${m.id === model ? ' selected' : ''}`}
+              onMouseEnter={() => setActiveIndex(i)} onClick={() => void pickModel(m.id)}>
+              <span className="model-option-name">{parts.model}</span>
+              {parts.provider && <small className="model-option-provider" title={parts.provider}>{parts.provider}</small>}
+              {m.id === model && <Check size={13} className="model-option-check"/>}
+            </button>;
+          })}
+        </div>
+      </div>}
+    </div>
+
+    <div className="composer-model effort-field" title={effortDisabled ? effortDisabledReason : '思考程度（显示模型支持的原生档位，如 low / high / max）'}
+      onClick={() => { if (effortDisabled) setEffortTip(prev => prev ? null : effortDisabledReason); }}>
+      <Brain size={15}/>
+      <select aria-label={`${label}思考程度`} disabled={effortDisabled} value={effort}
+        style={effortDisabled ? { pointerEvents: 'none' } : undefined}
+        onChange={e=>void save({model:selection?.model ?? null,reasoning_effort:e.target.value||null})}>
         <option value="">{efforts.length ? '默认思考' : '默认'}</option>
-        {effort && !efforts.includes(effort) && <option disabled value={effort}>档位不可用</option>}
+        {effort && !efforts.includes(effort) && <option disabled value={effort}>{effort}（不可用）</option>}
         {efforts.map(level=><option key={level} value={level}>{level}</option>)}
       </select>
-    </label>
+      {effortShortHint && <small className="effort-state-hint" role="note">{effortShortHint}</small>}
+    </div>
+
     {override && <button className="btn-icon small" type="button" disabled={locked} title="恢复跟随 Task 默认" aria-label={`${label}恢复跟随 Task 默认`} onClick={()=>void save(null)}><RotateCcw size={14}/></button>}
     {local && !profile && <small className="local-model">仅此活动</small>}
+    {effortTip && <div className="model-effort-tip" role="status">
+      <span>{effortTip}</span>
+      <button type="button" className="btn-icon small" aria-label="关闭提示" title="关闭提示" onClick={() => setEffortTip(null)}><X size={13}/></button>
+    </div>}
   </div>;
 }
 
