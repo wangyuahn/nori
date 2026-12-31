@@ -1,5 +1,7 @@
 # Nori
 
+**官方网站与文档**：<https://wangyuahn.github.io/nori-site/>（功能介绍、界面截图、Manager / 插件与包 / 上下文与运行时说明及下载入口）
+
 插件优先（plugin-first）的编码 Agent 运行时。核心刻意保持很薄，真正的能力由插件提供；其中两个核心支柱是 **Manager 任务管家系统** 和 **可热加载、可依赖解析的插件系统**。
 
 ## Manager：管全局、派任务、盯交付的任务管家
@@ -128,6 +130,8 @@ nori pkg install hello-ui
 ```
 
 ## 桌面版与发布
+
+不想从源码构建可直接到[官网](https://wangyuahn.github.io/nori-site/)或 [GitHub Releases](https://github.com/wangyuahn/nori/releases) 下载桌面安装包（内置全部六个默认插件）。
 
 推送 `v*` 标签（或在 Actions 手动运行 `release` 工作流）会触发 `.github/workflows/release.yml` 在各平台原生 runner 上构建并汇总成一个 GitHub Release；发布说明取 `docs/releases/<标签>.md`（英文）。
 
