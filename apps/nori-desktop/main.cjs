@@ -45,7 +45,7 @@ function serverPaths() {
 }
 
 function serverRoot() {
-  return process.env.NORI_HOME || path.join(os.homedir(), '.nori');
+  return path.resolve(process.env.NORI_HOME || path.join(os.homedir(), '.nori'));
 }
 
 function serverLogFile() {

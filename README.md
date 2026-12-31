@@ -106,6 +106,8 @@ NORI_MODEL=... \
 ./target/debug/nori serve --static apps/nori-ui/dist
 ```
 
+> **Windows `pkg link` 权限说明**：当前 `pkg link` 直接从原目录加载插件，不要求开启 Windows 开发者模式或软链接权限（磁盘软链只是可选便利项，创建失败会自动忽略，插件照常运行并热加载）。如果某些场景不希望链接、想复制一份安装快照，可改用 `nori pkg install path:./plugins/manager`（注意：复制安装不会跟踪本地目录的后续修改）。桌面应用退出、崩溃或被强杀时，后端进程会自动检测父进程（`NORI_PARENT_PID`）退出并优雅停止，避免残留旧后端覆盖 `settings.json`。
+
 打开 http://127.0.0.1:8787 。数据默认放在 `~/.nori`（`NORI_HOME` 可改）。除纯前端的 Markdown 插件外，Python 进程插件需要系统有 Python（>= 3.9，推荐 3.11+），会自动避开 Windows 应用商店的 Python 占位桩程序，也可以用环境变量 `NORI_PYTHON` 指定 Python 解释器路径。
 
 启用 `providers` 后可以不设 `NORI_API_BASE` / `NORI_API_KEY` / `NORI_MODEL` 环境变量，直接在「设置 → 模型服务商」里添加服务商并拉取模型，再到「默认模型」分别为 Task 和 Manager 选模型。详见 [插件配置与全局 API](docs/runtime.md)。

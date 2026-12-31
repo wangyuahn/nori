@@ -88,7 +88,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         }
     }
     let config = BridgeConfig {
-        root,
+        root: absolute_path(&root),
         workspace,
         static_dir,
         port,
@@ -118,7 +118,7 @@ async fn pkg(args: &[String]) -> Result<(), String> {
     };
     let args = &rest[1..];
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let manager = PackageManager::open(&root)
+    let manager = PackageManager::open(&absolute_path(&root))
         .await
         .map_err(|error| error.to_string())?;
     let fail = |error: nori_pkg::PkgError| error.to_string();
@@ -277,6 +277,14 @@ fn print_report(report: &nori_pkg::InstallReport) {
     }
     if report.installed.is_empty() && report.unchanged.is_empty() && report.removed.is_empty() {
         println!("Nothing to do.");
+    }
+}
+
+fn absolute_path(path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
     }
 }
 

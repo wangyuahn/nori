@@ -682,9 +682,83 @@ async fn shutdown_signal() {
     restore_default_signals();
 }
 
-/// Serve until the process is asked to stop (SIGINT/SIGTERM), then stop all running plugins.
+/// Serve until the process is asked to stop (SIGINT/SIGTERM or desktop parent exit), then stop all running plugins.
 pub async fn serve(config: BridgeConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_until(config, shutdown_signal()).await
+    serve_until(config, async {
+        tokio::select! {
+            _ = shutdown_signal() => {},
+            _ = parent_exit() => eprintln!("nori: parent desktop process exited; shutting down backend"),
+        }
+    })
+    .await
+}
+
+/// Future that resolves when the process named by `NORI_PARENT_PID` (set by the desktop shell) is
+/// gone, so a crashed or force-killed desktop never leaves an orphan backend holding old settings.
+#[cfg(unix)]
+async fn parent_exit() {
+    unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; fn getppid() -> i32; }
+    let configured: i32 = std::env::var("NORI_PARENT_PID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if configured <= 1 {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        // `kill(pid, 0)` returns 0 while the target exists (signal 0 sends nothing). A non-zero
+        // return means the desktop process is gone; also catch reparenting to init/PID 1.
+        if unsafe { kill(configured, 0) } != 0 || unsafe { getppid() } <= 1 {
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn parent_exit() {
+    type Handle = *mut std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, timeout_ms: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    let pid: u32 = std::env::var("NORI_PARENT_PID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if pid == 0 {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // Parent cannot be opened anymore (already exited).
+        return;
+    }
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        interval.tick().await;
+        let result = unsafe { WaitForSingleObject(handle, 0) };
+        if result != WAIT_TIMEOUT {
+            unsafe { CloseHandle(handle) };
+            if result == WAIT_OBJECT_0 {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn parent_exit() {
+    std::future::pending::<()>().await;
 }
 
 /// Like [`serve`], but resolves with `shutdown` instead of OS signals (used by tests and embedders).
@@ -897,10 +971,17 @@ async fn session_model(
 
 async fn settings(State(state): State<Shared>) -> Json<Value> {
     wait_initial_ready(&state).await;
+    // Sync settings from disk first so changes saved by another backend sharing NORI_HOME show up.
+    if let Ok(bytes) = tokio::fs::read(state.config.root.join("settings.json")).await
+        && let Ok(disk) = serde_json::from_slice::<nori_core::RuntimeSettings>(&bytes)
+    {
+        *state.agent.settings.write().await = disk;
+    }
     let registry = state.agent.plugins();
     let registry = registry.read().await;
+    let current_settings = state.agent.settings.read().await.clone();
     Json(
-        json!({"settings": *state.agent.settings.read().await,"profiles":registry.profiles(),
+        json!({"settings": current_settings,"profiles":registry.profiles(),
         "providers":registry.model_providers().keys().collect::<Vec<_>>(),
         "default_model":state.config.model.as_ref().map(|m|m.model()),
         "tools":registry.tools().into_iter().map(|(name,_)|name).collect::<Vec<_>>() }),
@@ -913,7 +994,13 @@ async fn update_settings(
 ) -> Result<Json<Value>, ApiError> {
     let profiles = state.agent.plugins().read().await.profiles();
     let mut current = state.agent.settings.write().await;
-    let mut next = json!(*current);
+    // Merge onto the latest on-disk settings inside the write lock, not an old in-memory snapshot
+    // from process startup — another backend sharing NORI_HOME must never get clobbered back.
+    let settings_path = state.config.root.join("settings.json");
+    let mut next = match tokio::fs::read(&settings_path).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!(*current)),
+        Err(_) => json!(*current),
+    };
     for (key, value) in patch {
         if next.get(&key).is_none() {
             return Err(bad("unknown setting"));
@@ -944,7 +1031,7 @@ async fn update_settings(
     }
     let body = json!(next).to_string();
     atomic_write(
-        &state.config.root.join("settings.json"),
+        &settings_path,
         body.as_bytes(),
     )
     .await
@@ -1573,6 +1660,11 @@ async fn cancel_background(UrlPath(task_id): UrlPath<String>) -> Result<Json<Val
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let running = matches!(info.status, nori_core::background::BackgroundStatus::Running);
+    if running {
+        return Err(ApiError::internal(
+            "后台任务取消失败：进程在取消后仍在运行，未能终止",
+        ));
+    }
     Ok(Json(json!({
         "ok": true,
         "was_running": was_running,
