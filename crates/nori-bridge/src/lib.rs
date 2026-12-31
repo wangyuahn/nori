@@ -737,17 +737,18 @@ async fn parent_exit() {
         std::future::pending::<()>().await;
         return;
     }
-    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
+    // Store handle as usize across `.await` so the future stays `Send` (`*mut c_void` is `!Send`).
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) } as usize;
+    if handle == 0 {
         // Parent cannot be opened anymore (already exited).
         return;
     }
-    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
         interval.tick().await;
-        let result = unsafe { WaitForSingleObject(handle, 0) };
+        let result = unsafe { WaitForSingleObject(handle as Handle, 0) };
         if result != WAIT_TIMEOUT {
-            unsafe { CloseHandle(handle) };
+            unsafe { CloseHandle(handle as Handle) };
             if result == WAIT_OBJECT_0 {
                 return;
             }
