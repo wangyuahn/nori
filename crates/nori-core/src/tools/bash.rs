@@ -470,9 +470,22 @@ pub(crate) fn find_shell() -> io::Result<PathBuf> {
 
 #[cfg(any(windows, test))]
 fn pick_windows_bash(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    // Prefer native Git bash.exe (never WSL System32 or WindowsApps shims when a Git bash exists),
+    // but fall back to System32/WSL bash.exe as a last resort instead of refusing to run any bash.exe.
     candidates
-        .into_iter()
+        .iter()
         .find(|path| is_windows_bash_path(path))
+        .cloned()
+        .or_else(|| {
+            candidates.into_iter().find(|path| {
+                path.to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+                    .rsplit('\\')
+                    .next()
+                    == Some("bash.exe")
+            })
+        })
 }
 
 #[cfg(any(windows, test))]
@@ -521,14 +534,30 @@ mod tests {
             pick_windows_bash(candidates),
             Some(PathBuf::from(r"D:\Tools\Git\bin\bash.exe"))
         );
+        assert!(is_windows_bash_path(&PathBuf::from(r"C:\Git\bin\bash.exe")));
+        assert!(!is_windows_bash_path(&PathBuf::from(r"c:\windows\system32\bash.exe")));
+        // Only System32 (WSL) bash.exe available: fall back to it rather than failing shell discovery.
         assert_eq!(
             pick_windows_bash(vec![PathBuf::from(r"c:\windows\system32\bash.exe")]),
+            Some(PathBuf::from(r"c:\windows\system32\bash.exe"))
+        );
+        // Non-bash executables are still rejected even as fallback.
+        assert_eq!(
+            pick_windows_bash(vec![PathBuf::from(r"C:\Windows\System32\sh.exe"), PathBuf::from(r"C:\tools\not-bash.exe")]),
             None
         );
         assert_eq!(
             pick_windows_bash(vec![
                 PathBuf::from(r"C:\Git\bin\bash.exe"),
                 PathBuf::from(r"C:\Other\bash.exe"),
+            ]),
+            Some(PathBuf::from(r"C:\Git\bin\bash.exe"))
+        );
+        // Git Bash still wins even when System32 WSL bash is listed first.
+        assert_eq!(
+            pick_windows_bash(vec![
+                PathBuf::from(r"C:\Windows\System32\bash.exe"),
+                PathBuf::from(r"C:\Git\bin\bash.exe"),
             ]),
             Some(PathBuf::from(r"C:\Git\bin\bash.exe"))
         );

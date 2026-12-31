@@ -73,11 +73,21 @@ struct Channel {
     pending: PendingMap,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
+    failure: Arc<StdMutex<Option<String>>>,
     timeouts: AtomicU64,
     shutdown_lock: Mutex<()>,
 }
 
 impl Channel {
+    fn death_error(&self, fallback: &str) -> CoreError {
+        let detail = self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        CoreError::Plugin(detail.unwrap_or_else(|| fallback.to_owned()))
+    }
+
     fn close_stdin(&self) {
         if let Ok(mut slot) = self.stdin_tx.lock() {
             slot.take();
@@ -219,16 +229,41 @@ impl ProcessPlugin {
         let reader_pending = pending.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let reader_alive = alive.clone();
+        let failure = Arc::new(StdMutex::new(None));
+        let reader_failure = failure.clone();
+        let reader_plugin_id = spec.id.clone();
         tokio::spawn(async move {
             let mut stdout = BufReader::new(stdout);
             loop {
                 let mut line = String::new();
                 match stdout.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(_) => {}
+                    Err(error) => {
+                        let message = format!(
+                            "plugin `{}` stdout read failed (protocol requires UTF-8): {error}",
+                            reader_plugin_id
+                        );
+                        *reader_failure
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.clone());
+                        eprintln!("{message}");
+                        break;
+                    }
                 }
-                let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     continue;
+                }
+                let value = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!(
+                            "plugin `{}` skipped a non-JSON stdout frame: {error}",
+                            reader_plugin_id
+                        );
+                        continue;
+                    }
                 };
                 let kind = value["type"].as_str().unwrap_or("").to_owned();
                 let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -262,6 +297,8 @@ impl ProcessPlugin {
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(128);
         let writer_alive = alive.clone();
         let writer_pending = pending.clone();
+        let writer_failure = failure.clone();
+        let writer_plugin_id = spec.id.clone();
         tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = stdin_rx.recv().await {
@@ -271,9 +308,13 @@ impl ProcessPlugin {
                 }
                 .await;
                 if let Err(error) = written {
+                    let message = format!("plugin `{writer_plugin_id}` stdin write failed: {error}");
+                    *writer_failure
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.clone());
                     writer_alive.store(false, Ordering::Relaxed);
                     lock_map(&writer_pending).clear();
-                    eprintln!("process plugin stdin write failed: {error}");
+                    eprintln!("{message}");
                     break;
                 }
             }
@@ -290,6 +331,7 @@ impl ProcessPlugin {
             pending,
             next_id: AtomicU64::new(1),
             alive,
+            failure,
             timeouts: AtomicU64::new(0),
             shutdown_lock: Mutex::new(()),
         });
@@ -967,7 +1009,7 @@ async fn request(
     mut on_output: impl FnMut(String),
 ) -> CoreResult<Value> {
     if !channel.alive.load(Ordering::Relaxed) {
-        return Err(CoreError::Plugin("the plugin process exited".into()));
+        return Err(channel.death_error("the plugin process exited"));
     }
     let id = channel.next_id.fetch_add(1, Ordering::Relaxed).to_string();
     message["id"] = Value::String(id.clone());
@@ -1019,7 +1061,7 @@ async fn request(
         }
     }
     channel.alive.store(false, Ordering::Relaxed);
-    Err(CoreError::Plugin("the plugin process exited".into()))
+    Err(channel.death_error("the plugin process exited"))
 }
 
 async fn short_request(
@@ -1402,5 +1444,64 @@ for line in sys.stdin:
         assert!(plugin.is_alive());
         plugin.shutdown().await;
         assert!(!plugin.is_alive());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_stdout_reports_decode_error_with_plugin_id_not_generic_exit() {
+        let (plugin, _dir) = spawn_script_plugin(
+            r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        sys.stdout.buffer.write((json.dumps({"type": "describe", "tools": [], "hooks": []}) + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.buffer.write(b"\xff\xfe\n")
+        sys.stdout.buffer.flush()
+"#,
+        )
+        .await;
+        let err = short_request(
+            &plugin.channel,
+            json!({"type":"call","method":"plugin_api","op":"ping","params":{}}),
+            Duration::from_secs(2),
+            "timeout",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unit-test") && err.contains("stdout read failed"), "{err}");
+        assert!(!err.contains("the plugin process exited"), "must surface decode cause instead of generic exit: {err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_json_stdout_frames_are_skipped_without_killing_plugin() {
+        let (plugin, _dir) = spawn_script_plugin(
+            r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        print("DEBUG not-json banner line", flush=True)
+        print(json.dumps({"type": "describe", "tools": [], "hooks": []}), flush=True)
+    else:
+        print("still logging plain text to stdout", flush=True)
+        print(json.dumps({"type": "result", "id": msg["id"], "data": {"ok": True}}), flush=True)
+"#,
+        )
+        .await;
+        let res = short_request(
+            &plugin.channel,
+            json!({"type":"call","method":"plugin_api","op":"ping","params":{}}),
+            Duration::from_secs(2),
+            "timeout",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["data"]["ok"], json!(true));
+        assert!(plugin.is_alive());
     }
 }
