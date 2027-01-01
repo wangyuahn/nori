@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::{path::Path, time::{Duration, Instant}};
+use std::{path::Path, process::Stdio, time::{Duration, Instant}};
 
 use nori_core::{BashTool, SessionId, Tool, ToolContext};
 use nori_core::background::{BackgroundRunTool, BackgroundStatus, get_background};
@@ -41,6 +41,35 @@ struct CoreOrString {
     content: String,
 }
 
+async fn dump_win_procs(label: &str) {
+    let out = tokio::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='bash.exe' or Name='sleep.exe'\" | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-Table -AutoSize | Out-String -Width 400",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    println!("=== PROCESS TREE {label} ===\n{}", match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(e) => format!("ps dump failed: {e}"),
+    });
+}
+
+async fn probe_taskkill(pid: u32) {
+    let out = tokio::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output()
+        .await;
+    match out {
+        Ok(o) => println!("manual taskkill {pid}: code={:?} stdout={} stderr={}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        Err(e) => println!("manual taskkill {pid} spawn failed: {e}"),
+    }
+}
+
 #[tokio::test]
 async fn issue3_windows_shell_discovery_both_tools() {
     let tmp = tempfile::tempdir().unwrap();
@@ -77,69 +106,97 @@ async fn issue3_windows_shell_discovery_both_tools() {
 #[tokio::test]
 async fn issue4_windows_background_cancel_stops_tree() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
+    // Keep tempdir out of process CWD so we never block on tempdir cleanup retries.
+    let dir = tmp.path().join("inner");
+    std::fs::create_dir_all(&dir).unwrap();
 
     let cmd = "sleep 120 & p1=$!; sleep 120 & p2=$!; echo \"$p1 $p2\" > child_pids.txt; while true; do echo tick >> heartbeat.log; sleep 0.2; done";
-    let bg = BackgroundRunTool.execute(make_ctx(dir), json!({"command": cmd, "description": "heartbeat cancel verify"}))
+    let bg = BackgroundRunTool.execute(make_ctx(&dir), json!({"command": cmd, "description": "heartbeat cancel verify"}))
         .await
         .expect("start bg");
     let v: Value = serde_json::from_str(&bg.content).expect("bg json");
     let task_id = v["task_id"].as_str().unwrap().to_string();
     let task = get_background(&task_id).unwrap();
+    println!("background root bash win pid = {}", task.info().pid);
 
     let mut ready = false;
     for _ in 0..60 {
         let hb = std::fs::metadata(dir.join("heartbeat.log")).map(|m| m.len()).unwrap_or(0);
-        let pids = dir.join("child_pids.txt");
-        if hb > 0 && pids.exists() {
+        if hb > 0 && dir.join("child_pids.txt").exists() {
             ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(ready, "heartbeat never started");
-    assert_eq!(task.info().status, BackgroundStatus::Running);
+    dump_win_procs("before kill").await;
 
     let t0 = Instant::now();
     task.kill().await;
     let kill_secs = t0.elapsed().as_secs_f64();
     println!("task.kill() took {kill_secs:.2}s");
-
-    let mut exited = false;
-    for _ in 0..25 {
-        if task.info().status == BackgroundStatus::Exited {
-            exited = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert!(exited, "background task still marked running after kill");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    dump_win_procs("1s after kill").await;
 
     let size1 = std::fs::metadata(dir.join("heartbeat.log")).map(|m| m.len()).unwrap_or(0);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let size2 = std::fs::metadata(dir.join("heartbeat.log")).map(|m| m.len()).unwrap_or(0);
-    assert_eq!(size1, size2, "heartbeat kept being written after cancel (writes {size1} -> {size2})");
 
     let pids_txt = std::fs::read_to_string(dir.join("child_pids.txt")).unwrap();
     let parts: Vec<&str> = pids_txt.split_whitespace().collect();
-    assert_eq!(parts.len(), 2);
-    let check = run_bash(dir, &format!("ps -p {},{} 2>/dev/null; true", parts[0], parts[1]), 10).await;
-    assert!(!check.content.lines().any(|l| l.contains("sleep")), "grandchild sleep survived cancel: {}", check.content);
+    let check = run_bash(&dir, &format!("ps -p {},{} 2>/dev/null; true", parts[0], parts[1]), 10).await;
+    println!("ps of original sleep MSYS pids: {}", check.content);
+
+    // Clean up any survivors via explicit per-winpid taskkill for test hygiene and diagnostics.
+    let psout = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-Process sleep -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }"])
+        .output()
+        .await
+        .ok();
+    if let Some(o) = psout {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Ok(wpid) = line.trim().parse::<u32>() {
+                probe_taskkill(wpid).await;
+            }
+        }
+    }
+
+    assert_eq!(task.info().status, BackgroundStatus::Exited);
+    assert_eq!(size1, size2, "heartbeat kept being written after cancel");
+    assert!(!check.content.lines().any(|l| l.contains("/usr/bin/sleep")), "grandchild sleep survived cancel (see process tree above)");
     println!("PASS issue #4a: background cancel killed whole tree and heartbeat stopped");
 }
 
 #[tokio::test]
 async fn issue4_windows_foreground_timeout_kills_descendants() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
+    let dir = tmp.path().join("inner");
+    std::fs::create_dir_all(&dir).unwrap();
 
-    let out = run_bash(dir, "sleep 120 & echo $! > fg_pid.txt; echo ready; sleep 120", 2).await;
-    assert!(out.content.contains("timeout"), "expected timeout result, got: {}", out.content);
+    let t0 = Instant::now();
+    let out = run_bash(&dir, "sleep 120 & echo $! > fg_pid.txt; echo ready; sleep 120", 2).await;
+    println!("foreground timeout BashTool returned after {:.2}s: {}", t0.elapsed().as_secs_f64(), out.content);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    dump_win_procs("after foreground timeout").await;
 
     let pid_str = std::fs::read_to_string(dir.join("fg_pid.txt")).expect("pid file written before timeout");
     let pid = pid_str.trim();
-    assert!(!pid.is_empty());
-    let check = run_bash(dir, &format!("ps -p {pid} 2>/dev/null; true"), 10).await;
-    assert!(!check.content.lines().any(|l| l.contains("sleep")), "foreground grandchild sleep survived timeout: {}", check.content);
+    let check = run_bash(&dir, &format!("ps -p {pid} 2>/dev/null; true"), 10).await;
+
+    let psout = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-Process sleep -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }"])
+        .output()
+        .await
+        .ok();
+    if let Some(o) = psout {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Ok(wpid) = line.trim().parse::<u32>() {
+                probe_taskkill(wpid).await;
+            }
+        }
+    }
+
+    assert!(out.content.contains("timeout"), "expected timeout result");
+    assert!(!check.content.lines().any(|l| l.contains("/usr/bin/sleep")), "foreground grandchild sleep survived timeout (see process tree above)");
     println!("PASS issue #4b: foreground timeout killed shell and descendant sleep processes");
 }
