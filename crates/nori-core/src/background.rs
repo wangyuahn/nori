@@ -70,6 +70,63 @@ struct TaskState {
     ended_ms: Option<u128>,
 }
 
+/// Windows Job Object for shell children: MSYS fork children have Win32 PPIDs outside the root shell's
+/// tree, so `taskkill /T` misses them. TerminateJobObject kills by job membership instead of PPID links.
+pub(crate) struct WinJob {
+    #[cfg(windows)]
+    handle: usize,
+}
+
+impl WinJob {
+    pub(crate) fn assign(pid: u32) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() || job == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if proc.is_null() || proc == INVALID_HANDLE_VALUE {
+                    CloseHandle(job);
+                    return None;
+                }
+                let ok = AssignProcessToJobObject(job, proc);
+                CloseHandle(proc);
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job as usize })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle as _, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle as _);
+        }
+    }
+}
+
 pub struct BackgroundTask {
     id: String,
     session_id: SessionId,
@@ -77,6 +134,7 @@ pub struct BackgroundTask {
     label: Option<String>,
     command: String,
     pid: u32,
+    job: Mutex<Option<WinJob>>,
     started_ms: u128,
     output_path: PathBuf,
     log_bytes: Arc<AtomicU64>,
@@ -131,6 +189,9 @@ impl BackgroundTask {
         }
         #[cfg(windows)]
         {
+            if let Some(job) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                job.terminate();
+            }
             let pid = self.pid.to_string();
             let mut cmd = Command::new("taskkill");
             cmd.args(["/PID", pid.as_str(), "/T", "/F"])
@@ -424,6 +485,7 @@ impl Tool for BackgroundRunTool {
             label,
             command: command.clone(),
             pid,
+            job: Mutex::new(WinJob::assign(pid)),
             started_ms,
             output_path: output_path.clone(),
             log_bytes,
@@ -468,6 +530,7 @@ impl Tool for BackgroundRunTool {
                 state.exit_code = exit_code;
                 state.ended_ms = Some(crate::session::now_ms());
             }
+            task.job.lock().unwrap_or_else(|e| e.into_inner()).take();
             let _ = task.events.send(BackgroundEvent::Status {
                 status: BackgroundStatus::Exited,
                 exit_code,
@@ -786,5 +849,74 @@ mod tests {
         assert!(names.iter().any(|n| n == "bash"));
         assert!(names.iter().any(|n| n == "bash_background"));
         assert!(names.iter().any(|n| n == "wait"));
+    }
+}
+
+#[cfg(windows)]
+mod win_job_tests {
+    use super::{BackgroundRunTool, BackgroundStatus, get_background};
+    use crate::{BashTool, SessionId, Tool, ToolContext};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    fn ctx(dir: &std::path::Path) -> ToolContext {
+        let (events, rx) = mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        ToolContext {
+            session_id: SessionId::new(),
+            workspace: dir.to_path_buf(),
+            session_dir: dir.join("session"),
+            call_id: "win-job-test".into(),
+            cancellation: CancellationToken::new(),
+            events,
+            input_modalities: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn background_kill_and_foreground_timeout_kill_msys_grandchildren() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bg = BackgroundRunTool
+            .execute(ctx(&dir), json!({"command": "sleep 120 & while true; do echo tick >> hb.log; sleep 0.2; done"}))
+            .await
+            .unwrap();
+        let id: Value = serde_json::from_str(&bg.content).unwrap();
+        let task = get_background(id["task_id"].as_str().unwrap()).unwrap();
+        for _ in 0..50 {
+            if std::fs::metadata(dir.join("hb.log")).map(|m| m.len()).unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        task.kill().await;
+        for _ in 0..30 {
+            if task.info().status == BackgroundStatus::Exited {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let s1 = std::fs::metadata(dir.join("hb.log")).map(|m| m.len()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let s2 = std::fs::metadata(dir.join("hb.log")).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(s1, s2, "background command kept running after kill");
+
+        let fg = BashTool::default()
+            .execute(ctx(&dir), json!({"command": "sleep 120 & sleep 120", "timeout_s": 2}))
+            .await
+            .unwrap();
+        assert!(fg.content.contains("timeout"), "expected timeout: {}", fg.content);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let tl = tokio::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq sleep.exe", "/FO", "CSV", "/NH"])
+            .output()
+            .await
+            .unwrap();
+        let tl_text = String::from_utf8_lossy(&tl.stdout).to_lowercase();
+        assert!(!tl_text.contains("sleep.exe"), "sleep processes still alive after job terminate: {tl_text}");
     }
 }

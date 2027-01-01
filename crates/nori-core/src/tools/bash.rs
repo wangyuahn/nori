@@ -110,6 +110,7 @@ impl Tool for BashTool {
             }
         };
         let pid = child.id();
+        let job_guard = pid.and_then(crate::background::WinJob::assign);
 
         let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         if let Some(stdout) = child.stdout.take() {
@@ -155,13 +156,13 @@ impl Tool for BashTool {
                     }
                 }
                 _ = &mut deadline, if exit_status.is_none() => {
-                    terminate(&mut child, pid).await;
+                    terminate(&mut child, pid, job_guard.as_ref()).await;
                     timed_out = true;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     break;
                 }
                 _ = context.cancellation.cancelled() => {
-                    terminate(&mut child, pid).await;
+                    terminate(&mut child, pid, job_guard.as_ref()).await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     drain_remaining(&mut chunk_rx, &context, &mut utf8_pending, &mut output);
                     let _ = save_output(&context, &output.to_bytes()).await;
@@ -177,12 +178,12 @@ impl Tool for BashTool {
             tokio::select! {
                 status = child.wait() => exit_status = status.ok(),
                 _ = &mut deadline => {
-                    terminate(&mut child, pid).await;
+                    terminate(&mut child, pid, job_guard.as_ref()).await;
                     timed_out = true;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                 }
                 _ = context.cancellation.cancelled() => {
-                    terminate(&mut child, pid).await;
+                    terminate(&mut child, pid, job_guard.as_ref()).await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     drain_remaining(&mut chunk_rx, &context, &mut utf8_pending, &mut output);
                     let _ = save_output(&context, &output.to_bytes()).await;
@@ -383,11 +384,17 @@ async fn pump(
     }
 }
 
-async fn terminate(child: &mut tokio::process::Child, pid: Option<u32>) {
+async fn terminate(child: &mut tokio::process::Child, pid: Option<u32>, job: Option<&crate::background::WinJob>) {
+    #[cfg(not(windows))]
+    let _ = job;
     #[cfg(unix)]
     if let Some(pid) = pid {
         // SAFETY: the child was started in its own process group, so the id is a valid group id.
         unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.terminate();
     }
     #[cfg(windows)]
     if let Some(pid) = pid {
@@ -436,12 +443,12 @@ pub(crate) fn find_shell() -> io::Result<PathBuf> {
                 }
             }
         }
-        return pick_windows_bash(candidates).ok_or_else(|| {
+        pick_windows_bash(candidates).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "bash.exe not found (install Git for Windows or set NORI_SHELL to a bash.exe path)",
             )
-        });
+        })
     }
     #[cfg(not(windows))]
     {
