@@ -70,6 +70,61 @@ struct TaskState {
     ended_ms: Option<u128>,
 }
 
+pub(crate) struct WinJob {
+    #[cfg(windows)]
+    handle: usize,
+}
+
+impl WinJob {
+    pub(crate) fn assign(pid: u32) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() || job == INVALID_HANDLE_VALUE {
+                    return None;
+                }
+                let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if proc.is_null() || proc == INVALID_HANDLE_VALUE {
+                    CloseHandle(job);
+                    return None;
+                }
+                let ok = AssignProcessToJobObject(job, proc);
+                CloseHandle(proc);
+                if ok == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job as usize })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle as _, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle as _);
+        }
+    }
+}
+
 pub struct BackgroundTask {
     id: String,
     session_id: SessionId,
@@ -77,6 +132,7 @@ pub struct BackgroundTask {
     label: Option<String>,
     command: String,
     pid: u32,
+    job: Mutex<Option<WinJob>>,
     started_ms: u128,
     output_path: PathBuf,
     log_bytes: Arc<AtomicU64>,
@@ -131,6 +187,9 @@ impl BackgroundTask {
         }
         #[cfg(windows)]
         {
+            if let Some(job) = self.job.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                job.terminate();
+            }
             let pid = self.pid.to_string();
             let mut cmd = Command::new("taskkill");
             cmd.args(["/PID", pid.as_str(), "/T", "/F"])
@@ -424,6 +483,7 @@ impl Tool for BackgroundRunTool {
             label,
             command: command.clone(),
             pid,
+            job: Mutex::new(WinJob::assign(pid)),
             started_ms,
             output_path: output_path.clone(),
             log_bytes,
@@ -468,6 +528,7 @@ impl Tool for BackgroundRunTool {
                 state.exit_code = exit_code;
                 state.ended_ms = Some(crate::session::now_ms());
             }
+            task.job.lock().unwrap_or_else(|e| e.into_inner()).take();
             let _ = task.events.send(BackgroundEvent::Status {
                 status: BackgroundStatus::Exited,
                 exit_code,
