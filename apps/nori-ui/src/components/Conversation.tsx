@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, AudioLines, Bug, ChevronDown, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Square, Video, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, AudioLines, Bug, ChevronDown, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Sparkles, Square, Tags, Video, X } from 'lucide-react';
 import { ModelPicker } from './ModelPicker';
+import { FloatingWindow } from './FloatingWindow';
+import { SkillPicker, useSkillCatalog } from './SkillPicker';
 import type { AttachedFile, ModelSelection } from '../plugin-api';
 import { useCore } from '../core';
 import { CopyButton, CoreTurnHeader, CoreWorkGroup, RenderBoundary } from './renderers';
@@ -29,6 +31,12 @@ export interface ConversationProps {
   onSessionChange: (session: Session) => void;
   /** The directory a new session's tools run in; the server's own when left out. */
   workspace?: string;
+  /** Group staged for a new task draft; owned by the caller so it survives panel toggles. */
+  pendingGroup?: string;
+  onPendingGroupChange?: (group: string) => void;
+  /** On-demand skills staged for a new task draft. */
+  pendingSkills?: string[];
+  onPendingSkillsChange?: (skills: string[]) => void;
   /** Components plugins added to the composer toolbar. */
   composerExtras?: React.ReactNode;
   /** Plugin components rendered above the composer input area. */
@@ -37,8 +45,25 @@ export interface ConversationProps {
   composerReplacement?: React.ReactNode;
 }
 
-export function Conversation({ agent, host, sessionId, onSessionChange, composerExtras, composerReplacement, aboveComposer, workspace }: ConversationProps) {
+export function Conversation({ agent, host, sessionId, onSessionChange, composerExtras, composerReplacement, aboveComposer, workspace, pendingGroup, onPendingGroupChange, pendingSkills, onPendingSkillsChange }: ConversationProps) {
   const { pluginHost, runtime, sessions, refreshSessions, client, models, sessionModels } = useCore();
+  const [localGroup, setLocalGroup] = useState('');
+  const [localSkills, setLocalSkills] = useState<string[]>([]);
+  const draftGroup = pendingGroup ?? localGroup;
+  const draftSkills = pendingSkills ?? localSkills;
+  const setDraftGroup = useCallback((value: string) => {
+    setLocalGroup(value);
+    onPendingGroupChange?.(value);
+  }, [onPendingGroupChange]);
+  const setDraftSkills = useCallback((value: string[]) => {
+    setLocalSkills(value);
+    onPendingSkillsChange?.(value);
+  }, [onPendingSkillsChange]);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const { skills: skillCatalog } = useSkillCatalog(!sessionId);
+  const draftGroups = useMemo(() => [...new Set(
+    sessions.filter(s => !s.profile && (s.group ?? '').trim()).map(s => (s.group ?? '').trim()),
+  )].sort((a, b) => a.localeCompare(b)), [sessions]);
   const current=sessions.find(s=>s.id===sessionId);
   const profileId=current?.profile;
   const profile=profileId ? runtime?.profiles[profileId] : undefined;
@@ -184,6 +209,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setItems([]);
     setJournal([]);
     setText(drafts.current.get(sessionId) ?? '');
+    setSkillPickerOpen(false);
     setAttachments(attachmentDrafts.get(sessionId)??[]);
     setScrolled(false);
     runningRef.current = false;
@@ -344,10 +370,17 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setError('');
     let id = sessionId;
     const pendingAttachments=attachments;
+    const groupValue = draftGroup.trim();
+    const metaOptions = {
+      ...(groupValue ? { group: groupValue } : {}),
+      ...(draftSkills.length ? { skills: draftSkills } : {}),
+    };
     try {
       if (!id) {
-        const session = await agent.createSession({ title: (text||attachments[0]?.name||'新活动').slice(0, 60), model_override: pendingModel, workspace });
+        const session = await agent.createSession({ title: (text||attachments[0]?.name||'新活动').slice(0, 60), model_override: pendingModel, workspace, ...metaOptions });
         setPendingModel(undefined);
+        setDraftGroup('');
+        setDraftSkills([]);
         if (currentId.current === sessionId) onSessionChange(session);
         id = session.id;
       }
@@ -385,7 +418,9 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setUploading(true);setError('');
     try{
       let id=sessionId;
-      if(!id){const session=await agent.createSession({title:(draft||accepted[0].name).slice(0,60),model_override:pendingModel,workspace});onSessionChange(session);id=session.id;currentId.current=id;}
+      const groupValue=draftGroup.trim();
+      const metaOptions={...(groupValue?{group:groupValue}:{}),...(draftSkills.length?{skills:draftSkills}:{})};
+      if(!id){const session=await agent.createSession({title:(draft||accepted[0].name).slice(0,60),model_override:pendingModel,workspace,...metaOptions});setDraftGroup('');setDraftSkills([]);onSessionChange(session);id=session.id;currentId.current=id;}
       const uploaded=await Promise.all(accepted.map(file=>client.uploadAttachment(id!,file)));
       setAttachments(current=>{const next=[...current,...uploaded];attachmentDrafts.set(id!,next);return next;});
     }catch(reason){setError(message(reason));}
@@ -656,6 +691,32 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       {error && <ErrorBanner error={error} onClose={() => setError('')} />}
       {aboveComposer}
       <div className="chat-input-area">
+        {!sessionId && <div className="draft-meta">
+          <div className="draft-meta-controls">
+            <label className="draft-group-field">
+              <Tags size={13}/>
+              <input list="draft-group-options" aria-label="草稿分组" placeholder="分组（可选）" value={draftGroup} maxLength={64}
+                onChange={event => setDraftGroup(event.target.value)}/>
+            </label>
+            <datalist id="draft-group-options">{draftGroups.map(name => <option key={name} value={name}/>)}</datalist>
+            <button type="button" className="draft-skills-btn" aria-haspopup="dialog" onClick={() => setSkillPickerOpen(true)}>
+              <Sparkles size={13}/>Skills{draftSkills.length ? ` (${draftSkills.length})` : ''}
+            </button>
+          </div>
+          {(draftGroup.trim() || draftSkills.length > 0) && <div className="draft-meta-chips">
+            {draftGroup.trim() && <span className="draft-chip" title={`分组：${draftGroup.trim()}`}>
+              <span className="draft-chip-label">分组：{draftGroup.trim()}</span>
+              <button type="button" aria-label="移除草稿分组" title="移除分组" onClick={() => setDraftGroup('')}><X size={11}/></button>
+            </span>}
+            {draftSkills.map(id => {
+              const label = skillCatalog?.find(item => item.id === id)?.name || id;
+              return <span className="draft-chip" key={id} title={id}>
+                <span className="draft-chip-label">{label}</span>
+                <button type="button" aria-label={`移除 Skill ${label}`} title={`卸载 ${label}`} onClick={() => setDraftSkills(draftSkills.filter(item => item !== id))}><X size={11}/></button>
+              </span>;
+            })}
+          </div>}
+        </div>}
         <div className="attachment-chips" hidden={!attachments.length}>{attachments.map(item=><AttachmentChip
           key={item.id}
           item={item}
@@ -706,6 +767,15 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         input.current?.focus();
       }}><item.icon size={16}/>{item.title}</button>)}</div>}
     </div>}
+    {skillPickerOpen && !sessionId && <FloatingWindow title="选择挂载 Skills" className="skill-dialog draft-skill-dialog" onClose={() => setSkillPickerOpen(false)}>
+      <div className="skill-dialog-body">
+        <SkillPicker selected={draftSkills} onChange={setDraftSkills}/>
+        <footer className="skill-dialog-footer">
+          <span>将在创建任务时挂载</span>
+          <button type="button" className="btn primary" onClick={() => setSkillPickerOpen(false)}>完成</button>
+        </footer>
+      </div>
+    </FloatingWindow>}
   </section>;
 }
 

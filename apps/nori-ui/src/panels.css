@@ -266,3 +266,53 @@ dialog[open].closing::backdrop { animation: backdrop-out .12s ease-in forwards; 
 .skill-option-main small { font-size: 11.5px; color: var(--text-muted); }
 .skill-dialog-footer { display: flex; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
 .skill-dialog-footer span { flex: 1; font-size: 12px; color: var(--text-muted); }
+
+/* Reusable skill picker and session control */
+.skill-picker { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+.skill-runtime-hint { font-size: 12px; line-height: 1.5; color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--bg)); border: 1px solid color-mix(in srgb, var(--warning) 28%, var(--border)); border-radius: 7px; padding: 6px 10px; }
+.skill-picker-summary { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.skill-dialog-footer { justify-content: flex-end; flex-wrap: wrap; }
+.skill-dialog-footer > span:first-child { margin-right: auto; }
+.skill-option { flex-direction: column; align-items: stretch; gap: 8px; cursor: default; }
+.skill-option-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.skill-option-check { display: flex; align-items: flex-start; gap: 9px; flex: 1 1 0; min-width: 0; cursor: pointer; }
+.skill-option-check input { margin: 2px 0 0; accent-color: var(--accent); flex: none; width: 14px; height: 14px; }
+.skill-option-main small.skill-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.skill-preview-btn { flex: none; height: 27px; padding: 0 8px; font-size: 12px; gap: 4px; }
+.skill-prompt-panel { flex-basis: 100%; min-width: 0; border-top: 1px solid var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.skill-prompt-tools { font-size: 11.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+.skill-prompt-pre { margin: 0; max-width: 100%; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: 12px/1.6 var(--mono); user-select: text; }
+
+.app-frame dialog.session-control-dialog { width: min(640px, 92vw); }
+.session-control-dialog .window-content { max-height: min(860px, 92dvh); }
+.session-control-dialog .window-scroll { overflow-x: hidden; min-height: 0; }
+.sc-body { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 16px; min-width: 0; }
+.sc-subtitle { font-size: 12px; color: var(--text-muted); }
+.sc-saved-note { font-size: 12px; color: var(--success); }
+.sc-section { display: flex; flex-direction: column; gap: 9px; padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--raised); min-width: 0; }
+.sc-section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; }
+.sc-section-head h2 { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.sc-section-head span { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.sc-inline-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.sc-inline-form .text-input { flex: 1 1 160px; min-width: 0; }
+.sc-section .skill-list { max-height: 280px; }
+.sc-section-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.sc-hint { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.sc-kv { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.sc-kv-label { font-size: 12px; color: var(--text-muted); }
+.sc-kv-value { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
+.session-control-dialog .directory.picker { max-width: 100%; border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; background: var(--bg); color: var(--text-secondary); }
+.session-control-dialog .directory.picker:hover { color: var(--text); border-color: var(--border-strong); }
+.sc-model-value .sc-model-id { flex: 1 1 140px; font-size: 13px; color: var(--text); }
+.sc-model-value .model-picker { flex-wrap: wrap; }
+.sc-footer { display: flex; justify-content: flex-end; }
+
+@media (max-width: 520px) {
+  .sc-body { padding: 10px; }
+  .sc-section { padding: 10px; }
+  .skill-option-head { flex-wrap: wrap; gap: 2px 8px; }
+  .skill-option-head code { text-align: left; flex-basis: 100%; }
+  .skill-option-row { flex-wrap: wrap; }
+  .skill-option-check { flex-basis: calc(100% - 8px); }
+}
+.sc-body > .banner.error, .skill-dialog-body > .banner.error { position: sticky; top: 0; z-index: 3; box-shadow: var(--shadow); }
