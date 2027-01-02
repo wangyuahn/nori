@@ -36,7 +36,7 @@ use tokio::{
 
 use crate::{
     AgentEvent, ContextItem, CoreError, CoreResult, Event, EventContext, Hook, Plugin,
-    PluginManifest, PromptSection, SessionId, Tool, ToolContext, ToolResult,
+    PluginManifest, PromptSection, SessionId, SkillSpec, Tool, ToolContext, ToolResult,
 };
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -168,6 +168,7 @@ pub struct ProcessPlugin {
     tools: Vec<Arc<dyn Tool>>,
     hooks: Vec<Arc<dyn Hook>>,
     prompts: Vec<PromptSection>,
+    skills: Vec<SkillSpec>,
     /// The model catalog and when it was read, shared by every handle on this process.
     catalog: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>,
 }
@@ -422,6 +423,47 @@ impl ProcessPlugin {
                 return Err(CoreError::Plugin(format!("invalid profile: {error}")));
             }
         };
+        let mut skills: Vec<SkillSpec> = Vec::new();
+        if let Some(items) = described.get("skills").and_then(Value::as_array) {
+            let tool_names: HashSet<&str> = tools.iter().map(|tool| tool.name()).collect();
+            for item in items {
+                let parsed = serde_json::from_value::<SkillSpec>(item.clone());
+                let mut skill = match parsed {
+                    Ok(skill) => skill,
+                    Err(error) => {
+                        channel
+                            .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                            .await;
+                        return Err(CoreError::Plugin(format!(
+                            "plugin `{}` has an invalid skill: {error}",
+                            spec.id
+                        )));
+                    }
+                };
+                if skill.id.trim().is_empty() {
+                    channel
+                        .kill_and_reap(tokio::time::Instant::now() + Duration::from_millis(2000))
+                        .await;
+                    return Err(CoreError::Plugin(format!(
+                        "plugin `{}` has a skill without an id",
+                        spec.id
+                    )));
+                }
+                skill = skill.for_plugin(&spec.id);
+                let original_count = skill.tools.len();
+                skill.tools.retain(|name| tool_names.contains(name.as_str()));
+                if skill.tools.len() != original_count {
+                    eprintln!(
+                        "plugin `{}` skill `{}` references unknown tools; ignored",
+                        spec.id, skill.id
+                    );
+                }
+                if skill.prompt.trim().is_empty() && skill.tools.is_empty() {
+                    continue;
+                }
+                skills.push(skill);
+            }
+        }
         Ok(Arc::new(Self {
             provider: described["model_provider"] == true,
             profile,
@@ -432,6 +474,7 @@ impl ProcessPlugin {
             tools,
             hooks,
             prompts,
+            skills,
             catalog: Arc::new(tokio::sync::Mutex::new(None)),
         }))
     }
@@ -514,6 +557,10 @@ impl Plugin for ProcessPlugin {
 
     fn prompts(&self) -> Vec<PromptSection> {
         self.prompts.clone()
+    }
+
+    fn skills(&self) -> Vec<SkillSpec> {
+        self.skills.clone()
     }
 }
 

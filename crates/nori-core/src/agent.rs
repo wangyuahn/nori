@@ -3,7 +3,7 @@
 //! that plugins handle; what they insert goes through the same path as the `context_insert` tool.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Weak},
@@ -20,7 +20,11 @@ use crate::{
     ContextBreakdown, ContextEdit, ContextFile, ContextItem, ContextStore, CoreError, CoreResult,
     Event, EventContext, Hook, MessageSender, Model, ModelEvent, ModelRequest, Plugin,
     PluginRegistry, PromptBuilder, PromptContext, PromptSection, Role, Session, SessionId,
-    SessionStatus, SessionStore, Tool, ToolCall, ToolContext, ToolResult, tools::builtin_tools,
+    SessionMetaPatch, SessionStatus, SessionStore, SkillInfo, Tool, ToolCall, ToolContext, ToolResult,
+    tools::builtin_tools,
+};
+use crate::skill::{
+    load_local_skills, merge_skill_table, mounted_skills, skill_tool_allowed,
 };
 
 /// A profile plugin being hot-reloaded briefly unregisters before its replacement process registers.
@@ -134,6 +138,8 @@ pub struct Agent {
     prompt_sections: Arc<RwLock<Vec<PromptSection>>>,
     locks: Mutex<HashMap<SessionId, Weak<Mutex<()>>>>,
     steer: Arc<std::sync::Mutex<SteerState>>,
+    local_skills_dir: Option<PathBuf>,
+    meta_lock: Mutex<()>,
 }
 
 impl Agent {
@@ -204,15 +210,43 @@ impl Agent {
         profile: Option<String>,
         selection: Option<crate::ModelSelection>,
     ) -> CoreResult<Session> {
+        self.create_session_with_meta(title, workspace, profile, selection, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_with_meta(
+        &self,
+        title: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+        profile: Option<String>,
+        selection: Option<crate::ModelSelection>,
+        group: Option<String>,
+        skills: Option<Vec<String>>,
+    ) -> CoreResult<Session> {
         if selection
             .as_ref()
             .is_some_and(|s| profile.is_some() || !s.valid())
         {
             return Err(CoreError::Invalid("invalid activity model".into()));
         }
+        let group = group
+            .as_deref()
+            .map(crate::session::normalize_group)
+            .transpose()?
+            .flatten();
+        let skills = match skills {
+            Some(ids) => {
+                let all = self.available_skills().await;
+                Self::validate_skill_ids(&all, &ids)?
+            }
+            None => Vec::new(),
+        };
         let mut session = Session::new(title, workspace);
         session.profile = profile;
         session.model_override = selection;
+        session.group = group;
+        session.skills = skills;
         self.sessions.save(&session).await?;
         let hooks = self.all_hooks(&session).await;
         let mut ctx = self.event_context(
@@ -271,6 +305,80 @@ impl Agent {
 
     pub async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
         self.sessions.list().await
+    }
+
+    pub async fn list_skills(&self) -> Vec<SkillInfo> {
+        self.available_skills().await
+    }
+
+    pub async fn get_skill(&self, id: &str) -> Option<SkillInfo> {
+        self.available_skills()
+            .await
+            .into_iter()
+            .find(|skill| skill.id == id)
+    }
+
+    /// Validate a meta patch without writing anything.
+    pub async fn validate_session_meta(&self, patch: &SessionMetaPatch) -> CoreResult<()> {
+        if let Some(group) = &patch.group {
+            crate::session::normalize_group(group)?;
+        }
+        if let Some(ids) = &patch.skills {
+            let all = self.available_skills().await;
+            Self::validate_skill_ids(&all, ids)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically apply group/archived/skills to session metadata without touching `updated_at_ms`.
+    pub async fn update_session_meta(
+        &self,
+        id: &SessionId,
+        patch: SessionMetaPatch,
+    ) -> CoreResult<Session> {
+        let _guard = self.meta_lock.lock().await;
+        let mut session = self
+            .sessions
+            .load(id)
+            .await?
+            .ok_or(CoreError::InvalidSessionId)?;
+        self.validate_session_meta(&patch).await?;
+        if let Some(group) = &patch.group {
+            session.group = crate::session::normalize_group(group)?;
+        }
+        if let Some(archived) = patch.archived {
+            session.archived = archived;
+        }
+        if let Some(ids) = &patch.skills {
+            let all = self.available_skills().await;
+            session.skills = Self::validate_skill_ids(&all, ids)?;
+        }
+        self.sessions.save(&session).await?;
+        Ok(session)
+    }
+
+    fn validate_skill_ids(all: &[SkillInfo], ids: &[String]) -> CoreResult<Vec<String>> {
+        let known: BTreeSet<&str> = all.iter().map(|skill| skill.id.as_str()).collect();
+        let mut unique = BTreeSet::new();
+        for id in ids {
+            if !known.contains(id.as_str()) {
+                return Err(CoreError::Invalid(format!("unknown skill `{id}`")));
+            }
+            unique.insert(id.clone());
+        }
+        Ok(unique.into_iter().collect())
+    }
+
+    fn skill_table(&self, registry: &PluginRegistry) -> Vec<SkillInfo> {
+        merge_skill_table(
+            registry.skills(),
+            load_local_skills(self.local_skills_dir.as_deref()),
+        )
+    }
+
+    async fn available_skills(&self) -> Vec<SkillInfo> {
+        let registry = self.plugins.read().await;
+        self.skill_table(&registry)
     }
 
     pub async fn summarize_session(&self, id: &SessionId, summary: String) -> CoreResult<Session> {
@@ -425,10 +533,12 @@ impl Agent {
             Some(id) => profiles.get(id).cloned(),
             None => None,
         };
+        let all_skills = self.skill_table(&registry);
         let mut tools = registry.model_tools();
         tools.retain(|tool| {
             registry.allowed(&tool.name, session.profile.as_deref())
                 && !settings.disabled_tools.contains(&tool.name)
+                && skill_tool_allowed(&all_skills, &tool.name, &session.skills)
         });
         Ok((tools, profile))
     }
@@ -497,6 +607,19 @@ impl Agent {
         }
         system.push_str("\nContext items (both user uploads and images you attach yourself via read or context_insert) carry local attachment path, mime_type and modality on role=user items, resolved to image data on the wire before sending. Inspect attached images that are present in your request; only claim to have viewed an image when image is among your input modalities and the attachment item is in your context.");
         system.push_str("\nWhen a tool changes your own context (including insertion, file edits and consolidation), supply context_reason: one short sentence in the user's language explaining the purpose, at most 120 characters. It is shown to the user after the change. Omit it for unrelated work.");
+        let mounted = {
+            let registry = self.plugins.read().await;
+            mounted_skills(&self.skill_table(&registry), &session.skills)
+                .into_iter()
+                .map(|skill| (skill.name.clone(), skill.prompt.clone()))
+                .collect::<Vec<_>>()
+        };
+        for (name, prompt) in mounted {
+            let prompt = prompt.trim_end();
+            if !prompt.is_empty() {
+                system.push_str(&format!("\n\n## Skill: {name}\n\n{prompt}"));
+            }
+        }
         system
     }
 
@@ -763,8 +886,12 @@ impl Agent {
                 ),
             )
             .await;
+        let _meta_guard = self.meta_lock.lock().await;
         if let Ok(Some(latest)) = self.sessions.load(&session.id).await {
             session.workspace = latest.workspace;
+            session.group = latest.group;
+            session.archived = latest.archived;
+            session.skills = latest.skills;
         }
         match &result {
             Ok(outcome) => {
@@ -879,11 +1006,14 @@ impl Agent {
             {
                 context.push(context_edit_note(&edit));
             }
-            if let Ok(Some(latest)) = self.sessions.load(&session.id).await
-                && latest.workspace != live_session.workspace
-            {
-                live_session.workspace = latest.workspace;
-                ctx.workspace = live_session.workspace.clone();
+            if let Ok(Some(latest)) = self.sessions.load(&session.id).await {
+                if latest.workspace != live_session.workspace {
+                    live_session.workspace = latest.workspace;
+                    ctx.workspace = live_session.workspace.clone();
+                }
+                live_session.group = latest.group;
+                live_session.archived = latest.archived;
+                live_session.skills = latest.skills;
             }
             let session = &live_session;
             let settings = self.settings.read().await.clone();
@@ -1367,9 +1497,11 @@ impl Agent {
         }
         let tool = {
             let registry = self.plugins.read().await;
+            let all_skills = self.skill_table(&registry);
             registry
                 .get_tool(&call.name)
                 .filter(|_| registry.allowed(&call.name, session.profile.as_deref()))
+                .filter(|_| skill_tool_allowed(&all_skills, &call.name, &session.skills))
         };
         let Some(tool) = tool else {
             return Ok(ToolResult::failure(format!(
@@ -1927,6 +2059,7 @@ pub struct AgentBuilder {
     registry: PluginRegistry,
     hooks: Vec<Arc<dyn Hook>>,
     prompt_sections: Vec<PromptSection>,
+    local_skills_dir: Option<PathBuf>,
 }
 
 impl AgentBuilder {
@@ -1941,6 +2074,9 @@ impl AgentBuilder {
                 .register_tool("core", crate::BUILTIN_PRIORITY, tool)
                 .expect("built-in tools have unique names");
         }
+        let local_skills_dir = sessions
+            .root()
+            .and_then(|root| root.parent().map(|parent| parent.join("skills")));
         Self {
             model,
             contexts,
@@ -1950,7 +2086,13 @@ impl AgentBuilder {
             registry,
             hooks: Vec::new(),
             prompt_sections: Vec::new(),
+            local_skills_dir,
         }
+    }
+
+    pub fn local_skills_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.local_skills_dir = Some(dir.into());
+        self
     }
 
     pub fn prompt(mut self, prompt: Arc<dyn PromptBuilder>) -> Self {
@@ -1998,6 +2140,8 @@ impl AgentBuilder {
             prompt_sections: Arc::new(RwLock::new(self.prompt_sections)),
             locks: Mutex::new(HashMap::new()),
             steer: Arc::new(std::sync::Mutex::new(SteerState::default())),
+            local_skills_dir: self.local_skills_dir,
+            meta_lock: Mutex::new(()),
         }
     }
 }

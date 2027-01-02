@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{CoreError, CoreResult, Hook, ModelTool, PromptSection, Tool};
+use crate::{CoreError, CoreResult, Hook, ModelTool, PromptSection, SkillSpec, Tool};
 
 /// Tools registered by the core itself. Any plugin with the default priority replaces them by name.
 pub const BUILTIN_PRIORITY: i32 = -1000;
@@ -58,6 +58,10 @@ pub trait Plugin: Send + Sync {
     }
     /// Named pieces this plugin adds to the system prompt.
     fn prompts(&self) -> Vec<PromptSection> {
+        Vec::new()
+    }
+    /// Skills this plugin provides. Local ids without `:` are prefixed with the plugin id.
+    fn skills(&self) -> Vec<SkillSpec> {
         Vec::new()
     }
     /// Custom request from the bridge or UI (`method: "plugin_api"` in the process protocol).
@@ -301,6 +305,20 @@ impl PluginRegistry {
         sections
     }
 
+    /// Normalized skills of enabled plugins, paired with their plugin id.
+    pub fn skills(&self) -> Vec<(String, SkillSpec)> {
+        let mut skills = Vec::new();
+        for (id, entry) in self.entries.iter().filter(|(_, entry)| entry.enabled) {
+            for spec in entry.plugin.skills() {
+                if spec.id.trim().is_empty() {
+                    continue;
+                }
+                skills.push((id.clone(), spec.for_plugin(id)));
+            }
+        }
+        skills
+    }
+
     pub(crate) fn get_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
         let entry = self.tools.get(name)?;
         self.is_enabled(&entry.plugin_id)
@@ -538,5 +556,81 @@ mod tests {
         );
         assert_eq!(unloaded_a.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(registry.plugin("alpha").is_some());
+    }
+
+    struct SkillPlugin {
+        id: &'static str,
+        skills: Vec<SkillSpec>,
+        tools: Vec<Arc<dyn Tool>>,
+    }
+
+    #[async_trait]
+    impl Plugin for SkillPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest {
+                id: self.id.into(),
+                version: "1".into(),
+                display_name: self.id.into(),
+                description: String::new(),
+                priority: 0,
+                hooks_global: false,
+            }
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.tools.clone()
+        }
+        fn skills(&self) -> Vec<SkillSpec> {
+            self.skills.clone()
+        }
+    }
+
+    fn skill(id: &str, prompt: &str, tool: &str) -> SkillSpec {
+        SkillSpec {
+            id: id.into(),
+            name: None,
+            description: String::new(),
+            prompt: prompt.into(),
+            tools: vec![tool.into()],
+            priority: 0,
+            default_enabled: false,
+        }
+    }
+
+    #[test]
+    fn registry_skills_track_enabled_replace_and_unregister() {
+        let mut registry = PluginRegistry::default();
+        registry
+            .register(Arc::new(SkillPlugin {
+                id: "alpha",
+                skills: vec![skill("local", "body", "foo")],
+                tools: vec![Arc::new(Named("foo"))],
+            }))
+            .unwrap();
+        let listed = registry.skills();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1.id, "alpha:local");
+        assert_eq!(listed[0].1.name.as_deref(), Some("local"));
+
+        registry.set_enabled("alpha", false).unwrap();
+        assert!(registry.skills().is_empty());
+        registry.set_enabled("alpha", true).unwrap();
+        assert_eq!(registry.skills().len(), 1);
+
+        registry
+            .replace(Arc::new(SkillPlugin {
+                id: "alpha",
+                skills: vec![skill("beta-skill", "new body", "bar")],
+                tools: vec![Arc::new(Named("bar"))],
+            }))
+            .unwrap();
+        let listed = registry.skills();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1.id, "alpha:beta-skill");
+        assert!(registry.get_tool("foo").is_none());
+        assert!(registry.get_tool("bar").is_some());
+
+        registry.unregister("alpha");
+        assert!(registry.skills().is_empty());
+        assert!(registry.get_tool("bar").is_none());
     }
 }
