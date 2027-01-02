@@ -28,6 +28,11 @@ export interface CoreState {
   slotReplaced(name: string): boolean;
   /** The directory a new activity starts in; the server's own when it is not set. */
   pendingWorkspace?: string;
+  /** Group and on-demand skills staged for the next new task draft. */
+  pendingGroup?: string;
+  setPendingGroup?: (group: string) => void;
+  pendingSkills?: string[];
+  setPendingSkills?: (skills: string[]) => void;
   /** Forget a session that was removed; clears the selection when it was the current one. */
   onSessionRemoved(sessionId: string): void;
   /** Background command open in the main area (instead of a chat session), if any. */
