@@ -1,6 +1,6 @@
 import type {
   AgentApi, AgentEvent, AttachedFile, ContextFile, ContextItem, ContextUsageSnapshot, Installed, InstallReport, JournalEntry, PackageApi,
-  PluginInfo, PromptSection, Registry, SearchHit, Session, ModelSelection,
+  PluginInfo, PromptSection, Registry, SearchHit, Session, ModelSelection, SkillInfo,
 } from './plugin-api';
 
 export interface ModelOption {
@@ -165,7 +165,7 @@ export class BridgeClient implements AgentApi, PackageApi {
     return this.#call(`/api/sessions/${sessionId}`);
   }
 
-  createSession(options: { title?: string; workspace?: string; profile?: string; model_override?: ModelSelection } = {}): Promise<Session> {
+  createSession(options: { title?: string; workspace?: string; profile?: string; model_override?: ModelSelection; group?: string; skills?: string[] } = {}): Promise<Session> {
     return this.#call('/api/sessions', { method: 'POST', body: JSON.stringify(options) });
   }
 
@@ -187,6 +187,18 @@ export class BridgeClient implements AgentApi, PackageApi {
     return this.#call(`/api/sessions/${sessionId}`, {
       method: 'PATCH', body: JSON.stringify({ workspace }),
     });
+  }
+
+  patchSession(id: string, patch: { title?: string; summary?: string; previous_summary?: string; workspace?: string; group?: string; archived?: boolean; skills?: string[] }): Promise<Session> {
+    return this.#call(`/api/sessions/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  }
+
+  listSkills(): Promise<SkillInfo[]> {
+    return this.#call('/api/skills');
+  }
+
+  getSkill(id: string): Promise<SkillInfo & { prompt: string }> {
+    return this.#call(`/api/skills/${encodeURIComponent(id)}`);
   }
 
   async deleteSession(sessionId: string): Promise<void> {
