@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, AudioLines, Bug, Check, ChevronDown, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Plus, Search, Sparkles, Square, Tags, Video, X } from 'lucide-react';
 import { ModelPicker } from './ModelPicker';
 import { FloatingWindow } from './FloatingWindow';
@@ -9,7 +9,7 @@ import { CopyButton, CoreTurnHeader, CoreWorkGroup, RenderBoundary } from './ren
 import { PluginBoundary } from './PluginBoundary';
 import { ErrorBanner } from './ErrorBanner';
 import type {
-  AgentApi, ContextBreakdown, ContextItem, ContextUsageSnapshot, ItemView, JournalEntry, PluginHostApi, Session, ToolCall, ToolResult, WorkRow,
+  AgentApi, ContextBreakdown, ContextItem, ContextUsageSnapshot, ItemRenderer, ItemView, JournalEntry, PluginHostApi, Session, ToolCall, ToolResult, WorkRow,
 } from '../plugin-api';
 
 /** What the running turn has produced so far, before it is written to the context file. */
@@ -17,6 +17,12 @@ type LiveBlock =
   | { kind: 'text'; text: string }
   | { kind: 'reasoning'; text: string }
   | { kind: 'tool'; call: ToolCall; output: string; result: ToolResult | null };
+
+type LoadedContext = { items: ContextItem[]; journal: JournalEntry[] };
+
+type RefreshWaiter = { minPass: number; resolve: (value: LoadedContext | null) => void };
+
+const REFRESH_COALESCE_MS = 100;
 
 const suggestions = [
   { icon: FolderTree, title: '了解项目', prompt: '请阅读项目结构和主要入口，概括各模块的职责和运行方式。' },
@@ -88,7 +94,12 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setLiveBlocksState(next);
   };
   const updateLiveBlocks = (update: (list: LiveBlock[]) => LiveBlock[]) => setLiveBlocks(update(liveBlocksRef.current));
-  const [settledTurns, setSettledTurns] = useState<Record<number, LiveBlock[]>>({});
+  const [liveTurn, setLiveTurnState] = useState<number | null>(null);
+  const liveTurnRef = useRef<number | null>(null);
+  const setLiveTurn = useCallback((next: number | null) => {
+    liveTurnRef.current = next;
+    setLiveTurnState(next);
+  }, []);
   const [running, setRunning] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(0);
@@ -106,9 +117,18 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   const currentId = useRef(sessionId);
   const itemsRef = useRef(items);
   const runningRef = useRef(false);
+  const acceptingDeltasRef = useRef(false);
   const liveSeq = useRef(0);
   const refreshSeq = useRef(0);
   const usageSeq = useRef(0);
+  const refreshCtl = useRef<{
+    running: boolean;
+    passCount: number;
+    rerun: boolean;
+    timer: number | null;
+    waiters: RefreshWaiter[];
+  }>({ running: false, passCount: 0, rerun: false, timer: null, waiters: [] });
+  const pumpRef = useRef<() => Promise<void>>(async () => {});
   const scroll = useRef<HTMLDivElement>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -131,6 +151,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     const batch = pendingDeltas.current;
     if (!batch.length) return;
     pendingDeltas.current = [];
+    if (!acceptingDeltasRef.current || liveTurnRef.current === null) return;
     let next = liveBlocksRef.current;
     for (const d of batch) {
       if (d.kind === 'tool_output') {
@@ -143,68 +164,133 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setLiveBlocksState(next);
   }, []);
   const pushDelta = (d: (typeof pendingDeltas.current)[number]) => {
+    if (!acceptingDeltasRef.current || liveTurnRef.current === null) return;
     pendingDeltas.current.push(d);
     if (deltaTimer.current === null) deltaTimer.current = window.setTimeout(flushDeltas, 40);
   };
 
-  const refresh = useCallback(async (): Promise<{ items: ContextItem[]; journal: JournalEntry[] } | null> => {
-    if (!sessionId) {
-      itemsRef.current = [];
-      setItems([]);
-      setJournal([]);
-      return null;
-    }
+  const refreshPass = useCallback(async (sid: string): Promise<LoadedContext | null> => {
     try {
       const usageSeqAtStart = usageSeq.current;
       const seq = ++refreshSeq.current;
       const [context, entries, snapshot] = await Promise.all([
-        agent.readContext(sessionId),
-        agent.readJournal(sessionId),
-        agent.readContextUsage(sessionId).catch(() => null),
+        agent.readContext(sid),
+        agent.readJournal(sid),
+        agent.readContextUsage(sid).catch(() => null),
       ]);
-      if (sessionId !== currentId.current || refreshSeq.current !== seq) return null;
-      itemsRef.current = context.items;
-      setItems(context.items);
-      setJournal(entries);
-      if (usageSeq.current === usageSeqAtStart) setUsage(mergeUsage(lastUsage(entries), snapshot));
-      setSettledTurns(prev => reconcileStreamedTurns(prev, context.items, -1));
-      return { items: context.items, journal: entries };
+      if (sid !== currentId.current || refreshSeq.current !== seq) return null;
+      const nextItems = preserveItemRefs(itemsRef.current, context.items);
+      itemsRef.current = nextItems;
+      setItems(nextItems);
+      setJournal(prev => sameJournal(prev, entries) ? prev : entries);
+      if (usageSeq.current === usageSeqAtStart) {
+        const nextUsage = mergeUsage(lastUsage(entries), snapshot);
+        setUsage(prev => sameUsage(prev, nextUsage) ? prev : nextUsage);
+      }
+      return { items: nextItems, journal: entries };
     } catch (reason) {
-      if (sessionId === currentId.current) setError(message(reason));
+      if (sid === currentId.current) setError(message(reason));
       return null;
     }
-  }, [agent, sessionId]);
+  }, [agent]);
+
+  pumpRef.current = async () => {
+    const ctl = refreshCtl.current;
+    if (ctl.running) return;
+    const sid = currentId.current;
+    if (!sid) {
+      const rest = ctl.waiters.splice(0);
+      for (const waiter of rest) waiter.resolve(null);
+      return;
+    }
+    ctl.running = true;
+    try {
+      while (sid === currentId.current) {
+        const pass = ++ctl.passCount;
+        ctl.rerun = false;
+        const loaded = await refreshPass(sid);
+        if (sid !== currentId.current) {
+          const rest = ctl.waiters.splice(0);
+          for (const waiter of rest) waiter.resolve(null);
+          break;
+        }
+        const ready = ctl.waiters.filter(waiter => waiter.minPass <= pass);
+        ctl.waiters = ctl.waiters.filter(waiter => waiter.minPass > pass);
+        for (const waiter of ready) waiter.resolve(loaded);
+        if (!ctl.rerun && ctl.waiters.length === 0) break;
+      }
+    } finally {
+      ctl.running = false;
+      if (ctl.waiters.length && currentId.current !== sid) {
+        if (ctl.timer !== null) { window.clearTimeout(ctl.timer); ctl.timer = null; }
+        void pumpRef.current();
+      }
+    }
+  };
+
+  /**
+   * Single-flight + coalescing context reload. Immediate callers get a pass that starts after
+   * their call; non-immediate bursts (e.g. context_inserted hooks) share one trailing pass.
+   */
+  const scheduleRefresh = useCallback((opts: { immediate?: boolean } = {}): Promise<LoadedContext | null> => {
+    const ctl = refreshCtl.current;
+    return new Promise(resolve => {
+      ctl.waiters.push({ minPass: ctl.passCount + 1, resolve });
+      if (ctl.running) {
+        ctl.rerun = true;
+        if (opts.immediate && ctl.timer !== null) {
+          window.clearTimeout(ctl.timer);
+          ctl.timer = null;
+        }
+        return;
+      }
+      if (opts.immediate) {
+        if (ctl.timer !== null) { window.clearTimeout(ctl.timer); ctl.timer = null; }
+        void pumpRef.current();
+      } else if (ctl.timer === null) {
+        ctl.timer = window.setTimeout(() => {
+          ctl.timer = null;
+          void pumpRef.current();
+        }, REFRESH_COALESCE_MS);
+      }
+    });
+  }, []);
 
   /** Rebuild what is on screen from the server after events were missed. */
   const resync = useCallback(async () => {
     const seq = ++liveSeq.current;
-    const loaded = await refresh();
-    if (!loaded || !sessionId || seq !== liveSeq.current) return;
+    const loaded = await scheduleRefresh({ immediate: true });
+    if (!loaded || !sessionId || seq !== liveSeq.current || sessionId !== currentId.current) return;
     try {
       const session = await agent.getSession(sessionId);
       if (sessionId !== currentId.current || seq !== liveSeq.current) return;
       if (session.status === 'running') {
-        const liveTurn = Math.max(0, countUserMessages(loaded.items) - 1);
-        updateLiveBlocks(list => buildTurnTokens(itemsOfTurn(loaded.items, liveTurn), list).flatMap(t => t.kind === 'block' ? [t.block] : []));
+        const nextLiveTurn = Math.max(0, countUserMessages(loaded.items) - 1);
+        updateLiveBlocks(list => buildTurnTokens(turnItemEntries(loaded.items, nextLiveTurn), list).flatMap(t => t.kind === 'block' ? [t.block] : []));
+        acceptingDeltasRef.current = true;
+        setLiveTurn(nextLiveTurn);
         runningRef.current = true;
         setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
         setNow(Date.now());
         setRunning(true);
       } else {
+        acceptingDeltasRef.current = false;
         runningRef.current = false;
+        setLiveTurn(null);
         setLiveBlocks([]);
         setRunning(false);
         // A turn that died with the application leaves the session failed without an event to say so.
         if (session.status === 'failed' && session.last_error) setError(session.last_error);
       }
     } catch {
-      // `refresh` has already said why the context could not be read.
+      // `refreshPass` has already said why the context could not be read.
     }
-  }, [agent, refresh, sessionId]);
+  }, [agent, scheduleRefresh, sessionId, setLiveTurn]);
 
   useEffect(() => {
     currentId.current = sessionId;
     usageSeq.current += 1;
+    refreshSeq.current += 1;
     itemsRef.current = [];
     setItems([]);
     setJournal([]);
@@ -213,18 +299,24 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     setAttachments(attachmentDrafts.get(sessionId)??[]);
     setScrolled(false);
     runningRef.current = false;
+    acceptingDeltasRef.current = false;
     liveSeq.current += 1;
+    const ctl = refreshCtl.current;
+    if (ctl.timer !== null) { window.clearTimeout(ctl.timer); ctl.timer = null; }
+    ctl.rerun = false;
+    const pendingWaiters = ctl.waiters.splice(0);
+    for (const waiter of pendingWaiters) waiter.resolve(null);
     if (deltaTimer.current !== null) { window.clearTimeout(deltaTimer.current); deltaTimer.current = null; }
     pendingDeltas.current = [];
     setLiveBlocks([]);
-    setSettledTurns({});
+    setLiveTurn(null);
     setRunning(false);
     setError('');
     setUsage(null);
     setStick(true);
     setScrolled(false);
     void resync();
-  }, [resync, setStick]);
+  }, [resync, setLiveTurn, setStick]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -236,17 +328,21 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
         case 'turn_started': {
           liveSeq.current += 1;
           const seq = liveSeq.current;
+          // New turn index = number of user messages currently in context: never N-1, which
+          // would point at the previous (already finished) turn while items lags the event.
+          const nextLiveTurn = countUserMessages(itemsRef.current);
+          acceptingDeltasRef.current = true;
+          pendingDeltas.current = [];
+          setLiveBlocks([]);
+          setLiveTurn(nextLiveTurn);
           runningRef.current = true;
           setRunning(true);
-          setLiveBlocks([]);
           setStartedAt(Date.now());
           setNow(Date.now());
-          void refresh().then(loaded => {
+          void scheduleRefresh({ immediate: true }).then(loaded => {
             if (sessionId !== currentId.current || seq !== liveSeq.current || !loaded) return;
             setStartedAt(lastUserAt(loaded.journal) ?? Date.now());
             setNow(Date.now());
-            runningRef.current = true;
-            setRunning(true);
           });
           break;
         }
@@ -257,6 +353,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
           pushDelta({ kind: 'reasoning', text: event.text });
           break;
         case 'tool_started':
+          if (!acceptingDeltasRef.current) break;
           updateLiveBlocks(list => list.some(block => block.kind === 'tool' && block.call.id === event.call.id)
             ? list
             : [...list, { kind: 'tool', call: event.call, output: '', result: null }]);
@@ -265,59 +362,106 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
           pushDelta({ kind: 'tool_output', callId: event.call_id, chunk: event.chunk });
           break;
         case 'tool_finished':
+          if (!acceptingDeltasRef.current) break;
           updateLiveBlocks(list => list.map(block =>
             block.kind === 'tool' && block.call.id === event.call.id ? { ...block, result: event.result } : block));
           break;
-        case 'context_usage':
+        case 'context_usage': {
           usageSeq.current += 1;
-          setUsage({ used: event.used, window: event.window, ratio: event.ratio, estimated: event.estimated, breakdown: event.breakdown });
+          const nextUsage = { used: event.used, window: event.window, ratio: event.ratio, estimated: event.estimated, breakdown: event.breakdown };
+          setUsage(prev => sameUsage(prev, nextUsage) ? prev : nextUsage);
+          break;
+        }
+        case 'context_inserted':
+          void scheduleRefresh();
           break;
         case 'context_edited':
-        case 'context_inserted':
-          void refresh();
+          void scheduleRefresh({ immediate: true });
           break;
         case 'turn_finished':
         case 'turn_failed': {
           if (event.type === 'turn_failed') setError(event.error);
-          // Keep the turn drawn from what it streamed (same nodes, no remount) when it matches the
-          // saved context; only overwrite when the context actually differs. A newer turn starting
-          // while this refresh is in flight invalidates the result via liveSeq.
+          // Stop accepting new stream deltas and stop the Stop button/timer right away, but keep
+          // drawing the streamed blocks under the same keys until the saved context is loaded.
+          acceptingDeltasRef.current = false;
           liveSeq.current += 1;
           const seq = liveSeq.current;
           runningRef.current = false;
           setRunning(false);
-          const finishedBlocks = liveBlocksRef.current;
-          void refresh().then(loaded => {
+          setNow(Date.now());
+          const isCancelled = event.type === 'turn_finished' && event.outcome === 'cancelled';
+          const fillDraft = (last: { text: string; attachments: NonNullable<ContextItem['attachments']> }) => {
+            lastSentRef.current = null;
+            const typedSince = drafts.current.get(sessionId) || '';
+            setDraft(typedSince ? `${last.text}\n${typedSince}` : last.text);
+            if (last.attachments.length) {
+              const existingAtt = attachmentDrafts.get(sessionId) || [];
+              const nextAtt = [...last.attachments, ...existingAtt.filter(a => !last.attachments.some(s => s.id === a.id))];
+              attachmentDrafts.set(sessionId, nextAtt);
+              setAttachments(nextAtt);
+            }
+          };
+          const restoreCancelledDraft = (contextItems: ContextItem[]): boolean => {
+            const lastSent = lastSentRef.current;
+            if (!lastSent || lastSent.sessionId !== sessionId) return false;
+            let lastUserIdx = -1;
+            for (let i = contextItems.length - 1; i >= 0; i -= 1) {
+              if (isUserMessage(contextItems[i])) { lastUserIdx = i; break; }
+            }
+            const keptInContext = lastUserIdx >= 0 && contextItems[lastUserIdx].content === lastSent.text;
+            if (keptInContext) return false;
+            fillDraft(lastSent);
+            return true;
+          };
+          // Never leave a finished turn stuck in live state if a context read hangs.
+          const safetyTimer = window.setTimeout(() => {
             if (sessionId !== currentId.current || seq !== liveSeq.current) return;
             runningRef.current = false;
             setRunning(false);
             setLiveBlocks([]);
-            if (!loaded) return;
-            // If cancel happened before any model reply, core withdrew the unanswered user item:
-            // return it (and its attachments) to the composer instead of leaving it lost.
+            setLiveTurn(null);
+          }, 2000);
+          void scheduleRefresh({ immediate: true }).then(loaded => {
+            window.clearTimeout(safetyTimer);
+            if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+            // Clear live state whether or not the context reload succeeded.
+            runningRef.current = false;
+            setRunning(false);
+            setLiveBlocks([]);
+            setLiveTurn(null);
+            if (!isCancelled) return;
             const lastSent = lastSentRef.current;
-            if (event.type === 'turn_finished' && event.outcome === 'cancelled' && lastSent && lastSent.sessionId === sessionId) {
-              let lastUserIdx = -1;
-              for (let i = loaded.items.length - 1; i >= 0; i -= 1) {
-                if (isUserMessage(loaded.items[i])) { lastUserIdx = i; break; }
-              }
-              const keptInContext = lastUserIdx >= 0 && loaded.items[lastUserIdx].content === lastSent.text;
-              if (!keptInContext) {
-                lastSentRef.current = null;
-                const typedSince = drafts.current.get(sessionId) || '';
-                setDraft(typedSince ? `${lastSent.text}\n${typedSince}` : lastSent.text);
-                if (lastSent.attachments.length) {
-                  const existingAtt = attachmentDrafts.get(sessionId) || [];
-                  const nextAtt = [...lastSent.attachments, ...existingAtt.filter(a => !lastSent.attachments.some(s => s.id === a.id))];
-                  attachmentDrafts.set(sessionId, nextAtt);
-                  setAttachments(nextAtt);
-                }
-              }
+            if (!lastSent || lastSent.sessionId !== sessionId) return;
+            if (loaded) {
+              restoreCancelledDraft(loaded.items);
+              return;
             }
-            const finishedTurn = Math.max(0, countUserMessages(loaded.items) - 1);
-            setSettledTurns(finishedBlocks.length && blocksMatchTurnItems(finishedBlocks, itemsOfTurn(loaded.items, finishedTurn))
-              ? { [finishedTurn]: finishedBlocks }
-              : {});
+            // Context reload failed: retry the withdrawal check, and never lose the typed draft.
+            let attempt = 0;
+            const retry = () => {
+              if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+              const currentLast = lastSentRef.current;
+              if (!currentLast || currentLast.sessionId !== sessionId) return;
+              attempt += 1;
+              void scheduleRefresh({ immediate: true }).then(reloaded => {
+                if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+                if (reloaded) {
+                  restoreCancelledDraft(reloaded.items);
+                  return;
+                }
+                if (attempt < 2) window.setTimeout(retry, 400);
+                else {
+                  const last = lastSentRef.current;
+                  if (last && last.sessionId === sessionId) {
+                    fillDraft(last);
+                    window.setTimeout(() => {
+                      if (sessionId === currentId.current) void scheduleRefresh({ immediate: true });
+                    }, 400);
+                  }
+                }
+              });
+            };
+            window.setTimeout(retry, 400);
           });
           break;
         }
@@ -336,7 +480,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       off();
       stop();
     };
-  }, [agent, sessionId, refresh, resync, flushDeltas]);
+  }, [agent, sessionId, scheduleRefresh, resync, flushDeltas, setLiveTurn]);
 
   useEffect(() => {
     if (!running) return;
@@ -347,7 +491,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
   useLayoutEffect(() => {
     const element = scroll.current;
     if (element && stick.current) element.scrollTop = element.scrollHeight;
-  }, [items, liveBlocks, settledTurns, running]);
+  }, [items, liveBlocks, liveTurn, running]);
 
   useEffect(() => {
     const scroller = scroll.current;
@@ -456,22 +600,22 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     return map;
   }, [items]);
   const durations = useMemo(() => alignedTurnDurations(items, journal), [items, journal]);
-  const liveMs = running ? Math.max(0, now - startedAt) : null;
   const TurnHeader = pluginHost.turnHeader ?? CoreTurnHeader;
   const TurnFooter = pluginHost.turnFooter;
   const WorkGroup = pluginHost.workGroup ?? CoreWorkGroup;
-  // The running turn is the last one in the context; -1 when none is.
-  const liveTurnIndex = running ? countUserMessages(items) - 1 : -1;
-  const isLive = (index: number) => index === liveTurnIndex;
-  const liveTurnTokens = liveTurnIndex >= 0
-    ? buildTurnTokens(itemsOfTurn(items, liveTurnIndex), liveBlocks)
+  const liveMs = liveTurn !== null ? Math.max(0, now - startedAt) : null;
+  const isLive = (index: number) => liveTurn !== null && index === liveTurn;
+  const liveTurnTokens = liveTurn !== null
+    ? buildTurnTokens(turnItemEntries(items, liveTurn), liveBlocks)
     : [];
-  const hasLiveBlocks = liveTurnTokens.some(token => token.kind === 'block');
+  const hasLiveBlocks = liveBlocks.length > 0;
 
   const rows: React.ReactNode[] = [];
   let turn = -1;
   let headed = false;
   let groups = 0;
+  let textOrd = 0;
+  let reasonOrd = 0;
   let open: { steps: WorkRow[]; nodes: React.ReactNode[] } | null = null;
 
   const closeWork = (afterBubble = false) => {
@@ -482,8 +626,9 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     // work is done and folds immediately — even while the overall turn is still running.
     // Only the trailing segment with no bubble after it yet stays live during the turn.
     const groupLive = !afterBubble && isLive(turn);
+    const groupIndex = groups++;
     const core = <CoreWorkGroup
-      key={`work-${groups++}`}
+      key={`work-${groupIndex}`}
       host={host}
       live={groupLive}
       durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}
@@ -492,7 +637,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     // A plugin's container that fails to render falls back to the core's.
     rows.push(WorkGroup === CoreWorkGroup
       ? core
-      : <PluginBoundary key={`work-${groups}`} label="工作过程容器" fallback={core}>
+      : <PluginBoundary key={`work-${groupIndex}`} label="工作过程容器" fallback={core}>
         <WorkGroup
           host={host}
           live={groupLive}
@@ -508,7 +653,7 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     if (placement === 'hidden') return;
     const fallback = <div className="message-note">{view.item.role}</div>;
     const node = <RenderBoundary key={key} fallback={fallback}>
-      {renderer ? renderer.render(view, host) : fallback}
+      <MemoItemRenderer renderer={renderer} view={view} host={host}/>
     </RenderBoundary>;
     if (placement === 'work' && renderer?.work) {
       // A step of the work: a row of the turn's one work group, not a bubble of its own.
@@ -532,18 +677,20 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     </div>);
   };
 
-  /** An assistant item is drawn as its reasoning, its text, then one view per tool call. */
-  const drawItem = (key: string, item: ContextItem, base: Omit<ItemView, 'item'>) => {
-    const view = { ...base, item };
+  /**
+   * Shared key rules for saved items and streamed tokens alike: text and reasoning use their
+   * ordinal among blocks of that kind in the turn, tool calls use call.id, notes use global index.
+   */
+  const drawItem = (item: ContextItem, gi: number, base: Omit<ItemView, 'item'>) => {
     if (item.role !== 'assistant') {
-      draw(key, view);
+      draw(`item-${gi}`, { ...base, item });
       return;
     }
+    const view = { ...base, item };
     const reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
-    if (reasoning) draw(`${key}-reasoning`, { ...view, reasoning });
-    if (item.content) draw(key, view);
-    const calls = item.tool_calls ?? [];
-    calls.forEach((call, index) => draw(`${key}-call-${index}`, { ...view, call }));
+    if (reasoning) draw(`reasoning-${turn}-${reasonOrd++}`, { ...view, reasoning });
+    if (item.content) draw(`text-${turn}-${textOrd++}`, view);
+    for (const call of item.tool_calls ?? []) draw(`call-${call.id}`, { ...view, call });
   };
 
   const drawTokens = (t: number, tokens: TurnToken[]) => {
@@ -554,39 +701,45 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       callOf: () => undefined,
       turnMs: isLive(t) ? liveMs : durations[t] ?? null,
     };
-    let lastBlockKey: string | undefined;
-    for (const token of tokens) if (token.kind === 'block') lastBlockKey = token.key;
-    for (const token of tokens) {
+    let lastBlockIndex = -1;
+    tokens.forEach((token, index) => { if (token.kind === 'block') lastBlockIndex = index; });
+    let tTextOrd = 0;
+    let tReasonOrd = 0;
+    const pendingReasons: Array<{ key: string; reason: unknown }> = [];
+    const flushReasons = () => {
+      for (const entry of pendingReasons) drawReason(entry.key, entry.reason);
+      pendingReasons.length = 0;
+    };
+    tokens.forEach((token, tokenIndex) => {
       if (token.kind === 'item') {
-        draw(`turn-${t}-note-${token.key}`, { ...base, item: token.item, live: false, resultOf: callId => results.get(callId), callOf: callId => calls.get(callId) });
-        continue;
+        flushReasons();
+        draw(token.key, { ...base, item: token.item, live: false, resultOf: callId => results.get(callId), callOf: callId => calls.get(callId) });
+        return;
       }
       const { block } = token;
-      const viewBase = { ...base, live: isLive(t) && token.key === lastBlockKey };
-      const key = `turn-${t}-${token.key}`;
+      const viewBase = { ...base, live: isLive(t) && tokenIndex === lastBlockIndex };
+      if (block.kind !== 'tool') flushReasons();
       if (block.kind === 'reasoning') {
-        draw(key, { ...viewBase, item: { role: 'assistant', content: '' }, reasoning: block.text });
+        draw(`reasoning-${t}-${tReasonOrd++}`, { ...viewBase, item: { role: 'assistant', content: '' }, reasoning: block.text });
       } else if (block.kind === 'text') {
-        draw(key, { ...viewBase, item: { role: 'assistant', content: block.text } });
+        draw(`text-${t}-${tTextOrd++}`, { ...viewBase, item: { role: 'assistant', content: block.text } });
       } else {
         const result = block.result;
+        const key = `call-${block.call.id}`;
         draw(key, {
           ...viewBase,
           item: { role: 'assistant', content: '', tool_calls: [block.call] },
           call: block.call,
           output: block.output,
           resultOf: callId => callId === block.call.id && result
-            ? { role: 'tool', content: result.content, is_error: result.is_error, tool_call_id: callId }
+            ? { role: 'tool', content: result.content, is_error: result.is_error, tool_call_id: callId, context_reason: result.context_reason }
             : undefined,
           callOf: callId => callId === block.call.id ? block.call : undefined,
         });
-        drawReason(key, result?.context_reason);
+        if (result?.context_reason) pendingReasons.push({ key, reason: result.context_reason });
       }
-    }
-  };
-
-  const drawStreamed = (t: number, list: LiveBlock[]) => {
-    drawTokens(t, list.map((block, index) => ({ kind: 'block', block, key: `live-${index}` })));
+    });
+    flushReasons();
   };
 
   const drawTurnFooter = (t: number, userText: string, live: boolean) => {
@@ -596,66 +749,73 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
     </PluginBoundary>);
   };
 
-  const drawnStreamed = new Set<number>();
+  const drawnLiveTurns = new Set<number>();
   let lastUserText = '';
   items.forEach((item, index) => {
     if (isUserMessage(item)) {
       closeWork();
-      if (turn >= 0) drawTurnFooter(turn, lastUserText, false);
+      if (turn >= 0) drawTurnFooter(turn, lastUserText, isLive(turn));
       turn += 1;
       headed = false;
+      textOrd = 0;
+      reasonOrd = 0;
       lastUserText = item.content;
     } else if (!headed && turn >= 0) {
       headed = true;
       rows.push(<TurnHeader key={`turn-${turn}`} agentLabel={profile?.label} host={host} live={isLive(turn)} durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}/>);
     }
+    if (isUserMessage(item)) {
+      drawItem(item, index, {
+        sessionId,
+        live: false,
+        output: '',
+        resultOf: callId => results.get(callId),
+        callOf: callId => calls.get(callId),
+        turnMs: durations[turn] ?? null,
+      });
+      return;
+    }
     // A live turn draws its ordered tokens once (saved items and notes in place, live tail merged in).
-    if (!isUserMessage(item) && (isLive(turn) || Boolean(settledTurns[turn]?.length))) {
-      if (!drawnStreamed.has(turn)) {
-        drawnStreamed.add(turn);
+    if (isLive(turn)) {
+      if (!drawnLiveTurns.has(turn)) {
+        drawnLiveTurns.add(turn);
         closeWork();
-        if (isLive(turn)) drawTokens(turn, liveTurnTokens);
-        else drawStreamed(turn, settledTurns[turn]);
+        drawTokens(turn, liveTurnTokens);
         closeWork();
       }
       return;
     }
-    drawItem(String(index), item, {
+    drawItem(item, index, {
       sessionId,
       live: false,
       output: '',
       resultOf: callId => results.get(callId),
       callOf: callId => calls.get(callId),
-      turnMs: isLive(turn) ? liveMs : durations[turn] ?? null,
+      turnMs: durations[turn] ?? null,
     });
-    if (item.role === 'tool') drawReason(String(index), item.context_reason);
+    if (item.role === 'tool') drawReason(item.tool_call_id ? `call-${item.tool_call_id}` : `item-${index}`, item.context_reason);
   });
-  if (running && liveTurnIndex >= 0 && !drawnStreamed.has(liveTurnIndex) && liveTurnTokens.length) {
+  if (liveTurn !== null && !drawnLiveTurns.has(liveTurn)) {
     closeWork();
-    if (turn < liveTurnIndex) turn = liveTurnIndex;
+    if (turn < liveTurn) {
+      if (turn >= 0) drawTurnFooter(turn, lastUserText, false);
+      turn = liveTurn;
+      headed = false;
+      textOrd = 0;
+      reasonOrd = 0;
+      lastUserText = lastSentRef.current?.sessionId === sessionId ? lastSentRef.current.text : '';
+    }
     if (!headed) {
       headed = true;
-      rows.push(<TurnHeader key={`turn-${liveTurnIndex}`} agentLabel={profile?.label} host={host} live durationMs={liveMs}/>);
+      rows.push(<TurnHeader key={`turn-${liveTurn}`} agentLabel={profile?.label} host={host} live durationMs={liveMs}/>);
     }
-    drawTokens(liveTurnIndex, liveTurnTokens);
-    closeWork();
-  }
-  for (const [key, list] of Object.entries(settledTurns)) {
-    const t = Number(key);
-    if (drawnStreamed.has(t) || !list.length || t < turn || (running && t >= liveTurnIndex)) continue;
-    closeWork();
-    turn = t;
-    if (!headed) {
-      headed = true;
-      rows.push(<TurnHeader key={`turn-${t}`} agentLabel={profile?.label} host={host} live={isLive(t)} durationMs={isLive(t) ? liveMs : durations[t] ?? null}/>);
-    }
-    drawStreamed(t, list);
+    drawTokens(liveTurn, liveTurnTokens);
     closeWork();
   }
   closeWork();
   if (turn >= 0) drawTurnFooter(turn, lastUserText, isLive(turn));
 
-  const empty = rows.length === 0 && !running;
+  const empty = rows.length === 0 && !running && liveTurn === null;
   return <section className={`chat-view${empty ? ' is-empty' : ''}`} data-profile={profileId}>
     <div
       className="chat-messages"
@@ -1100,43 +1260,43 @@ function ContextUsage({ usage, sessionId, running, onError }: {
   </span>;
 }
 
-type TurnToken = { kind: 'block'; block: LiveBlock; key: string } | { kind: 'item'; item: ContextItem; key: string };
+type TurnToken = { kind: 'block'; block: LiveBlock } | { kind: 'item'; item: ContextItem; key: string };
 
-function savedTurnParts(turnItems: ContextItem[]): { blocks: LiveBlock[]; tokens: TurnToken[]; tokenBlockIndex: (number | null)[] } {
+function savedTurnParts(turnItems: Array<{ item: ContextItem; gi: number }>): { blocks: LiveBlock[]; tokens: TurnToken[]; tokenBlockIndex: (number | null)[] } {
   const results = new Map<string, ContextItem>();
   const callIds = new Set<string>();
-  for (const item of turnItems) {
+  for (const { item } of turnItems) {
     if (item.role === 'tool' && item.tool_call_id) results.set(item.tool_call_id, item);
     for (const call of item.tool_calls ?? []) callIds.add(call.id);
   }
   const blocks: LiveBlock[] = [];
   const tokens: TurnToken[] = [];
   const tokenBlockIndex: (number | null)[] = [];
-  const pushBlock = (block: LiveBlock, key: string) => {
+  const pushBlock = (block: LiveBlock) => {
     tokenBlockIndex.push(blocks.length);
     blocks.push(block);
-    tokens.push({ kind: 'block', block, key });
+    tokens.push({ kind: 'block', block });
   };
-  turnItems.forEach((item, index) => {
+  turnItems.forEach(({ item, gi }) => {
     if (item.role === 'assistant') {
       const reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
-      if (reasoning) pushBlock({ kind: 'reasoning', text: reasoning }, `b-${index}-r`);
-      if (item.content) pushBlock({ kind: 'text', text: item.content }, `b-${index}-t`);
-      (item.tool_calls ?? []).forEach((call, ci) => {
+      if (reasoning) pushBlock({ kind: 'reasoning', text: reasoning });
+      if (item.content) pushBlock({ kind: 'text', text: item.content });
+      (item.tool_calls ?? []).forEach(call => {
         const found = results.get(call.id);
         pushBlock({
           kind: 'tool',
           call,
           output: '',
           result: found ? { content: found.content, is_error: Boolean(found.is_error), context_reason: typeof found.context_reason === 'string' ? found.context_reason : undefined } : null,
-        }, `b-${index}-c-${ci}`);
+        });
       });
       return;
     }
     if (item.role === 'tool' && item.tool_call_id && callIds.has(item.tool_call_id)) return;
     // Context notes and injections keep their original slot between the rounds' blocks.
     tokenBlockIndex.push(null);
-    tokens.push({ kind: 'item', item, key: `i-${index}` });
+    tokens.push({ kind: 'item', item, key: `item-${gi}` });
   });
   return { blocks, tokens, tokenBlockIndex };
 }
@@ -1152,7 +1312,11 @@ function blocksAlign(saved: LiveBlock, live: LiveBlock): boolean {
 
 function combineAligned(saved: LiveBlock, live: LiveBlock): LiveBlock {
   if (saved.kind === 'tool' && live.kind === 'tool') {
-    return { kind: 'tool', call: live.call, output: live.output || saved.output, result: live.result ?? saved.result };
+    const reason = live.result?.context_reason ?? saved.result?.context_reason;
+    const result = live.result
+      ? (reason !== undefined && reason !== live.result.context_reason ? { ...live.result, context_reason: reason } : live.result)
+      : saved.result;
+    return { kind: 'tool', call: live.call, output: live.output || saved.output, result };
   }
   if ((saved.kind === 'text' || saved.kind === 'reasoning') && (live.kind === 'text' || live.kind === 'reasoning')) {
     const text = live.text.length >= saved.text.length ? live.text : saved.text;
@@ -1194,15 +1358,14 @@ function alignBlockPairs(saved: LiveBlock[], live: LiveBlock[]): Array<[number, 
  * notes in place between rounds) stay in order; live-only blocks are inserted via LCS alignment so
  * neither source hides or duplicates the other, and notes never bunch at the end.
  */
-function buildTurnTokens(turnItems: ContextItem[], live: LiveBlock[]): TurnToken[] {
+function buildTurnTokens(turnItems: Array<{ item: ContextItem; gi: number }>, live: LiveBlock[]): TurnToken[] {
   const { blocks: saved, tokens, tokenBlockIndex } = savedTurnParts(turnItems);
   const pairs = new Map<number, number>();
   for (const [si, li] of alignBlockPairs(saved, live)) pairs.set(si, li);
   const out: TurnToken[] = [];
   let cursor = 0;
-  let liveOrdinal = 0;
   const pushLiveBlock = (block: LiveBlock) => {
-    out.push({ kind: 'block', block, key: `live-${liveOrdinal++}` });
+    out.push({ kind: 'block', block });
   };
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const bi = tokenBlockIndex[ti];
@@ -1227,81 +1390,96 @@ function buildTurnTokens(turnItems: ContextItem[], live: LiveBlock[]): TurnToken
   return out;
 }
 
-/** Context items after one user message, before the next one. */
-function itemsOfTurn(items: ContextItem[], turnIndex: number): ContextItem[] {
+/** Context items (with their global item index) after one user message, before the next one. */
+function turnItemEntries(items: ContextItem[], turnIndex: number): Array<{ item: ContextItem; gi: number }> {
   let turn = -1;
   let start = -1;
+  let end = items.length;
   for (let index = 0; index < items.length; index += 1) {
     if (!isUserMessage(items[index])) continue;
     turn += 1;
     if (turn === turnIndex) start = index + 1;
-    else if (turn === turnIndex + 1 && start >= 0) return items.slice(start, index);
+    else if (turn === turnIndex + 1 && start >= 0) { end = index; break; }
   }
-  return start < 0 ? [] : items.slice(start);
+  if (start < 0) return [];
+  const entries: Array<{ item: ContextItem; gi: number }> = [];
+  for (let gi = start; gi < end; gi += 1) entries.push({ item: items[gi], gi });
+  return entries;
 }
 
-/**
- * Whether the streamed blocks hold exactly what the context file saved for the turn. Items the
- * stream never draws (injections, notes, context edits) mean the context version should be shown.
- */
-function blocksMatchTurnItems(blocks: LiveBlock[], turnItems: ContextItem[]): boolean {
-  const results = new Map<string, ContextItem>();
-  const callIds = new Set<string>();
-  for (const item of turnItems) {
-    if (item.role === 'tool' && item.tool_call_id) results.set(item.tool_call_id, item);
-    for (const call of item.tool_calls ?? []) callIds.add(call.id);
+const MemoItemRenderer = memo(function MemoItemRenderer({ renderer, view, host }: {
+  renderer?: ItemRenderer;
+  view: ItemView;
+  host: PluginHostApi;
+}) {
+  return renderer ? <>{renderer.render(view, host)}</> : <div className="message-note">{view.item.role}</div>;
+}, (prev, next) => (
+  prev.renderer === next.renderer
+  && prev.host === next.host
+  && sameItemView(prev.view, next.view)
+));
+
+function sameItemView(a: ItemView, b: ItemView): boolean {
+  if (a.sessionId !== b.sessionId || a.live !== b.live || a.output !== b.output
+    || a.reasoning !== b.reasoning || a.turnMs !== b.turnMs) return false;
+  if (a.item !== b.item && !sameContextItem(a.item, b.item)) return false;
+  if (a.call !== b.call && !(a.call && b.call && a.call.id === b.call.id && a.call.name === b.call.name
+    && JSON.stringify(a.call.arguments) === JSON.stringify(b.call.arguments))) return false;
+  if (a.call || b.call) {
+    const ra = a.call ? a.resultOf(a.call.id) : undefined;
+    const rb = b.call ? b.resultOf(b.call.id) : undefined;
+    if (ra !== rb && !(ra && rb && sameContextItem(ra, rb))) return false;
   }
-  const expected: LiveBlock[] = [];
-  for (const item of turnItems) {
-    if (isUserMessage(item)) continue;
-    if (item.role === 'assistant') {
-      const reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
-      if (reasoning) expected.push({ kind: 'reasoning', text: reasoning });
-      if (item.content) expected.push({ kind: 'text', text: item.content });
-      for (const call of item.tool_calls ?? []) {
-        const found = results.get(call.id);
-        expected.push({
-          kind: 'tool',
-          call,
-          output: '',
-          result: found ? { content: found.content, is_error: Boolean(found.is_error), context_reason: typeof found.context_reason === 'string' ? found.context_reason : undefined } : null,
-        });
-      }
-    } else if (item.role !== 'tool' || !item.tool_call_id || !callIds.has(item.tool_call_id)) {
+  return true;
+}
+
+function sameContextItem(a: ContextItem, b: ContextItem): boolean {
+  if (a === b) return true;
+  if (a.role !== b.role || a.content !== b.content) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  for (const key of keysA) {
+    if (!(key in rb)) return false;
+    const va = ra[key], vb = rb[key];
+    if (va === vb) continue;
+    if (typeof va === 'object' || typeof vb === 'object') {
+      if (va === null || vb === null || JSON.stringify(va) !== JSON.stringify(vb)) return false;
+    } else {
       return false;
     }
   }
-  if (expected.length !== blocks.length) return false;
-  return blocks.every((block, index) => {
-    const other = expected[index];
-    if (block.kind === 'text') return other.kind === 'text' && block.text === other.text;
-    if (block.kind === 'reasoning') return other.kind === 'reasoning' && block.text === other.text;
-    if (other.kind !== 'tool') return false;
-    const a = block.result, b = other.result;
-    const sameResult = a === b || Boolean(a && b
-      && a.content === b.content && Boolean(a.is_error) === Boolean(b.is_error)
-      && (a.context_reason ?? undefined) === (b.context_reason ?? undefined));
-    return block.call.id === other.call.id
-      && block.call.name === other.call.name
-      && JSON.stringify(block.call.arguments) === JSON.stringify(other.call.arguments)
-      && sameResult;
-  });
+  return true;
 }
 
-/** Drops settled turns whose streamed blocks no longer match the context file; keeps `current` if none did. */
-function reconcileStreamedTurns(current: Record<number, LiveBlock[]>, items: ContextItem[], runningTurn: number): Record<number, LiveBlock[]> {
-  const keys = Object.keys(current);
-  if (!keys.length) return current;
-  let next: Record<number, LiveBlock[]> | null = null;
-  for (const key of keys) {
-    const turn = Number(key);
-    if (turn === runningTurn) continue;
-    const list = current[turn];
-    if (list.length && blocksMatchTurnItems(list, itemsOfTurn(items, turn))) continue;
-    next ??= { ...current };
-    delete next[turn];
-  }
-  return next ?? current;
+/** Reuse previous item objects when unchanged; return `prev` itself when nothing changed at all. */
+function preserveItemRefs(prev: ContextItem[], next: ContextItem[]): ContextItem[] {
+  if (!prev.length) return next;
+  const merged = next.map((item, index) => prev[index] && sameContextItem(prev[index], item) ? prev[index] : item);
+  if (merged.length === prev.length && merged.every((item, index) => item === prev[index])) return prev;
+  return merged;
+}
+
+function sameJournal(prev: JournalEntry[], next: JournalEntry[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  if (!prev.length) return true;
+  return JSON.stringify(prev[prev.length - 1]) === JSON.stringify(next[next.length - 1]);
+}
+
+function sameBreakdown(a?: ContextBreakdown, b?: ContextBreakdown): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return BREAKDOWN_PARTS.every(part => a[part.key] === b[part.key]);
+}
+
+function sameUsage(prev: ContextUsage | null, next: ContextUsage | null): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return prev.used === next.used && prev.window === next.window && prev.ratio === next.ratio
+    && prev.estimated === next.estimated && sameBreakdown(prev.breakdown, next.breakdown);
 }
 
 function isUserMessage(item: ContextItem): boolean {
