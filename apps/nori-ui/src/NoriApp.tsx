@@ -297,6 +297,9 @@ export function NoriApp() {
   }, [client, loadPlugins]);
 
   const [viewingCommand, setViewingCommand] = useState<string | null>(null);
+  useEffect(() => {
+    if (viewingCommand) setControlOpen(false);
+  }, [viewingCommand]);
 
   const navigate = useCallback((id: string) => {
     setViewingCommand(null);
@@ -396,6 +399,7 @@ export function NoriApp() {
 
   const openCommandCallback = useCallback((taskId: string | null) => {
     if (taskId) {
+      setControlOpen(false);
       navigate(HOME_ROUTE);
       setViewingCommand(taskId);
     } else {
@@ -497,7 +501,7 @@ export function NoriApp() {
           {renderSlot('navigation')}
           {renderSlot('topbar')}
           <button title="新建活动" aria-label="新建活动" onClick={() => openSession(null)}><SquarePen size={17}/></button>
-          {home && current && !current.profile && <button title="会话控制" aria-label="会话控制" aria-pressed={controlOpen} onClick={() => setControlOpen(true)}><SlidersHorizontal size={17}/><span>会话控制</span></button>}
+          {home && !viewingCommand && current && !current.profile && <button title="会话控制" aria-label="会话控制" aria-pressed={controlOpen} onClick={() => setControlOpen(true)}><SlidersHorizontal size={17}/><span>会话控制</span></button>}
           {home && <button title="上下文文件" aria-label="上下文文件" aria-pressed={panel === 'context'} onClick={() => togglePanel('context')}><FileJson size={17}/><span>上下文</span></button>}
           <button title={activityDot === 'failed' ? '活动（有失败的活动）' : activityDot === 'running' ? '活动（有正在运行的活动）' : '活动'} aria-label="活动" aria-pressed={panel === 'activity'} onClick={() => togglePanel('activity')}><Activity size={17}/><span>活动</span>{activityDot && <i className="activity-badge-dot" data-kind={activityDot} aria-hidden="true"/>}</button>
           {nav('settings')}
@@ -532,7 +536,7 @@ export function NoriApp() {
         ? <SettingsTabContext.Provider value={{ tab: settingsTab, select: setSettingsTab }}>{renderRoute('settings')}</SettingsTabContext.Provider>
         : renderRoute(modal)}
     </FloatingWindow>}
-    {controlOpen && home && current && !current.profile && <SessionControlDialog session={current} onClose={() => setControlOpen(false)}/>}
+    {controlOpen && home && !viewingCommand && current && !current.profile && <SessionControlDialog session={current} onClose={() => setControlOpen(false)}/>}
   </main>;
 
   return <CoreContext.Provider value={core}>

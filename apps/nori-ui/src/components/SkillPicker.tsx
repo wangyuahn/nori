@@ -5,16 +5,20 @@ import type { BridgeClient } from '../api';
 import type { SkillInfo } from '../plugin-api';
 import { ErrorBanner } from './ErrorBanner';
 
-const detailCache = new Map<string, SkillInfo & { prompt: string }>();
+const SKILL_DETAIL_TTL_MS = 30_000;
+const detailCache = new Map<string, { detail: SkillInfo & { prompt: string }; expiresAt: number }>();
 const detailInflight = new Map<string, Promise<SkillInfo & { prompt: string }>>();
 
 function loadSkillDetail(client: BridgeClient, id: string): Promise<SkillInfo & { prompt: string }> {
   const cached = detailCache.get(id);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    if (Date.now() < cached.expiresAt) return Promise.resolve(cached.detail);
+    detailCache.delete(id);
+  }
   const pending = detailInflight.get(id);
   if (pending) return pending;
   const request = client.getSkill(id).then(detail => {
-    detailCache.set(id, detail);
+    detailCache.set(id, { detail, expiresAt: Date.now() + SKILL_DETAIL_TTL_MS });
     detailInflight.delete(id);
     return detail;
   }, reason => {
@@ -58,7 +62,9 @@ export interface SkillPickerProps {
 
 export function SkillPicker({ selected, onChange, disabled = false, running = false }: SkillPickerProps) {
   const { client } = useCore();
-  const { skills, loading, error: loadError, reload } = useSkillCatalog();
+  const { skills, loading, error: catalogError, reload } = useSkillCatalog();
+  const [loadError, setLoadError] = useState(catalogError);
+  useEffect(() => { setLoadError(catalogError); }, [catalogError]);
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [details, setDetails] = useState<Record<string, SkillInfo & { prompt: string }>>({});
@@ -100,7 +106,7 @@ export function SkillPicker({ selected, onChange, disabled = false, running = fa
       return;
     }
     setExpanded(prev => new Set(prev).add(id));
-    if (details[id] || detailLoading[id]) return;
+    if (detailLoading[id]) return;
     setDetailLoading(prev => ({ ...prev, [id]: true }));
     setDetailErrors(prev => ({ ...prev, [id]: '' }));
     try {
@@ -123,11 +129,11 @@ export function SkillPicker({ selected, onChange, disabled = false, running = fa
       <Search size={14}/>
       <input type="search" aria-label="搜索 Skill" placeholder="搜索 Skill 名称、描述或 ID" value={query} onChange={event => setQuery(event.target.value)}/>
     </label>
-    {(loadError || actionError) && <ErrorBanner error={loadError || actionError} onClose={() => setActionError('')}/>}
-    {loadError && <button type="button" className="btn small" onClick={() => void reload()}><RefreshCw size={13}/>重试</button>}
+    {(loadError || actionError) && <ErrorBanner error={loadError || actionError} onClose={() => { setLoadError(''); setActionError(''); }}/>}
+    {!loading && skills === null && <button type="button" className="btn small" onClick={() => void reload()}><RefreshCw size={13}/>重试</button>}
     <div className="skill-list" role="group" aria-label="按需 Skills">
       {loading && <p className="empty">加载 Skills…</p>}
-      {!loading && !loadError && options.length === 0 && <p className="empty">暂无匹配的按需 Skill</p>}
+      {!loading && !loadError && skills !== null && options.length === 0 && <p className="empty">暂无匹配的按需 Skill</p>}
       {options.map(skill => {
         const isOpen = expanded.has(skill.id);
         const detail = details[skill.id];
