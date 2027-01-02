@@ -37,19 +37,64 @@ module = "ui/index.js"
 {"type":"call","id":"3","method":"plugin_api","op":"custom_op","params":{"key":"value"}}
 ```
 
-`plugin_api` 是给插件自己的 UI 模块用的自定义通道：外部请求 `POST /api/plugins/{id}/call`，请求体 `{"method":"op名","params":{...}}`，核心转成上面的 `plugin_api` 调用发给正在运行的进程插件，并把插件回答的 `result.data` 原样作为 HTTP JSON 返回。插件在 `respond` 里分支处理（`if msg['method'] == 'plugin_api': return {'type':'result', 'data': handle(msg['op'], msg.get('params') or {})}`），返回非 2xx 或抛异常时桥接层返回 400 和 `{"error": "…"}`。示例见 `plugins/manager/rules_engine.py` 的 `rpc` 与 `plugins/changes/main.py` 的 `respond`。
+`plugin_api` 是给插件自己的 UI 模块用的自定义通道：外部请求 `POST /api/plugins/{id}/call`，请求体 `{"method":"op名","params":{...}}`，核心转成上面的 `plugin_api` 调用发给正在运行的进程插件，并把插件回答的 `result.data` 原样作为 HTTP JSON 返回。插件在 `respond` 里分支处理（`if msg['method'] == 'plugin_api': return {'type':'result', 'data': handle(msg['op'], msg.get('params') or {})}`）。`plugin_api` 的进程应答等待超时为 60 秒：超时、插件返回 `{"type":"error","id":"…","message":"…"}` 或处理抛异常时，桥接层返回 HTTP 400 和 `{"error":"…","kind":"bad_request"}`；插件未启用或未运行时返回 HTTP 404 和 `{"error":"…","kind":"not_found"}`。示例见 `plugins/manager/rules_engine.py` 的 `rpc` 与 `plugins/changes/main.py` 的 `respond`。
 
 插件回答：
 
 ```json
-{"type":"describe","tools":[{"name":"count_words","description":"…","parameters":{}}],"hooks":["before_tool"],"prompts":[{"name":"rules","text":"…","priority":10}]}
+{"type":"describe","tools":[{"name":"count_words","description":"…","parameters":{}}],"hooks":["before_tool"],"prompts":[{"name":"rules","text":"…","priority":10}],"skills":[{"id":"proofreading","name":"文案校对","description":"检查文案与用词","prompt":"你是文案校对助手……","tools":["count_words"],"priority":10,"default_enabled":false}]}
 {"type":"output","id":"1","chunk":"边产生边发，可多次"}
 {"type":"result","id":"1","content":"…","is_error":false,"insert":[{"role":"user","content":"…"}]}
 {"type":"result","id":"2","data":{"decision":"block","reason":"…"}}
 {"type":"error","id":"1","message":"…"}
 ```
 
-`describe` 里的 `hooks` 是插件要处理的事件名（见 [事件系统](core-api.md#事件系统)）；`prompts` 是往系统提示词里加的片段。没有声明 `profile` 的插件，钩子对所有身份的会话触发；声明了 `profile` 的插件，钩子默认只发给本身份的会话，若在 `describe` 里额外声明 `"hooks_global": true`，则对所有身份的会话触发（由插件自己按会话 profile 区分逻辑——Manager 内置提示词规则引擎就用它让 `rules.py` 和提示词同时作用于 Task 和 Manager）。
+`describe` 里的 `hooks` 是插件要处理的事件名（见 [事件系统](core-api.md#事件系统)）；`prompts` 是往系统提示词里加的常驻片段，`skills` 是按会话挂载的按需能力。没有声明 `profile` 的插件，钩子对所有身份的会话触发；声明了 `profile` 的插件，钩子默认只发给本身份的会话，若在 `describe` 里额外声明 `"hooks_global": true`，则对所有身份的会话触发（由插件自己按会话 profile 区分逻辑——Manager 内置提示词规则引擎就用它让 `rules.py` 和提示词同时作用于 Task 和 Manager）。
+
+### 按需 Skill 协议
+
+`prompts` 与 `skills` 的根本区别在于注入范围与上下文开销：
+
+- **`prompts`（全局常驻注入）**：声明后所有会话都会把片段拼进 system prompt，不按 profile 隔离；只有插件停用或卸载才移除。
+- **`skills`（按会话挂载的按需能力）**：通过会话的 `skills` 列表或 `default_enabled` 按需生效。`default_enabled=false` 的 Skill 未挂载时对 system prompt 和工具列表都是零开销。
+
+`describe.skills` 是数组，每项字段如下：
+
+| 字段 | 类型与默认值 | 含义 |
+| --- | --- | --- |
+| `id` | string，必填 | Skill 标识。局部 id 不含 `:` 时核心规范化为 `<plugin_id>:<local_id>`；已含 `:` 则原样保留 |
+| `name` | 可选 string，默认 `id` 末段 | 显示名称（注入标题里的 `{name}`） |
+| `description` | 可选 string，默认空字符串 | 一句话简介，供列表与检索展示 |
+| `prompt` | string（或别名 `text`），正文 | 注入的 Skill 正文；核心同时接受别名 `text`。可为空字符串，表示纯工具 Skill |
+| `tools` | 可选 string[]，默认 `[]` | 引用的工具名，必须是同插件 `describe.tools` 中声明的工具；引用未知工具名会被过滤并记警告 |
+| `priority` | 可选 int，默认 `0` | 挂载 Skill 块的排序键（与 `id` 组成 `(priority, id)`） |
+| `default_enabled` | 可选 bool，默认 `false` | 为 `true` 时作为常驻 Skill 自动进入所有会话的有效挂载集合；默认 `false` 按需挂载 |
+
+**有效挂载与工具隔离**：
+
+- 有效挂载集合 =（`default_enabled == true` 的 Skill）∪ `session.skills`（按 Skill id 去重，按 `(priority, id)` 排序）。`session.skills` 里写的是规范化后的全局 Skill id（如 `my-plugin:proofreading`）。
+- `default_enabled=false` 的 Skill 未挂载时，既不注入 system prompt，其 `tools` 绑定的工具也不出现在会话工具列表中，且在工具执行侧会被拒绝调用。
+- 即使 Skill 已挂载，其绑定工具仍受原有 profile 工具规则（如 profile 的 `allowed` 限制：Manager 专属工具不会因此开放给普通 Task）和全局 `disabled_tools` 限制。
+- 绑定的工具实体仍在 `describe.tools` 中声明，调用时走原有的 `method: "tool"` RPC 执行（插件的工具 `execute` / `call_tool` 处理无需任何新协议）。
+- 插件禁用、卸载或热重载时，其声明的 Skill 与相应绑定会自动注销。
+
+**system prompt 拼装顺序**（Skill 块插在固定尾注之后、`before_model` hooks 之前）：
+
+1. core 头部：普通会话为 `DefaultPrompt`；profile 会话为 `profile.system` + `Workspace` + `Context file` + `Global choice`。
+2. `\nTools: ...`（有效工具列表，按工具名字典序）。
+3. 全局常驻 sections（`describe.prompts` 等）：每段 `\n\n## {name}\n\n{text}`。
+4. 现有 sender/模态与附件、`context_reason` 固定尾注。
+5. 挂载 Skill 块：有效挂载集合按 `(priority, id)` 排序去重后，非空 `prompt` 以 `\n\n## Skill: {name}\n\n{text}` 依次拼接（空 `prompt` 的纯工具 Skill 不产出正文块）。
+6. 随后进入 `BeforeModel`（`before_model`）hooks：Manager 自主契约块（按当前档位）与用户 `rules` 规则仍在 hook 阶段稳定追加（Manager 契约块在 rules 用户规则之前）。
+
+**前缀缓存与用量估算**：有效挂载集合相同时，system 中 Skill 块（以及整个拼装结果，输入条件不变时）字节完全一致，供应商前缀缓存稳定命中；挂载集合变化只在下一次模型调用时改变一次尾部。`context/usage` 的 token 估算（含 `system` / `tools` 分类估算）自动包含已挂载 Skill 的 prompt 正文和其绑定工具的定义。
+
+**本地/用户 Skill 目录**：在 `<root>/skills/<id>/`（`<root>` 为 `NORI_HOME`，桌面默认 `~/.nori`，即默认 `~/.nori/skills/<id>/`）下放置：
+
+- `SKILL.md`：Skill 的 `prompt` 正文（Markdown）。
+- 可选 `skill.json`：`{ "name", "description", "tools", "priority", "default_enabled" }`，字段含义与上表相同；若 `skill.json` 里直接给出 `prompt` 字段，也可作为正文来源。
+
+本地 Skill 的 id 就是目录名，`origin` 为 `"local"`、`plugin_id` 为 `null`；`default_enabled` 默认 `false`（按需挂载）。本地 Skill 的 `tools` 引用已存在的工具名，同样受挂载状态、profile 规则与 `disabled_tools` 约束。
 
 事件调用的 `payload` 是 `{"event": {...}, "session": {...}}`，`event` 就是核心的事件，带 `type` 字段。处理器返回的 `data`：
 

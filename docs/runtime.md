@@ -60,18 +60,73 @@
 
 ## 活动接口
 
-- `POST /api/sessions` 传 `{title?,workspace?,profile?}`。普通活动每次新建；提供已启用的 `profile` 时返回该身份已有聊天或创建一个。UI 可用 `host.agent.createSession({profile, title})`。工作目录必须已存在。
-- `GET /api/sessions` 返回全部元数据，`profile` 缺省为普通活动。`PATCH /api/sessions/{id}` 传 `{summary,previous_summary?}` 或 `{title}`，一次一个；简介最长 2000 字。运行中或传入的 `previous_summary` 与当前简介不符时返回 409。UI 插件可调用 `host.agent.updateSummary(id, summary, previous?)`。
+### Session 元数据字段
+
+会话元数据保存在会话目录的 `meta.json`（写入权限 `0600`）中。`Session` JSON（及 TS 类型 `Session`）包含以下字段：
+
+- 原有字段：`id`、`title`、`summary`、`profile`（缺省为普通活动，TS `profile?: string`）、`model_override`、`workspace`、`status`、`last_error`、`created_at_ms`、`updated_at_ms`。
+- `group?: string`：分组名；缺省无分组（None 时 JSON 省略该键）。
+- `archived?: boolean`：归档标记，默认 `false`，序列化时总是输出（TS 为可选 `archived?: boolean`）。
+- `skills?: string[]`：会话挂载的全局 Skill ID 列表，默认 `[]`，空数组时 JSON 省略该键；存储时去重排序。
+
+`group`、`archived`、`skills` 在 Rust 侧全部带 `serde(default)`，旧 `meta.json` 无需迁移即可读取。`GET /api/sessions` 返回全部会话元数据（含已归档会话，`profile` 缺省为普通活动），`GET /api/sessions/{id}` 返回单个会话；两者都不按 `archived` 过滤，由调用方自行按 `archived` 过滤。
+
+### 创建、更新与 Skill 查询
+
+- `POST /api/sessions` 请求体支持 `{title?, workspace?, profile?, model_override?, group?, skills?}`（`model_override` 见上文「模型选择与覆盖」）。`group` 与 `skills` 在首次落盘和 `SessionCreated`（`session_created`）hook 触发前就已经写入 `meta.json`。普通活动每次新建；提供已启用的 `profile` 时，若该身份已有聊天则复用并直接返回已有会话（忽略本次传入的 `group`、`skills`、`title`、`workspace` 等字段，与原有 title/workspace 复用语义一致），否则创建一个。UI 可用 `host.agent.createSession({profile, title})`。工作目录必须已存在。
+- `PATCH /api/sessions/{id}` 请求体支持 `{title?, summary?, previous_summary?, workspace?, group?, archived?, skills?}`，校验并保存后返回最新的 `Session` JSON：
+  - `title` 与 `summary` 不能同时传（同时传返回 400）；简介最长 2000 字。`title` 或 `summary` 在活动运行中修改返回 409；`previous_summary` 传入时须与当前简介一致（乐观锁），不符返回 409。原有 `host.agent.updateSummary(id, summary, previous?)` 规则不变。
+  - `group`：传非空字符串设置分组（trim 后设置，禁止换行且长度 ≤64 字符，含换行或超过 64 字符返回 400）；传空串 `""` 清除分组（置为 None，即取消分组）；不传或传 `null` 表示不修改。
+  - `archived`：传 `boolean` 修改归档状态（`true` 归档、`false` 恢复）；不传或 `null` 表示不修改。
+  - `skills`：传数组全量替换最终挂载列表（`[]` 清空；传 `skills` 时不叠加旧列表）；未知 Skill id 返回 400，错误体为 `{"error":"…","kind":"bad_request"}`；不传或 `null` 表示不修改。存储时去重排序。
+  - 所有提交字段先做全量校验，通过后一次原子保存，不会出现部分字段已写入、部分字段报错的情况。
+  - 运行中修改权限：`group` 与 `archived` 运行中允许修改，且不调用 `touch()`（不更新 `updated_at_ms`，因此不重排按更新时间排序的活动列表）；`skills` 运行中也允许修改，在下一次模型调用生效（Agent 内部每轮同步 `live_session.skills`，并在回合结束保存前从磁盘 latest 合并 `group`/`archived`/`skills`，防止回合内落盘覆盖并发修改）。
 - `POST /api/sessions/{id}/messages` 传 `{text,wait?,parent?}`。默认异步返回 `{ok:true}`。`wait:true` 等待整轮，返回 `{outcome:"completed",reply:"本轮最终答复"}`、`{outcome:"failed",error}` 或 `{outcome:"cancelled",reply:""}`。工具调用前的中间文字不进入最终回复。`parent` 指运行中的父活动 UUID，取消父活动会向下传递；父活动已结束或目标忙时返回 409。事件流仍可同时订阅。
 - 消息还可以带 `sender:"manager"`；缺省是 `user`。核心把来源保存到上下文条目的 `sender` 字段，普通 Task 的系统提示会要求它区分管理员派发和用户直接要求；OpenAI 兼容请求使用 `name:"manager"`，UI 将管理员派发显示为蓝色气泡。正文不加前缀，旧上下文没有该字段时按用户消息处理。
+- `GET /api/skills`：返回 HTTP 200 JSON 数组，按 `id` 字典序排序（确定性顺序）。每项为 `{ id, name, description, plugin_id, origin, tools, priority, default_enabled, prompt_chars }`，其中 `id`/`name`/`description` 为 string，`plugin_id` 为 `string | null`（本地 Skill 为 `null`），`origin` 为 `'plugin'` 或 `'local'`，`tools` 为 `string[]`，`priority` 为 number，`default_enabled` 为 boolean，`prompt_chars` 为 `prompt` 正文的字符数；**不含 `prompt` 全文**。
+- `GET /api/skills/{id}`：返回 HTTP 200，包含上述全部同名字段，外加 `prompt: string`（Skill 正文全文）。路径参数 `{id}` 支持带 `:` 的全局 id（如 `manager:rules-authoring`）；Skill 不存在时返回 404。以上 Bridge 接口仅监听 `127.0.0.1`，无调用方身份鉴权（与现有接口一致）；Manager 的权限边界由 Manager 插件工具参数校验与提示词约束。
+
+### Skill 挂载与 system prompt 拼装
+
+会话有效挂载的 Skill 集合 =（`default_enabled == true` 的常驻 Skill）∪ `session.skills`，去重后按 `(priority, id)` 排序。Skill 的声明与绑定工具隔离规则见 [插件 API 的按需 Skill 协议](plugin-api.md#按需-skill-协议)。
+
+每次准备模型调用时，system prompt 按以下顺序拼装：
+
+1. **core 头部**：普通会话使用 `DefaultPrompt`；profile 会话为 `profile.system` + `Workspace` + `Context file` + `Global choice`。
+2. **`\nTools: ...`**：有效工具列表（已按 Skill 挂载与权限过滤），按工具名字典序拼接。
+3. **全局常驻 sections**：`prompts` 等全局片段，每段 `\n\n## {name}\n\n{text}`。
+4. **固定尾注**：现有的 sender 来源说明、模态说明、附件说明与 `context_reason` 要求。
+5. **挂载 Skill 块**：按 `(priority, id)` 排序，非空 `prompt` 以 `\n\n## Skill: {name}\n\n{text}` 拼接。
+6. **BeforeModel hooks**：以上拼好后才进入 `before_model` 事件处理器；Manager 当前档位的自主契约块与用户 `rules` 用户规则仍在 hook 阶段稳定追加（Manager 契约块在 rules 用户规则之前）。
+
+挂载集合相同时，system 中 Skill 块字节完全一致，不破坏前缀缓存；运行中修改 `skills` 只在下一次模型调用时改变一次尾部。`GET /api/sessions/{id}/context/usage` 与 `context_usage` 事件的 token 估算自动包含已挂载 Skill 的 prompt 正文和绑定工具定义。
 
 ## Manager
 
-Manager 使用独立的管理员提示词（`profile.system`），开启 `inherit_tools`，并在 `before_model` 钩子里按当前 `Global choice` 追加对应的「当前自主契约」。追加的系统块对每个档位是固定文本（不包含每轮变化的计数），放在用户自定义提示词规则之前，因此同一档位内跨模型轮次字节不变、不破坏供应商前缀缓存，也允许用户的 `prompt_rules` / `rules.py` 覆盖或补充。
+Manager 在委派与验收之外承担两类治理职责：**Skill 配装**（按最小必要原则给活动分配 Skill，避免无关正文和工具进入上下文）与**分组/归档治理**（用分组整理项目/任务线，用归档收起已交付活动）。这两项职责不破坏原有的项目文件委派边界、三档自主契约机制和供应商前缀缓存稳定性。
+
+Manager 的常驻系统提示（`profile.system`）已精简，同时开启 `inherit_tools`；提示中只保留身份与角色边界、运行时硬事实和自主硬底线；动态「当前自主契约」在 `before_model` 钩子里按当前 `Global choice` 稳定追加，放在用户自定义提示词规则（`rules`）之前。追加的系统块对每个档位是固定文本（不包含每轮变化的计数），因此同一档位、同一挂载集合内跨模型轮次字节不变、不破坏供应商前缀缓存，也允许用户的 `prompt_rules` / `rules.py` 覆盖或补充。
+
+原常驻提示中的低频操作指南抽成了 3 个 Manager 内置按需 Skill（均 `default_enabled=false`，来自 Manager 插件的 `describe.skills`）：
+
+| Skill id | 内容 | 默认是否挂载 |
+| --- | --- | --- |
+| `manager:rules-authoring` | `rules.py` 规则编写 DSL | 否（按需挂载） |
+| `manager:team-topology` | 多角色协作与任务拓扑细则 | 否（按需挂载） |
+| `manager:context-consolidation` | 记忆巩固与 `consolidate` 细则 | 否（按需挂载） |
+
+Manager 可在自己回合内用 `configure_activity` 给自身会话挂载这些 Skill（此时 `configure_activity` 仅允许改 Manager 自身的 `skills`），从下一轮模型调用起生效。`rules.py` 与 `prompts.json` 机制、`rules_engine` 动态规则与 `inject` 完全保留不变。
 
 Manager 不亲自修改项目成果文件（任何项目内的代码、文案、配置改动都委派给普通 Task）；它自己可以直接做只读核对（读文件/diff/日志/状态）、运行测试与服务进程、检查实际产物，以及项目目录之外的小杂事。右键活动或点简介图标可查看、修改 `brief` 所用的同一份简介。
 
-`activities` 检索普通活动，`projects` 列出目录，`create_activity` 在已有绝对路径创建活动（返回同目录已有普通活动提示，提醒避免重复建活动），`dispatch` 派发任务或后续调控指令，`brief` 覆写简介（活动运行中或简介被他人改过会 409，错误信息会提示收齐后或重读合并后再写），`activity_result` 查询活动运行状态与最近一轮的最终回复（含 `partial_reply`、`last_message_sender`）。
+Manager 工具与活动治理参数：
+
+- `activities`：检索普通活动；**默认不再返回已归档活动**。新增可选 `group`（只返回该分组的活动）与 `include_archived`（boolean，传 `true` 时结果包含已归档活动）。
+- `projects`：列出目录。`create_activity`：在已有绝对路径创建活动（返回同目录已有普通活动提示，提醒避免重复建活动），新增可选 `group`（初始分组）与 `skills`（初始挂载 Skill 列表）。
+- `dispatch`：派发任务或后续调控指令（详见下文 `wait` / `supervision`）。`brief`：覆写简介（活动运行中或简介被他人改过会 409，错误信息会提示收齐后或重读合并后再写）。`activity_result`：查询活动运行状态与最近一轮的最终回复（含 `partial_reply`、`last_message_sender`）。
+- `list_skills`：查询当前可用 Skill。可选 `query`（按关键词过滤元信息）与 `include_prompt`（boolean）；默认返回元信息列表，请求正文时最多返回 8 个 Skill 的正文。
+- `configure_activity`：配置单个活动。`id` 必填；`group`（字符串，空串 `""` 取消分组）、`archived`（boolean）、`skills`（最终列表全量替换）或增量参数 `add_skills` / `remove_skills` 至少传一个。作用于普通活动；当 `id` 为 Manager 自身会话 id 时，仅允许修改自身的 `skills`（用于按需加载上述指南），不能借此给自己改分组或归档。
+- `group_activities`：批量分组/归档。用 `ids` 与/或 `source_group` 选择目标活动，`target_group`（字符串，空串 `""` 解散分组即清除分组）与/或 `archived`（boolean）指定批量修改。返回 `{ ok, updated, failed }`，单项失败不中断其余目标的处理。
 
 自主程度决定的是「何时把控制权交还给人类」，不再用低档 1 次 / 中档 4 次 / 高档 12 次的小配额硬切断：
 
@@ -94,6 +149,8 @@ Manager 不亲自修改项目成果文件（任何项目内的代码、文案、
 后台 shell 命令使用所有会话（Task 与 Manager 通用）的内置工具：`bash_background` 启动命令并返回 `task_id`（命令独立运行、无杀命令超时、不随回合结束被杀），活动页将其作为「命令」活动列出，结束后自动从活动列表移除（会话不会移除）。用 `wait` 工具传 `task_id` 等真实退出拿 `exit_code` 与输出尾部；`wait` 的 `timeout_s`（默认 30s）同样只是本次等待窗口，到点只返回 `status: "running"` 不影响命令，可继续调用 `wait`。界面右侧「活动」页区分显示「会话」与「命令」标签，点击「命令」卡片查看实时运行状态与实时输出（通过 `/api/background/{id}/events` 推送），也可在详情页主动停止命令。
 
 Manager 的 `dispatch` 不携带 bridge 的 `parent` 取消绑定（仅 `sender='manager'` 标记来源），因此 **停止 Manager 当前轮不会连带取消已派出的 Task**；Task 继续独立跑完，结果可随时用 `wait_activities` / `activity_result` 取回。bridge 通用 `parent` 参数的父子取消语义对其他调用方保持不变。
+
+`rules.py` / `rules_engine` 里传给规则函数的 `session` 对象，原有属性 `id`、`workspace`、`dir`、`profile` 保持不变，并新增三个属性：`group`（string 或 None，无分组为 None）、`archived`（bool，默认 False）、`skills`（list[str]，Skill id 列表；每次提供独立副本，默认 `[]`）。这些数据来自 Manager 插件对 `GET /api/sessions` 的会话缓存，并在相关事件和分组/归档/挂载等写操作后刷新，规则里可直接按分组或归档状态筛选活动。
 
 `consolidate` 将以往回合替换为模型撰写的长期记忆，保留当前用户请求及当轮工具链，原始历史不再显示在聊天区。Manager 提示词建议长链路调控在上下文接近上限（代码估算达到窗口 75% 会提醒，默认 `rules.py` 另有 80% 规则）或里程碑时优先用 `consolidate` 而不是手工改 `transcript.json`，并在记忆中保留全部仍相关任务的 ID/角色、已否定假设与在途投递信息；日常小交付不频繁整理。任务和管家的上下文文件各自独立。
 
