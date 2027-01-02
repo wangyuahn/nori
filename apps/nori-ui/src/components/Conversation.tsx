@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, AudioLines, Bug, ChevronDown, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Sparkles, Square, Tags, Video, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, AudioLines, Bug, Check, ChevronDown, FileCheck2, FilePlus2, FolderTree, GitPullRequest, Image as ImageIcon, LoaderCircle, Plus, Search, Sparkles, Square, Tags, Video, X } from 'lucide-react';
 import { ModelPicker } from './ModelPicker';
 import { FloatingWindow } from './FloatingWindow';
 import { SkillPicker, useSkillCatalog } from './SkillPicker';
@@ -691,32 +691,6 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       {error && <ErrorBanner error={error} onClose={() => setError('')} />}
       {aboveComposer}
       <div className="chat-input-area">
-        {!sessionId && <div className="draft-meta">
-          <div className="draft-meta-controls">
-            <label className="draft-group-field">
-              <Tags size={13}/>
-              <input list="draft-group-options" aria-label="草稿分组" placeholder="分组（可选）" value={draftGroup} maxLength={64}
-                onChange={event => setDraftGroup(event.target.value)}/>
-            </label>
-            <datalist id="draft-group-options">{draftGroups.map(name => <option key={name} value={name}/>)}</datalist>
-            <button type="button" className="draft-skills-btn" aria-haspopup="dialog" onClick={() => setSkillPickerOpen(true)}>
-              <Sparkles size={13}/>Skills{draftSkills.length ? ` (${draftSkills.length})` : ''}
-            </button>
-          </div>
-          {(draftGroup.trim() || draftSkills.length > 0) && <div className="draft-meta-chips">
-            {draftGroup.trim() && <span className="draft-chip" title={`分组：${draftGroup.trim()}`}>
-              <span className="draft-chip-label">分组：{draftGroup.trim()}</span>
-              <button type="button" aria-label="移除草稿分组" title="移除分组" onClick={() => setDraftGroup('')}><X size={11}/></button>
-            </span>}
-            {draftSkills.map(id => {
-              const label = skillCatalog?.find(item => item.id === id)?.name || id;
-              return <span className="draft-chip" key={id} title={id}>
-                <span className="draft-chip-label">{label}</span>
-                <button type="button" aria-label={`移除 Skill ${label}`} title={`卸载 ${label}`} onClick={() => setDraftSkills(draftSkills.filter(item => item !== id))}><X size={11}/></button>
-              </span>;
-            })}
-          </div>}
-        </div>}
         <div className="attachment-chips" hidden={!attachments.length}>{attachments.map(item=><AttachmentChip
           key={item.id}
           item={item}
@@ -752,6 +726,15 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
                 catch(e) {setError(message(e));}
                 finally {setChangingModel(false);}
               }}/>
+            {!sessionId && <>
+              <DraftGroupPill value={draftGroup} groups={draftGroups} onChange={setDraftGroup}/>
+              <button type="button" className={`draft-pill draft-skills-btn draft-skills-pill${draftSkills.length ? ' is-set' : ''}`} aria-haspopup="dialog"
+                title={draftSkills.length ? draftSkills.map(id => skillCatalog?.find(item => item.id === id)?.name || id).join('、') : '为任务挂载按需 Skills'}
+                onClick={() => setSkillPickerOpen(true)}>
+                <Sparkles size={13}/>
+                <span className="draft-pill-label">{draftSkills.length ? `Skills · ${draftSkills.length}` : 'Skills'}</span>
+              </button>
+            </>}
             {usage && <ContextUsage key={sessionId ?? 'none'} usage={usage} sessionId={sessionId} running={running} onError={text => setError(text)}/>}
             {composerExtras}
           </div>
@@ -777,6 +760,133 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       </div>
     </FloatingWindow>}
   </section>;
+}
+
+interface DraftGroupOption {
+  key: string;
+  kind: 'group' | 'create' | 'clear';
+  value: string;
+  label: string;
+}
+
+function DraftGroupPill({ value, groups, onChange }: { value: string; groups: string[]; onChange: (next: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
+
+  const trimmed = value.trim();
+  const q = query.trim();
+  const lower = q.toLowerCase();
+  const filtered = groups.filter(name => !lower || name.toLowerCase().includes(lower));
+  const exactIndex = filtered.indexOf(q);
+  if (q && exactIndex > 0) {
+    const [exact] = filtered.splice(exactIndex, 1);
+    filtered.unshift(exact);
+  }
+  const canCreate = q.length > 0 && !groups.includes(q);
+  const options: DraftGroupOption[] = [
+    ...filtered.map(name => ({ key: `group:${name}`, kind: 'group' as const, value: name, label: name })),
+    ...(canCreate ? [{ key: `create:${q}`, kind: 'create' as const, value: q, label: `使用「${q}」` }] : []),
+    ...(trimmed ? [{ key: 'clear', kind: 'clear' as const, value: '', label: '不分组（清除分组）' }] : []),
+  ];
+  const currentIndex = options.length ? Math.min(activeIndex, options.length - 1) : -1;
+  const activeOption = currentIndex >= 0 ? options[currentIndex] : undefined;
+
+  const close = useCallback((restoreFocus = false) => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const choose = (option: DraftGroupOption) => {
+    onChange(option.kind === 'clear' ? '' : option.value);
+    close(true);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    inputRef.current?.focus({ preventScroll: true });
+    const onPointerDown = (event: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || currentIndex < 0) return;
+    listRef.current?.querySelector(`[data-index="${currentIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [currentIndex, open, query]);
+
+  return <div className="draft-pill-wrap" ref={wrapRef}>
+    <button type="button" ref={triggerRef} className={`draft-pill draft-group-pill${trimmed ? ' is-set' : ''}`}
+      aria-haspopup="listbox" aria-expanded={open} title={trimmed ? `分组：${trimmed}` : '设置任务分组'}
+      onClick={() => {
+        if (open) { setOpen(false); return; }
+        setQuery('');
+        setActiveIndex(Math.max(0, groups.indexOf(trimmed)));
+        setOpen(true);
+      }}>
+      <Tags size={13}/>
+      <span className="draft-pill-label">{trimmed || '分组'}</span>
+      <ChevronDown size={12} className="draft-pill-chevron"/>
+    </button>
+    {open && <div className="draft-group-pop" role="dialog" aria-label="选择分组">
+      <div className="draft-group-pop-search">
+        <Search size={13}/>
+        <input ref={inputRef} value={query} maxLength={64} placeholder="输入或选择分组" aria-label="草稿分组"
+          role="combobox" aria-expanded="true" aria-controls={listboxId}
+          aria-activedescendant={activeOption && activeOption.kind !== 'clear' ? `${listboxId}-${currentIndex}` : undefined}
+          onChange={event => { setQuery(event.target.value); setActiveIndex(0); }}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === 'ArrowDown') {
+              event.preventDefault();
+              setActiveIndex(index => options.length ? (Math.min(index, options.length - 1) + 1) % options.length : 0);
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault();
+              setActiveIndex(index => options.length ? (Math.min(index, options.length - 1) - 1 + options.length) % options.length : 0);
+            } else if (event.key === 'Enter') {
+              event.preventDefault();
+              if (activeOption) choose(activeOption);
+            }
+          }}/>
+      </div>
+      <div className="draft-group-pop-list" id={listboxId} ref={listRef} role="listbox" aria-label="已有分组">
+        {!options.some(option => option.kind !== 'clear') && <div className="draft-group-pop-empty">输入分组名称后回车即可新建</div>}
+        {options.map((option, index) => <button type="button" key={option.key}
+          id={`${listboxId}-${index}`}
+          role={option.kind === 'clear' ? undefined : 'option'}
+          aria-selected={option.kind === 'clear' ? undefined : option.kind === 'group' && option.value === trimmed}
+          data-index={index} data-active={index === currentIndex ? 'true' : 'false'}
+          className={`draft-group-option${option.kind === 'create' ? ' is-create' : ''}${option.kind === 'clear' ? ' is-clear' : ''}${option.kind === 'group' && option.value === trimmed ? ' is-selected' : ''}`}
+          onMouseDown={event => event.preventDefault()}
+          onMouseEnter={() => setActiveIndex(index)}
+          onClick={() => choose(option)}>
+          {option.kind === 'clear' && <X size={12}/>}
+          <span className="draft-group-option-label">{option.label}</span>
+          {option.kind === 'group' && option.value === trimmed && <Check size={13} className="draft-group-check"/>}
+          {option.kind === 'create' && <Plus size={13} className="draft-group-add"/>}
+        </button>)}
+      </div>
+    </div>}
+  </div>;
 }
 
 /** One attachment above the input: a picture as its own thumbnail, anything else as a named chip. */
