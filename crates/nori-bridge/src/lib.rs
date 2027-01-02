@@ -24,8 +24,8 @@ use axum::{
 };
 use nori_core::{
     Agent, AgentBuilder, AgentEvent, ContextEdit, ContextItem, CoreResult, FileContextStore, JsonSessionStore,
-    Model, OpenAiCompatible, PluginHost, ProcessPluginSpec, Session, SessionId, UnavailableModel,
-    parse_transcript,
+    Model, OpenAiCompatible, PluginHost, ProcessPluginSpec, Session, SessionId, SessionMetaPatch,
+    SkillInfo, SkillOrigin, UnavailableModel, parse_transcript,
 };
 use nori_pkg::{Installed, Manifest, PackageManager, Source};
 use serde::{Deserialize, Serialize};
@@ -285,7 +285,8 @@ async fn build_state(config: BridgeConfig, sync_now: bool) -> Result<Shared, Bui
         model,
         Arc::new(FileContextStore::new(&sessions)),
         Arc::new(JsonSessionStore::new(&sessions)),
-    );
+    )
+    .local_skills_dir(config.root.join("skills"));
     for extension in &config.extensions {
         builder = extension.agent(builder)?;
     }
@@ -604,6 +605,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/directories", get(list_directories))
         .route("/api/tools", get(list_tools))
         .route("/api/prompts", get(list_prompts))
+        .route("/api/skills", get(list_skills))
+        .route("/api/skills/{id}", get(get_skill))
         .route("/api/events", get(plugin_events))
         .route("/api/background", get(list_background))
         .route(
@@ -1053,6 +1056,10 @@ struct CreateSession {
     title: Option<String>,
     #[serde(default)]
     workspace: Option<PathBuf>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
 }
 
 async fn create_session(
@@ -1097,11 +1104,13 @@ async fn create_session(
     Ok(Json(
         state
             .agent
-            .create_configured_session(
+            .create_session_with_meta(
                 body.title.unwrap_or_else(|| "New conversation".into()),
                 workspace,
                 body.profile,
                 body.model_override,
+                body.group,
+                body.skills,
             )
             .await?,
     ))
@@ -1126,6 +1135,12 @@ struct UpdateSession {
     summary: Option<String>,
     previous_summary: Option<String>,
     workspace: Option<PathBuf>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    archived: Option<bool>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
 }
 
 async fn rename_session(
@@ -1134,39 +1149,70 @@ async fn rename_session(
     ApiJson(body): ApiJson<UpdateSession>,
 ) -> Result<Json<Session>, ApiError> {
     let id = parse_id(&id)?;
-    if body.title.is_none() && body.summary.is_none() && body.workspace.is_none() {
-        return Err(bad("provide title, summary or workspace"));
+    let current = state
+        .agent
+        .get_session(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    if body.title.is_none()
+        && body.summary.is_none()
+        && body.workspace.is_none()
+        && body.group.is_none()
+        && body.archived.is_none()
+        && body.skills.is_none()
+    {
+        return Err(bad("provide at least one field to update"));
     }
-    if body.title.is_some() || body.summary.is_some() {
-        let turns = state.turns.lock().await;
-        if turns.contains_key(&id) {
-            return Err(ApiError::conflict("activity is running"));
+    if body.title.is_some() && body.summary.is_some() {
+        return Err(bad("provide either title or summary"));
+    }
+    if (body.title.is_some() || body.summary.is_some())
+        && state.turns.lock().await.contains_key(&id)
+    {
+        return Err(ApiError::conflict("activity is running"));
+    }
+    if let Some(title) = &body.title
+        && title.trim().is_empty()
+    {
+        return Err(bad("the title is empty"));
+    }
+    if let Some(summary) = &body.summary {
+        if summary.chars().count() > 2000 {
+            return Err(bad("summary exceeds 2000 characters"));
         }
-        match (body.title, body.summary) {
-            (Some(title), None) => {
-                state.agent.rename_session(&id, title).await?;
-            }
-            (None, Some(summary)) => {
-                if let Some(previous) = body.previous_summary {
-                    let session = state
-                        .agent
-                        .get_session(&id)
-                        .await?
-                        .ok_or_else(|| ApiError::not_found("活动不存在"))?;
-                    if session.summary != previous {
-                        return Err(ApiError::conflict("活动简介已更新，请重新读取后再修改。"));
-                    }
-                }
-                state.agent.summarize_session(&id, summary).await?;
-            }
-            _ => return Err(bad("provide either title or summary")),
+        if let Some(previous) = &body.previous_summary
+            && *previous != current.summary
+        {
+            return Err(ApiError::conflict("活动简介已更新，请重新读取后再修改。"));
         }
     }
-    if let Some(workspace) = body.workspace {
-        state
-            .agent
-            .set_session_workspace(&id, clean_verbatim(&workspace))
-            .await?;
+    let workspace = body.workspace.map(|path| clean_verbatim(&path));
+    if let Some(workspace) = &workspace
+        && !tokio::fs::metadata(workspace)
+            .await
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+    {
+        return Err(bad(format!("{} is not a directory", workspace.display())));
+    }
+    let meta_patch = SessionMetaPatch {
+        group: body.group,
+        archived: body.archived,
+        skills: body.skills,
+    };
+    state.agent.validate_session_meta(&meta_patch).await?;
+
+    if let Some(title) = body.title {
+        state.agent.rename_session(&id, title).await?;
+    }
+    if let Some(summary) = body.summary {
+        state.agent.summarize_session(&id, summary).await?;
+    }
+    if let Some(workspace) = workspace {
+        state.agent.set_session_workspace(&id, workspace).await?;
+    }
+    if meta_patch.group.is_some() || meta_patch.archived.is_some() || meta_patch.skills.is_some() {
+        state.agent.update_session_meta(&id, meta_patch).await?;
     }
     state
         .agent
@@ -1709,6 +1755,65 @@ async fn list_prompts(State(state): State<Shared>) -> Json<Vec<Value>> {
             })
             .collect(),
     )
+}
+
+#[derive(Serialize)]
+struct SkillView {
+    id: String,
+    name: String,
+    description: String,
+    plugin_id: Option<String>,
+    origin: SkillOrigin,
+    tools: Vec<String>,
+    priority: i32,
+    default_enabled: bool,
+    prompt_chars: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+}
+
+impl SkillView {
+    fn new(skill: SkillInfo, with_prompt: bool) -> Self {
+        let prompt_chars = skill.prompt_chars();
+        Self {
+            id: skill.id,
+            name: skill.name,
+            description: skill.description,
+            plugin_id: skill.plugin_id,
+            origin: skill.origin,
+            tools: skill.tools,
+            priority: skill.priority,
+            default_enabled: skill.default_enabled,
+            prompt_chars,
+            prompt: with_prompt.then_some(skill.prompt),
+        }
+    }
+}
+
+async fn list_skills(State(state): State<Shared>) -> Json<Vec<SkillView>> {
+    wait_initial_ready(&state).await;
+    Json(
+        state
+            .agent
+            .list_skills()
+            .await
+            .into_iter()
+            .map(|skill| SkillView::new(skill, false))
+            .collect(),
+    )
+}
+
+async fn get_skill(
+    State(state): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<SkillView>, ApiError> {
+    wait_initial_ready(&state).await;
+    state
+        .agent
+        .get_skill(&id)
+        .await
+        .map(|skill| Json(SkillView::new(skill, true)))
+        .ok_or_else(|| ApiError::not_found("skill not found"))
 }
 
 #[derive(Deserialize)]

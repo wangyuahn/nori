@@ -86,6 +86,24 @@ pub struct PromptSpec {
     pub priority: i32,
 }
 
+/// A skill the plugin offers. An id without `:` is prefixed with the plugin id by the core.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkillSpec {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "text")]
+    pub prompt: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub default_enabled: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatProfile {
     pub independent_model: bool,
@@ -126,6 +144,10 @@ pub trait Plugin: Send + Sync {
     }
     /// Pieces this plugin adds to the system prompt.
     fn prompts(&self) -> Vec<PromptSpec> {
+        Vec::new()
+    }
+    /// Skills this plugin provides.
+    fn skills(&self) -> Vec<SkillSpec> {
         Vec::new()
     }
     /// `context` has `session_id`, `workspace`, `session_dir` and `call_id`.
@@ -178,6 +200,7 @@ pub async fn serve(plugin: impl Plugin) -> std::io::Result<()> {
                 "tools": plugin.tools(),
                 "hooks": plugin.events(),
                 "prompts": plugin.prompts(),
+                "skills": plugin.skills(),
                 });
                 if let Some(profile) = plugin.profile() {
                     reply["profile"] = json!(profile);
@@ -210,4 +233,23 @@ pub async fn serve(plugin: impl Plugin) -> std::io::Result<()> {
         out.flush().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_spec_accepts_text_alias_and_optional_defaults() {
+        let spec: SkillSpec = serde_json::from_value(json!({"id": "rules", "text": "Body"})).unwrap();
+        assert_eq!(spec.id, "rules");
+        assert_eq!(spec.prompt, "Body");
+        assert_eq!(spec.name, None);
+        assert!(spec.tools.is_empty());
+        assert_eq!(spec.priority, 0);
+        assert!(!spec.default_enabled);
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value["prompt"], "Body");
+        assert!(value.get("name").is_none());
+    }
 }

@@ -1428,3 +1428,70 @@ async fn graceful_eof_exit_also_kills_leftover_process_group_grandchildren() {
     );
     assert_pids_gone(&pids).await;
 }
+
+
+const SKILLS_SCRIPT: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        print(json.dumps({
+            "type": "describe",
+            "tools": [
+                {"name": "shout", "description": "Shout.", "parameters": {"type": "object"}},
+                {"name": "quiet", "description": "Quiet.", "parameters": {"type": "object"}}
+            ],
+            "hooks": [],
+            "skills": [
+                {"id": "rules", "name": "  ", "text": "Rules body\n", "tools": ["shout", "ghost"], "priority": 4, "default_enabled": True},
+                {"id": "ns:explicit", "name": "Explicit", "prompt": "Explicit body", "tools": ["quiet"]},
+                {"id": "empty", "prompt": ""}
+            ]
+        }), flush=True)
+"#;
+
+const BAD_SKILL_SCRIPT: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "describe":
+        print(json.dumps({"type": "describe", "tools": [], "hooks": [], "skills": [{"prompt": "missing id"}]}), flush=True)
+"#;
+
+#[tokio::test]
+async fn describe_skills_are_normalized_filtered_and_validated() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 is not available; skipping");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let plugin_dir = dir.path().join("skills-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.py"), SKILLS_SCRIPT).unwrap();
+    let mut plugin_spec = spec(&plugin_dir);
+    plugin_spec.id = "mgr".into();
+    let plugin = nori_core::ProcessPlugin::spawn(plugin_spec).await.unwrap();
+    let skills = plugin.skills();
+    assert_eq!(skills.len(), 2);
+    assert_eq!(skills[0].id, "mgr:rules");
+    assert_eq!(skills[0].name.as_deref(), Some("rules"));
+    assert_eq!(skills[0].prompt, "Rules body\n");
+    assert_eq!(skills[0].tools, vec!["shout".to_owned()]);
+    assert_eq!(skills[0].priority, 4);
+    assert!(skills[0].default_enabled);
+    assert_eq!(skills[1].id, "ns:explicit");
+    assert_eq!(skills[1].name.as_deref(), Some("Explicit"));
+    assert_eq!(skills[1].tools, vec!["quiet".to_owned()]);
+
+    let bad_dir = dir.path().join("bad-skill-plugin");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(bad_dir.join("plugin.py"), BAD_SKILL_SCRIPT).unwrap();
+    let mut bad_spec = spec(&bad_dir);
+    bad_spec.id = "bad-skills".into();
+    let error = match nori_core::ProcessPlugin::spawn(bad_spec).await {
+        Ok(_) => panic!("expected missing skill id to fail describe"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, CoreError::Plugin(_)), "{error}");
+    assert!(error.to_string().contains("skill"), "{error}");
+}

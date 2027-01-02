@@ -24,6 +24,7 @@ mod plugin_host;
 mod process_plugin;
 mod prompt;
 mod session;
+mod skill;
 mod tool;
 pub mod tools;
 
@@ -46,8 +47,10 @@ pub use plugin_host::PluginHost;
 pub use process_plugin::{ProcessPlugin, ProcessPluginSpec};
 pub use prompt::{DefaultPrompt, PromptBuilder, PromptContext, PromptSection};
 pub use session::{
-    JsonSessionStore, MessageSender, Session, SessionId, SessionStatus, SessionStore,
+    JsonSessionStore, MessageSender, Session, SessionId, SessionMetaPatch, SessionStatus,
+    SessionStore,
 };
+pub use skill::{SkillInfo, SkillOrigin, SkillSpec};
 pub use tool::{Tool, ToolCall, ToolContext, ToolResult};
 pub use tools::{
     BashTool, ContextInsertTool, EditTool, GlobTool, GrepTool, ReadTool, builtin_tools,

@@ -3219,3 +3219,441 @@ async fn steer_session_force_inserts_into_running_turn_after_tool_batch() {
     // After turn ended, atomic active check must report false (bridge falls back to normal new turn).
     assert!(!agent.steer_session(&session.id, ContextItem::user_from("too late", nori_core::MessageSender::Manager)));
 }
+
+
+struct SkillTool(&'static str);
+
+#[async_trait]
+impl Tool for SkillTool {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        "Skill tool with descriptive schema"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"input": {"type": "string", "description": "input value"}}})
+    }
+    async fn execute(&self, _context: ToolContext, _arguments: Value) -> CoreResult<ToolResult> {
+        Ok(ToolResult::success(format!("ran {}", self.0)))
+    }
+}
+
+struct BundleSkillsPlugin;
+
+#[async_trait]
+impl Plugin for BundleSkillsPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "bundle".into(),
+            version: "1".into(),
+            display_name: "Bundle".into(),
+            description: "Bundle skills".into(),
+            priority: 0,
+            hooks_global: false,
+        }
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(SkillTool("special_tool")),
+            Arc::new(SkillTool("second_tool")),
+            Arc::new(SkillTool("always_tool")),
+        ]
+    }
+    fn skills(&self) -> Vec<nori_core::SkillSpec> {
+        vec![
+            nori_core::SkillSpec {
+                id: "ondemand".into(),
+                name: None,
+                description: "On demand rules".into(),
+                prompt: "ONDEMAND-PROMPT-BODY\n".into(),
+                tools: vec!["special_tool".into()],
+                priority: 10,
+                default_enabled: false,
+            },
+            nori_core::SkillSpec {
+                id: "bundle:always".into(),
+                name: Some("Always Rules".into()),
+                description: "Always on".into(),
+                prompt: "ALWAYS-PROMPT-BODY".into(),
+                tools: vec!["always_tool".into()],
+                priority: 1,
+                default_enabled: true,
+            },
+            nori_core::SkillSpec {
+                id: "second".into(),
+                name: Some("Second".into()),
+                description: String::new(),
+                prompt: "SECOND-PROMPT-BODY".into(),
+                tools: vec!["second_tool".into()],
+                priority: 5,
+                default_enabled: false,
+            },
+        ]
+    }
+}
+
+fn has_tool(request: &ModelRequest, name: &str) -> bool {
+    request.tools.iter().any(|tool| tool.name == name)
+}
+
+#[tokio::test]
+async fn skills_filter_prompt_tools_execution_and_mount_deterministically() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([
+            ModelEvent::ToolCall { id: "c1".into(), name: "special_tool".into(), arguments: json!({}) },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("one".into()), ModelEvent::Finished]),
+        ok([
+            ModelEvent::ToolCall { id: "c2".into(), name: "special_tool".into(), arguments: json!({}) },
+            ModelEvent::Finished,
+        ]),
+        ok([ModelEvent::TextDelta("two".into()), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("three".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path().join("sessions"))),
+        Arc::new(JsonSessionStore::new(dir.path().join("sessions"))),
+    )
+    .plugin(Arc::new(BundleSkillsPlugin))
+    .unwrap()
+    .build();
+
+    let session = agent.create_session("s", dir.path()).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "go", CancellationToken::new(), tx.clone())
+        .await
+        .unwrap();
+
+    let skills = agent.list_skills().await;
+    let ondemand = skills.iter().find(|s| s.id == "bundle:ondemand").unwrap();
+    assert_eq!(ondemand.name, "ondemand");
+    assert_eq!(ondemand.plugin_id.as_deref(), Some("bundle"));
+    assert_eq!(ondemand.origin, nori_core::SkillOrigin::Plugin);
+    assert_eq!(agent.get_skill("bundle:missing").await, None);
+
+    {
+        let requests = model.requests.lock().await;
+        assert!(requests[0].system.contains("ALWAYS-PROMPT-BODY"));
+        assert!(requests[0].system.contains("## Skill: Always Rules"));
+        assert!(!requests[0].system.contains("ONDEMAND-PROMPT-BODY"));
+        assert!(!requests[0].system.contains("SECOND-PROMPT-BODY"));
+        assert!(has_tool(&requests[0], "always_tool"));
+        assert!(has_tool(&requests[0], "bash"));
+        assert!(!has_tool(&requests[0], "special_tool"));
+        assert!(!has_tool(&requests[0], "second_tool"));
+        assert!(serde_json::to_string(&requests[1].items).unwrap().contains("unavailable"));
+    }
+
+    let bad_group = agent
+        .update_session_meta(
+            &session.id,
+            nori_core::SessionMetaPatch { group: Some("bad\ngroup".into()), ..Default::default() },
+        )
+        .await;
+    assert!(matches!(bad_group, Err(CoreError::Invalid(_))));
+    let bad_skill = agent
+        .update_session_meta(
+            &session.id,
+            nori_core::SessionMetaPatch {
+                group: Some("would-change".into()),
+                skills: Some(vec!["nope".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(bad_skill, Err(CoreError::Invalid(_))));
+    assert_eq!(agent.get_session(&session.id).await.unwrap().unwrap().group, None);
+
+    let updated = agent
+        .update_session_meta(
+            &session.id,
+            nori_core::SessionMetaPatch {
+                group: Some("  Team A  ".into()),
+                archived: Some(true),
+                skills: Some(vec!["bundle:second".into(), "bundle:ondemand".into(), "bundle:ondemand".into()]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.group.as_deref(), Some("Team A"));
+    assert!(updated.archived);
+    assert_eq!(updated.skills, vec!["bundle:ondemand".to_owned(), "bundle:second".to_owned()]);
+
+    agent
+        .send_user_message(&session.id, "go2", CancellationToken::new(), tx.clone())
+        .await
+        .unwrap();
+    {
+        let requests = model.requests.lock().await;
+        let req = &requests[2];
+        assert!(req.system.contains("ONDEMAND-PROMPT-BODY"));
+        assert!(req.system.contains("SECOND-PROMPT-BODY"));
+        assert!(has_tool(req, "special_tool") && has_tool(req, "second_tool"));
+        let p_always = req.system.find("## Skill: Always Rules").unwrap();
+        let p_second = req.system.find("## Skill: Second").unwrap();
+        let p_ondemand = req.system.find("## Skill: ondemand").unwrap();
+        assert!(p_always < p_second && p_second < p_ondemand);
+        assert!(serde_json::to_string(&requests[3].items).unwrap().contains("ran special_tool"));
+    }
+
+    let store = JsonSessionStore::new(dir.path().join("sessions"));
+    let mut raw = store.load(&session.id).await.unwrap().unwrap();
+    raw.skills = vec!["bundle:second".into(), "bundle:ondemand".into()];
+    store.save(&raw).await.unwrap();
+    agent
+        .send_user_message(&session.id, "go3", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    let requests = model.requests.lock().await;
+    assert_eq!(requests[2].system, requests[4].system);
+}
+
+#[tokio::test]
+async fn local_skills_scan_collision_and_context_usage_estimates() {
+    let dir = tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let skills_dir = dir.path().join("skills");
+    std::fs::create_dir_all(skills_dir.join("local-skill")).unwrap();
+    std::fs::write(skills_dir.join("local-skill/SKILL.md"), "LOCAL-SKILL-PROMPT-TEXT").unwrap();
+    std::fs::write(
+        skills_dir.join("local-skill/skill.json"),
+        serde_json::to_vec(&json!({
+            "name": "Local Skill", "description": "Local description", "tools": ["special_tool"], "priority": 4
+        })).unwrap(),
+    ).unwrap();
+    std::fs::create_dir_all(skills_dir.join("json-only")).unwrap();
+    std::fs::write(
+        skills_dir.join("json-only/skill.json"),
+        serde_json::to_vec(&json!({"prompt": "JSON-ONLY-DEFAULT-PROMPT", "default_enabled": true})).unwrap(),
+    ).unwrap();
+    std::fs::create_dir_all(skills_dir.join("bundle:ondemand")).unwrap();
+    std::fs::write(skills_dir.join("bundle:ondemand/SKILL.md"), "SHOULD-NOT-WIN").unwrap();
+
+    let model = Arc::new(ScriptedModel::new([
+        ok([ModelEvent::TextDelta("a".into()), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("b".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(&sessions_dir)),
+        Arc::new(JsonSessionStore::new(&sessions_dir)),
+    )
+    .plugin(Arc::new(BundleSkillsPlugin))
+    .unwrap()
+    .build();
+    let session = agent.create_session("usage", dir.path()).await.unwrap();
+
+    let all = agent.list_skills().await;
+    assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
+    let local = all.iter().find(|s| s.id == "local-skill").unwrap();
+    assert_eq!(local.origin, nori_core::SkillOrigin::Local);
+    assert_eq!(local.plugin_id, None);
+    assert_eq!(local.name, "Local Skill");
+    assert_eq!(local.tools, vec!["special_tool".to_owned()]);
+    assert_eq!(local.prompt_chars(), local.prompt.chars().count());
+    let json_only = all.iter().find(|s| s.id == "json-only").unwrap();
+    assert!(json_only.default_enabled);
+    assert_eq!(json_only.prompt, "JSON-ONLY-DEFAULT-PROMPT");
+    let collision = all.iter().find(|s| s.id == "bundle:ondemand").unwrap();
+    assert_eq!(collision.origin, nori_core::SkillOrigin::Plugin);
+    assert!(collision.prompt.contains("ONDEMAND-PROMPT-BODY"));
+
+    let (before, _) = agent.context_usage_snapshot(&session.id).await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent
+        .send_user_message(&session.id, "before", CancellationToken::new(), tx.clone())
+        .await
+        .unwrap();
+
+    agent
+        .update_session_meta(
+            &session.id,
+            nori_core::SessionMetaPatch { skills: Some(vec!["local-skill".into()]), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let (after, _) = agent.context_usage_snapshot(&session.id).await.unwrap();
+    assert!(after.system > before.system, "system {} vs {}", after.system, before.system);
+    assert!(after.tools > before.tools, "tools {} vs {}", after.tools, before.tools);
+
+    agent
+        .send_user_message(&session.id, "after", CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    let requests = model.requests.lock().await;
+    assert!(requests[0].system.contains("JSON-ONLY-DEFAULT-PROMPT"));
+    assert!(!requests[0].system.contains("LOCAL-SKILL-PROMPT-TEXT"));
+    assert!(!has_tool(&requests[0], "special_tool"));
+    assert!(requests[1].system.contains("LOCAL-SKILL-PROMPT-TEXT"));
+    assert!(has_tool(&requests[1], "special_tool"));
+}
+
+struct ProfSkillPlugin;
+
+#[async_trait]
+impl Plugin for ProfSkillPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "prof".into(),
+            version: "1".into(),
+            display_name: "Prof".into(),
+            description: String::new(),
+            priority: 0,
+            hooks_global: false,
+        }
+    }
+    fn profile(&self) -> Option<ChatProfile> {
+        Some(ChatProfile {
+            independent_model: false,
+            inherit_tools: false,
+            label: "Prof".into(),
+            system: "Prof system".into(),
+            default: false,
+            color: None,
+            choices: Vec::new(),
+        })
+    }
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(SkillTool("prof_own_tool"))]
+    }
+    fn skills(&self) -> Vec<nori_core::SkillSpec> {
+        vec![nori_core::SkillSpec {
+            id: "prof-skill".into(),
+            name: None,
+            description: String::new(),
+            prompt: "PROF-SKILL-PROMPT".into(),
+            tools: vec!["prof_own_tool".into(), "special_tool".into()],
+            priority: 0,
+            default_enabled: false,
+        }]
+    }
+}
+
+#[tokio::test]
+async fn skill_mounting_respects_profile_allowed_and_disabled_tools() {
+    let dir = tempdir().unwrap();
+    let model = Arc::new(ScriptedModel::new([
+        ok([ModelEvent::TextDelta("ok".into()), ModelEvent::Finished]),
+        ok([ModelEvent::TextDelta("ok2".into()), ModelEvent::Finished]),
+    ]));
+    let agent = Agent::builder(
+        model.clone(),
+        Arc::new(FileContextStore::new(dir.path().join("sessions"))),
+        Arc::new(JsonSessionStore::new(dir.path().join("sessions"))),
+    )
+    .local_skills_dir(dir.path().join("skills"))
+    .plugin(Arc::new(BundleSkillsPlugin))
+    .unwrap()
+    .plugin(Arc::new(ProfSkillPlugin))
+    .unwrap()
+    .build();
+    let session = agent
+        .create_profile_session("p", dir.path(), Some("prof".into()))
+        .await
+        .unwrap();
+    agent
+        .update_session_meta(
+            &session.id,
+            nori_core::SessionMetaPatch { skills: Some(vec!["prof:prof-skill".into()]), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent.send_user_message(&session.id, "go", CancellationToken::new(), tx).await.unwrap();
+    {
+        let requests = model.requests.lock().await;
+        assert!(has_tool(&requests[0], "prof_own_tool"));
+        assert!(!has_tool(&requests[0], "special_tool"), "skill must not bypass profile allowed");
+    }
+
+    agent.settings.write().await.disabled_tools.insert("prof_own_tool".into());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent.send_user_message(&session.id, "again", CancellationToken::new(), tx).await.unwrap();
+    let requests = model.requests.lock().await;
+    assert!(!has_tool(&requests[1], "prof_own_tool"), "disabled_tools must still apply");
+}
+
+struct MidTurnMetaModel {
+    agent: Arc<std::sync::OnceLock<Arc<Agent>>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+#[async_trait]
+impl Model for MidTurnMetaModel {
+    async fn stream(&self, request: ModelRequest) -> CoreResult<ModelEventStream> {
+        let first = {
+            let mut requests = self.requests.lock().await;
+            let is_first = requests.is_empty();
+            requests.push(request.clone());
+            is_first
+        };
+        let script = if first {
+            let dir = request.session_dir.clone().unwrap();
+            let id: SessionId = dir.file_name().unwrap().to_string_lossy().parse().unwrap();
+            let agent = self.agent.get().unwrap();
+            agent
+                .update_session_meta(
+                    &id,
+                    nori_core::SessionMetaPatch {
+                        group: Some("live-group".into()),
+                        archived: Some(true),
+                        skills: Some(vec!["bundle:ondemand".into()]),
+                    },
+                )
+                .await?;
+            vec![
+                ModelEvent::ToolCall { id: "t1".into(), name: "always_tool".into(), arguments: json!({}) },
+                ModelEvent::Finished,
+            ]
+        } else {
+            vec![ModelEvent::TextDelta("done".into()), ModelEvent::Finished]
+        };
+        let (tx, rx) = mpsc::channel(script.len());
+        for event in script {
+            tx.send(Ok(event)).await.unwrap();
+        }
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_meta_and_skill_updates_reach_next_round_and_survive_save() {
+    let dir = tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let holder = Arc::new(std::sync::OnceLock::new());
+    let model = Arc::new(MidTurnMetaModel { agent: holder.clone(), requests: Mutex::new(Vec::new()) });
+    let agent = Arc::new(
+        Agent::builder(
+            model.clone(),
+            Arc::new(FileContextStore::new(&sessions_dir)),
+            Arc::new(JsonSessionStore::new(&sessions_dir)),
+        )
+        .plugin(Arc::new(BundleSkillsPlugin))
+        .unwrap()
+        .build(),
+    );
+    assert!(holder.set(agent.clone()).is_ok());
+    let session = agent.create_session("live", dir.path()).await.unwrap();
+    let updated_at = session.updated_at_ms;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent.send_user_message(&session.id, "go", CancellationToken::new(), tx).await.unwrap();
+
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].system.contains("ONDEMAND-PROMPT-BODY"));
+    assert!(requests[1].system.contains("ONDEMAND-PROMPT-BODY"));
+    assert!(has_tool(&requests[1], "special_tool"));
+    drop(requests);
+
+    let stored = agent.get_session(&session.id).await.unwrap().unwrap();
+    assert_eq!(stored.group.as_deref(), Some("live-group"));
+    assert!(stored.archived);
+    assert_eq!(stored.skills, vec!["bundle:ondemand".to_owned()]);
+    assert_ne!(stored.updated_at_ms, 0);
+    let _ = updated_at;
+}

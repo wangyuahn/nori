@@ -65,8 +65,38 @@ pub struct Session {
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     pub created_at_ms: u128,
     pub updated_at_ms: u128,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetaPatch {
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
+}
+
+pub(crate) fn normalize_group(group: &str) -> CoreResult<Option<String>> {
+    if group.contains('\n') || group.contains('\r') {
+        return Err(CoreError::Invalid("group must not contain newlines".into()));
+    }
+    let trimmed = group.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(CoreError::Invalid("group must be at most 64 characters".into()));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +119,9 @@ impl Session {
             workspace: workspace.into(),
             status: SessionStatus::Idle,
             last_error: None,
+            group: None,
+            archived: false,
+            skills: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
         }
@@ -101,6 +134,10 @@ impl Session {
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
+    /// Root directory of the store when it is filesystem-backed.
+    fn root(&self) -> Option<PathBuf> {
+        None
+    }
     async fn load(&self, id: &SessionId) -> CoreResult<Option<Session>>;
     async fn save(&self, session: &Session) -> CoreResult<()>;
     /// Sessions, newest first.
@@ -130,6 +167,10 @@ impl JsonSessionStore {
 
 #[async_trait]
 impl SessionStore for JsonSessionStore {
+    fn root(&self) -> Option<PathBuf> {
+        Some(self.root.clone())
+    }
+
     async fn load(&self, id: &SessionId) -> CoreResult<Option<Session>> {
         let path = self.meta_path(id);
         let data = match fs::read(&path).await {
@@ -200,4 +241,64 @@ pub(crate) fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn old_meta_without_skill_fields_defaults_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonSessionStore::new(dir.path());
+        let mut session = Session::new("old", dir.path());
+        session.group = None;
+        let raw = serde_json::json!({
+            "id": session.id,
+            "title": "old",
+            "workspace": dir.path(),
+            "status": "idle",
+            "created_at_ms": 1,
+            "updated_at_ms": 2,
+        });
+        let id_dir = dir.path().join(session.id.to_string());
+        std::fs::create_dir_all(&id_dir).unwrap();
+        std::fs::write(id_dir.join("meta.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let loaded = store.load(&session.id).await.unwrap().unwrap();
+        assert_eq!(loaded.group, None);
+        assert!(!loaded.archived);
+        assert!(loaded.skills.is_empty());
+        assert_eq!(loaded.created_at_ms, 1);
+        assert_eq!(loaded.updated_at_ms, 2);
+
+        store.save(&loaded).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(id_dir.join("meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["archived"], false);
+        assert!(saved.get("group").is_none());
+        assert!(saved.get("skills").is_none());
+
+        let mut updated = loaded;
+        updated.group = Some("team".into());
+        updated.archived = true;
+        updated.skills = vec!["demo:rules".into()];
+        store.save(&updated).await.unwrap();
+        let reloaded = store.load(&updated.id).await.unwrap().unwrap();
+        assert_eq!(reloaded, updated);
+        assert_ne!(reloaded.updated_at_ms, 0);
+    }
+
+    #[test]
+    fn group_normalization_trims_clears_and_rejects_newlines_and_length() {
+        assert_eq!(normalize_group("  dev  ").unwrap(), Some("dev".into()));
+        assert_eq!(normalize_group("   ").unwrap(), None);
+        assert!(normalize_group("a\nb").is_err());
+        assert!(normalize_group("a\rb").is_err());
+        assert!(normalize_group(&format!("{}\n", "x".repeat(10))).is_err());
+        assert!(normalize_group(&"中".repeat(65)).is_err());
+        assert_eq!(normalize_group(&"中".repeat(64)).unwrap(), Some("中".repeat(64)));
+    }
 }
