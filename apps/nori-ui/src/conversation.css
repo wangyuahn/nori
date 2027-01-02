@@ -166,15 +166,29 @@
 .injection-attachments img { max-width: min(100%, 560px); max-height: 380px; border-radius: 6px; border: 1px solid var(--border); }
 
 /* Draft task group / skills staging */
-.draft-meta { display: flex; flex-direction: column; gap: 7px; margin: -2px 0 10px; min-width: 0; }
-.draft-meta-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.draft-group-field { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text-muted); flex: 0 1 220px; min-width: 120px; }
-.draft-group-field:focus-within { border-color: var(--focus); }
-.draft-group-field input { flex: 1; min-width: 0; font-size: 12px; color: var(--text); outline: none; }
-.draft-skills-btn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
-.draft-skills-btn:hover { background: var(--hover); color: var(--text); }
-.draft-meta-chips { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
-.draft-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 5px 2px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border)); background: color-mix(in srgb, var(--accent-dim) 38%, var(--bg)); color: var(--accent); font-size: 11.5px; }
-.draft-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.draft-chip button { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 4px; flex: none; color: inherit; }
-.draft-chip button:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.draft-pill-wrap { position: relative; flex: none; display: inline-flex; min-width: 0; }
+.draft-pill { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 2px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); font-size: 12px; white-space: nowrap; flex: none; max-width: 100%; min-width: 0; }
+.draft-pill:hover, .draft-pill[aria-expanded='true'] { background: var(--hover); color: var(--text); }
+.draft-pill.is-set { color: var(--text); }
+.draft-pill.is-set > .lucide:first-child { color: var(--accent); }
+.draft-pill.draft-skills-pill.is-set, .draft-pill.draft-skills-pill.is-set > .lucide:first-child { color: var(--accent); }
+.draft-pill-label { min-width: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-pill-chevron { flex: none; opacity: .55; }
+.draft-group-pop {
+  position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 1000; width: 248px; max-width: calc(100vw - 32px);
+  padding: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--raised); color: var(--text);
+  box-shadow: var(--shadow); animation: context-pop-in .14s ease-out;
+}
+.draft-group-pop-search { display: flex; align-items: center; gap: 7px; padding: 3px 8px; margin-bottom: 4px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text-muted); }
+.draft-group-pop-search:focus-within { border-color: var(--focus); }
+.draft-group-pop-search input { flex: 1; min-width: 0; height: 26px; font-size: 12px; color: var(--text); background: transparent; outline: none; }
+.draft-group-pop-list { display: flex; flex-direction: column; gap: 1px; max-height: 208px; overflow-y: auto; overscroll-behavior: contain; }
+.draft-group-option { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 5px 8px; border-radius: 6px; font-size: 12px; color: var(--text); text-align: left; }
+.draft-group-option[data-active='true'], .draft-group-option:hover { background: var(--hover); }
+.draft-group-option-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-group-option .draft-group-check, .draft-group-option .draft-group-add { flex: none; color: var(--accent); }
+.draft-group-option.is-clear { color: var(--text-muted); margin-top: 4px; padding-top: 7px; border-top: 1px solid var(--border); border-radius: 4px; }
+.draft-group-option.is-clear svg { color: var(--text-muted); }
+.draft-group-pop-empty { padding: 10px 8px; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+.app-frame dialog.draft-skill-dialog { width: min(600px, 94vw); }
+.draft-skill-dialog .window-content { max-height: min(800px, 90dvh); }
