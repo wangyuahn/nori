@@ -160,6 +160,7 @@ button svg, .lucide { flex-shrink: 0; }
 .top-bar-actions > button { position: relative; padding: 0 10px; }
 .activity-badge-dot { position: absolute; top: 5px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: #eab308; box-shadow: 0 0 0 1.5px var(--bg); pointer-events: none; }
 .activity-badge-dot[data-kind="failed"] { background: var(--danger); }
+.activity-badge-dot[data-kind="running"] { background: var(--success); }
 .top-bar-drag { flex: 1; min-width: 16px; align-self: stretch; }
 .window-controls { display: flex; align-self: stretch; flex: none; margin-right: -24px; }
 .window-controls button { display: grid; place-items: center; width: 44px; border-radius: 0; color: var(--text-secondary); }

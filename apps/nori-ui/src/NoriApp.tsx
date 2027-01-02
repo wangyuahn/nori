@@ -28,6 +28,9 @@ const WORKSPACE_KEY = 'nori.core.workspace';
 const HOME_ROUTE = 'conversation';
 const PANEL_MS = 160;
 const overlays = ['plugins', 'settings', 'activity'];
+const sessionSig = (arr: Session[]) => arr
+  .map(s => `${s.id}:${s.status}:${s.updated_at_ms}:${s.title}:${s.summary ?? ''}:${s.group ?? ''}:${s.archived ? 1 : 0}:${(s.skills ?? []).join(',')}`)
+  .join('|');
 const compact = window.matchMedia('(max-width: 1100px)');
 const panelWidth = (kind: 'activity' | 'context') => {
   const fallback = kind === 'activity' ? 340 : 440;
@@ -78,10 +81,7 @@ export function NoriApp() {
       void client.listBackground().then(list => { if (active) setBgTaskCount(list.length); }, () => undefined);
       void client.listSessions().then(list => {
         if (!active) return;
-        setSessions(prev => {
-          const sig = (arr: Session[]) => arr.map(s => `${s.id}:${s.status}:${s.updated_at_ms}:${s.title}`).join('|');
-          return sig(prev) === sig(list) ? prev : list;
-        });
+        setSessions(prev => sessionSig(prev) === sessionSig(list) ? prev : list);
       }, () => undefined);
     };
     poll();
@@ -89,11 +89,11 @@ export function NoriApp() {
     return () => { active = false; window.clearInterval(timer); };
   }, [client]);
 
-  // Status dot: red when failed activities exist (takes priority), yellow when something is running.
-  // Idle sessions alone never light the dot.
-  const activityDot: 'failed' | 'running' | null = sessions.some(session => !session.profile && session.status === 'failed')
+  // Status dot: red when failed activities exist (takes priority), green when something is running.
+  // Idle and archived sessions never light the dot.
+  const activityDot: 'failed' | 'running' | null = sessions.some(session => !session.profile && !session.archived && session.status === 'failed')
     ? 'failed'
-    : sessions.some(session => !session.profile && session.status === 'running') || bgTaskCount > 0
+    : sessions.some(session => !session.profile && !session.archived && session.status === 'running') || bgTaskCount > 0
       ? 'running'
       : null;
 
@@ -171,8 +171,20 @@ export function NoriApp() {
   }, [host, revision]);
 
   const refreshSessions = useCallback(async () => {
-    setSessions(await client.listSessions());
+    const next = await client.listSessions();
+    setSessions(prev => sessionSig(prev) === sessionSig(next) ? prev : next);
   }, [client]);
+
+  const upsertSession = useCallback((session: Session) => {
+    setSessions(current => {
+      const index = current.findIndex(item => item.id === session.id);
+      if (index < 0) return [session, ...current];
+      if (sessionSig([current[index]]) === sessionSig([session]) && current[index].summary === session.summary && current[index].last_error === session.last_error) return current;
+      const next = current.slice();
+      next[index] = session;
+      return next;
+    });
+  }, []);
 
   // Keep the top-bar activity dot in sync when the activity panel is opened or closed.
   useEffect(() => {
@@ -404,6 +416,7 @@ export function NoriApp() {
     health,
     sessions,
     refreshSessions,
+    upsertSession,
     pluginErrors,
     reloadPlugins: loadPlugins,
     renderSlot,

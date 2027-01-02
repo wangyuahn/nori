@@ -17,6 +17,8 @@ export interface CoreState {
   openContextPanel(): void;
   sessions: Session[];
   refreshSessions(): Promise<void>;
+  /** Replaces (or inserts) one session in the local list without changing the open conversation. */
+  upsertSession?(session: Session): void;
   /** Why a plugin's UI module could not be loaded or activated, by package id. */
   pluginErrors: Record<string, string>;
   reloadPlugins: () => Promise<void>;

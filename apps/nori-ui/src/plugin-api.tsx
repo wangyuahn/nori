@@ -56,8 +56,24 @@ export interface Session {
   workspace: string;
   status: SessionStatus;
   last_error?: string;
+  group?: string;
+  archived?: boolean;
+  skills?: string[];
   created_at_ms: number;
   updated_at_ms: number;
+}
+
+export interface SkillInfo {
+  id: string;
+  name: string;
+  description: string;
+  plugin_id: string | null;
+  origin: 'plugin' | 'local';
+  tools: string[];
+  priority: number;
+  default_enabled: boolean;
+  prompt_chars: number;
+  prompt?: string;
 }
 
 export interface ContextFile {
@@ -131,11 +147,14 @@ export interface AgentApi {
   listSessions(): Promise<Session[]>;
   getSession(sessionId: string): Promise<Session>;
   /** With `profile`, returns the existing chat for that profile if one exists (never assume the returned session is new or disposable). */
-  createSession(options?: { title?: string; workspace?: string; profile?: string; model_override?: ModelSelection }): Promise<Session>;
+  createSession(options?: { title?: string; workspace?: string; profile?: string; model_override?: ModelSelection; group?: string; skills?: string[] }): Promise<Session>;
   setSessionModel(id: string, selection: ModelSelection | null): Promise<Session>;
   renameSession(sessionId: string, title: string): Promise<Session>;
   updateSummary(sessionId: string, summary: string, previous?: string): Promise<Session>;
   updateWorkspace(sessionId: string, workspace: string): Promise<Session>;
+  patchSession(id: string, patch: { title?: string; summary?: string; previous_summary?: string; workspace?: string; group?: string; archived?: boolean; skills?: string[] }): Promise<Session>;
+  listSkills(): Promise<SkillInfo[]>;
+  getSkill?(id: string): Promise<SkillInfo & { prompt: string }>;
   /** Removes the session and everything it holds. Fails while a turn is running in it. */
   deleteSession(sessionId: string): Promise<void>;
   /** Start a turn. Events arrive through `subscribe`. */
