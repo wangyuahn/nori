@@ -41,7 +41,7 @@ let outcome = agent
 | 上下文存在哪 | `ContextStore` | `FileContextStore` |
 | 会话元数据存在哪 | `SessionStore` | `JsonSessionStore` |
 | 系统提示词 | `PromptBuilder` | `DefaultPrompt` |
-| 工具 | `Tool` | `BashTool`、`ReadTool`、`WriteTool`、`EditTool`、`GrepTool`、`GlobTool`、`ContextInsertTool` |
+| 工具 | `Tool` | `BashTool`、`BackgroundRunTool`、`WaitTool`、`ContextInsertTool`、`ReadTool`、`WriteTool`、`EditTool`、`GrepTool`、`GlobTool`（共 9 个内置工具） |
 | 事件处理器 | `Hook` | 没有默认实现，只有一个 `on_event` |
 | 一组工具、处理器和提示词片段 | `Plugin` | `ProcessPlugin`（独立进程） |
 
@@ -89,7 +89,9 @@ ctx.insert_context("memory", vec![ContextItem::user("回忆")]);
 
 回合进行中时 `insert_context` 返回 `Busy`：这时要插入就通过事件处理器或工具。
 
-同名工具按优先级覆盖：内置工具是 `BUILTIN_PRIORITY`（-1000），插件默认 0。优先级更高才能覆盖，相同或更低会报错。
+内置工具共 9 个，工具名依次为 `bash`、`bash_background`、`wait`、`context_insert`、`read`、`write`、`edit`、`grep`、`glob`。
+
+同名工具按优先级覆盖：内置工具是 `BUILTIN_PRIORITY`（-1000），插件默认 0。优先级更高才能覆盖，相同或更低会报错。Skill 的 `tools` 字段引用工具名并按挂载状态决定是否向会话暴露这些工具，但不改变工具的注册优先级。
 
 ### 事件系统
 
@@ -104,7 +106,7 @@ pub trait Hook: Send + Sync {
 
 | 事件 | 什么时候 | 处理器可以做什么 |
 | --- | --- | --- |
-| `session_created` | 会话建好、上下文还是空的时候 | 执行自己的代码；往新会话的上下文里插入条目 |
+| `session_created` | 会话建好、上下文还是空的时候（`POST /api/sessions` 传入的初始 `group`/`skills` 已写入 `meta.json`） | 执行自己的代码；往新会话的上下文里插入条目 |
 | `session_deleted` | 会话和它的一切被删掉之后 | 执行自己的代码 |
 | `turn_started` | 用户消息进上下文之前 | 改用户的消息；插入上下文（会随第一次请求发出） |
 | `before_model` | 每次模型调用的请求已经备好 | 改系统提示词、上下文条目、工具列表；插入上下文（进这次请求） |
@@ -135,6 +137,8 @@ impl Plugin for MyPlugin {
 ```
 
 `agent.prompt_sections().await` 是当前生效的全部片段；桥接层的 `GET /api/prompts` 把它们列给界面。
+
+`PromptSection` / `prompts` 是全局常驻片段，不按 profile 或会话隔离；需要按会话挂载、未挂载零上下文开销的能力应使用 Skill（进程插件 `describe.skills` 或本地 `<root>/skills/<id>/`，协议见 [插件 API 的按需 Skill 协议](plugin-api.md#按需-skill-协议)）。完整 system prompt 顺序为：core 头部（普通会话 `DefaultPrompt`，profile 会话 `profile.system` + `Workspace` + `Context file` + `Global choice`）→ `\nTools: ...`（按工具名字典序）→ 全局常驻 sections（`\n\n## {name}\n\n{text}`）→ sender/模态、附件与 `context_reason` 固定尾注 → 挂载 Skill 块（按 `(priority, id)` 排序，非空正文以 `\n\n## Skill: {name}\n\n{text}` 拼接）→ `BeforeModel`（`before_model`）hooks。挂载 Skill 块的拼装发生在 `before_model` 之前，因此 hook 阶段追加的 Manager 自主契约与用户规则仍在 Skill 块之后，且同一挂载集合的 Skill 块字节完全一致。
 
 ### Plugin 和 PluginRegistry
 
@@ -238,6 +242,23 @@ agent.fail_session(&id, "原因").await?;           // 回合之外把会话标�
 删除会把会话目录整个去掉：上下文文件、状态和日志。`ContextStore` 和 `SessionStore` 各有一个 `delete`。
 
 回合运行期间会在会话目录持有 `.turn.lock` 排他文件锁（Unix `flock`，进程退出自动释放）。多个 `nori serve` / 桌面版进程共用同一数据目录时不会同时跑同一会话；`get_session` 只有拿到这把锁（确认没有别的进程正在跑）才会把残留的 `Running` 标成失败。
+
+### Session 元数据扩展与 Skill 挂载
+
+`Session` 在原有字段之外新增三个字段，全部带 `#[serde(default)]`，旧 `meta.json` 直接可读、无需迁移；落盘仍写入会话目录权限为 `0600` 的 `meta.json`：
+
+- `group: Option<String>`（JSON/TS `group?: string`）：分组名；None 时省略，无分组。
+- `archived: bool`（JSON/TS `archived?: boolean`）：是否归档，默认 `false`，序列化总是输出。
+- `skills: Vec<String>`（JSON/TS `skills?: string[]`）：会话挂载的全局 Skill ID 列表，默认 `[]`，空时省略，存储时去重排序。
+
+桥接层对应的 HTTP 接口与精确状态码规则（详见 [运行时 API 的活动接口](runtime.md#活动接口)）：
+
+- `POST /api/sessions` 支持 `{ title?, workspace?, profile?, model_override?, group?, skills? }`：`group`/`skills` 在首次 `save` 与 `SessionCreated` hook 前已写入；复用已有 `profile` 单例会话时忽略新字段（与 `title`/`workspace` 一致）。
+- `PATCH /api/sessions/{id}` 支持 `{ title?, summary?, previous_summary?, workspace?, group?, archived?, skills? }`：先全量校验再一次原子保存（不部分写入），返回最新 `Session` JSON。`title` 与 `summary` 不同传（同传 400），二者在运行中返回 409，`previous_summary` 乐观锁不符返回 409。`group` 非空 trim 后设置、空串 `""` 清除（禁换行、≤64 字符，超长 400）、不传/`null` 不改；`archived` 改归档状态；`skills` 全量替换（`[]` 清空，未知 Skill id 返回 400 `bad_request`）。`group`/`archived` 运行中可改且不调用 `touch()`（不改 `updated_at_ms`）；`skills` 运行中也可改，下一次模型调用生效。
+- `GET /api/sessions` 与 `GET /api/sessions/{id}` 返回全部会话（含归档会话），由调用方按 `archived` 过滤。
+- `GET /api/skills` 返回按 `id` 字典序排序的元信息数组（每项含 `id, name, description, plugin_id, origin, tools, priority, default_enabled, prompt_chars`，`origin` 为 `'plugin' | 'local'`，`plugin_id` 为 `string | null`，不含 `prompt`）；`GET /api/skills/{id}` 额外返回 `prompt` 全文（支持含 `:` 的 id，不存在返回 404）。Bridge 仅监听 `127.0.0.1`，无调用方身份鉴权。
+
+运行时有效挂载 Skill 集合 =（`default_enabled == true` 的 Skill）∪ `session.skills`，按 `(priority, id)` 排序去重。Agent 每轮模型调用前同步 `live_session.skills` 以决定挂载集合，并在回合结束 `save` 前从磁盘 latest 合并 `group`/`archived`/`skills`，避免覆盖并发 PATCH。未挂载的按需 Skill 不注入 prompt、其绑定工具不出现在工具列表且执行侧拒绝调用；已挂载 Skill 的工具仍受 profile 工具规则与 `disabled_tools` 约束。`context/usage` 的 token 估算自动包含挂载 Skill 的 prompt 与绑定工具。
 
 ## 错误
 
