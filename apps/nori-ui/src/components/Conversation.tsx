@@ -389,31 +389,79 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
           runningRef.current = false;
           setRunning(false);
           setNow(Date.now());
-          void scheduleRefresh({ immediate: true }).then(loaded => {
-            if (sessionId !== currentId.current || seq !== liveSeq.current || !loaded) return;
-            // If cancel happened before any model reply, core withdrew the unanswered user item:
-            // return it (and its attachments) to the composer instead of leaving it lost.
-            const lastSent = lastSentRef.current;
-            if (event.type === 'turn_finished' && event.outcome === 'cancelled' && lastSent && lastSent.sessionId === sessionId) {
-              let lastUserIdx = -1;
-              for (let i = loaded.items.length - 1; i >= 0; i -= 1) {
-                if (isUserMessage(loaded.items[i])) { lastUserIdx = i; break; }
-              }
-              const keptInContext = lastUserIdx >= 0 && loaded.items[lastUserIdx].content === lastSent.text;
-              if (!keptInContext) {
-                lastSentRef.current = null;
-                const typedSince = drafts.current.get(sessionId) || '';
-                setDraft(typedSince ? `${lastSent.text}\n${typedSince}` : lastSent.text);
-                if (lastSent.attachments.length) {
-                  const existingAtt = attachmentDrafts.get(sessionId) || [];
-                  const nextAtt = [...lastSent.attachments, ...existingAtt.filter(a => !lastSent.attachments.some(s => s.id === a.id))];
-                  attachmentDrafts.set(sessionId, nextAtt);
-                  setAttachments(nextAtt);
-                }
-              }
+          const isCancelled = event.type === 'turn_finished' && event.outcome === 'cancelled';
+          const fillDraft = (last: { text: string; attachments: NonNullable<ContextItem['attachments']> }) => {
+            lastSentRef.current = null;
+            const typedSince = drafts.current.get(sessionId) || '';
+            setDraft(typedSince ? `${last.text}\n${typedSince}` : last.text);
+            if (last.attachments.length) {
+              const existingAtt = attachmentDrafts.get(sessionId) || [];
+              const nextAtt = [...last.attachments, ...existingAtt.filter(a => !last.attachments.some(s => s.id === a.id))];
+              attachmentDrafts.set(sessionId, nextAtt);
+              setAttachments(nextAtt);
             }
+          };
+          const restoreCancelledDraft = (contextItems: ContextItem[]): boolean => {
+            const lastSent = lastSentRef.current;
+            if (!lastSent || lastSent.sessionId !== sessionId) return false;
+            let lastUserIdx = -1;
+            for (let i = contextItems.length - 1; i >= 0; i -= 1) {
+              if (isUserMessage(contextItems[i])) { lastUserIdx = i; break; }
+            }
+            const keptInContext = lastUserIdx >= 0 && contextItems[lastUserIdx].content === lastSent.text;
+            if (keptInContext) return false;
+            fillDraft(lastSent);
+            return true;
+          };
+          // Never leave a finished turn stuck in live state if a context read hangs.
+          const safetyTimer = window.setTimeout(() => {
+            if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+            runningRef.current = false;
+            setRunning(false);
             setLiveBlocks([]);
             setLiveTurn(null);
+          }, 2000);
+          void scheduleRefresh({ immediate: true }).then(loaded => {
+            window.clearTimeout(safetyTimer);
+            if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+            // Clear live state whether or not the context reload succeeded.
+            runningRef.current = false;
+            setRunning(false);
+            setLiveBlocks([]);
+            setLiveTurn(null);
+            if (!isCancelled) return;
+            const lastSent = lastSentRef.current;
+            if (!lastSent || lastSent.sessionId !== sessionId) return;
+            if (loaded) {
+              restoreCancelledDraft(loaded.items);
+              return;
+            }
+            // Context reload failed: retry the withdrawal check, and never lose the typed draft.
+            let attempt = 0;
+            const retry = () => {
+              if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+              const currentLast = lastSentRef.current;
+              if (!currentLast || currentLast.sessionId !== sessionId) return;
+              attempt += 1;
+              void scheduleRefresh({ immediate: true }).then(reloaded => {
+                if (sessionId !== currentId.current || seq !== liveSeq.current) return;
+                if (reloaded) {
+                  restoreCancelledDraft(reloaded.items);
+                  return;
+                }
+                if (attempt < 2) window.setTimeout(retry, 400);
+                else {
+                  const last = lastSentRef.current;
+                  if (last && last.sessionId === sessionId) {
+                    fillDraft(last);
+                    window.setTimeout(() => {
+                      if (sessionId === currentId.current) void scheduleRefresh({ immediate: true });
+                    }, 400);
+                  }
+                }
+              });
+            };
+            window.setTimeout(retry, 400);
           });
           break;
         }
@@ -716,7 +764,17 @@ export function Conversation({ agent, host, sessionId, onSessionChange, composer
       headed = true;
       rows.push(<TurnHeader key={`turn-${turn}`} agentLabel={profile?.label} host={host} live={isLive(turn)} durationMs={isLive(turn) ? liveMs : durations[turn] ?? null}/>);
     }
-    if (isUserMessage(item)) return;
+    if (isUserMessage(item)) {
+      drawItem(item, index, {
+        sessionId,
+        live: false,
+        output: '',
+        resultOf: callId => results.get(callId),
+        callOf: callId => calls.get(callId),
+        turnMs: durations[turn] ?? null,
+      });
+      return;
+    }
     // A live turn draws its ordered tokens once (saved items and notes in place, live tail merged in).
     if (isLive(turn)) {
       if (!drawnLiveTurns.has(turn)) {
