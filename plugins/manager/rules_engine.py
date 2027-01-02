@@ -101,6 +101,13 @@ class Session:
         self.workspace = raw.get('workspace')
         self.dir = raw.get('session_dir')
         self.profile = profile_of(self.id)
+        self._refresh_meta()
+
+    def _refresh_meta(self):
+        meta = next((s for s in sessions() if s.get('id') == self.id), None) or {}
+        self.group = meta.get('group') or None
+        self.archived = bool(meta.get('archived') or False)
+        self.skills = list(meta.get('skills') or [])
 
 
 def _mtime(path):
@@ -385,6 +392,7 @@ def hook(message, data=None):
     if etype in ('session_created', 'session_deleted', 'turn_started'):
         sessions_cache['at'] = 0.0
         session.profile = profile_of(session.id)
+        session._refresh_meta()
 
     if etype == 'before_model' and isinstance(event.get('request'), dict):
         request = event['request']
